@@ -173,6 +173,18 @@ impl AppConfig {
         self.log_path().join("runtime")
     }
 
+    /// 结构化事件日志目录：data_root/logs/telemetry。
+    /// 与 runtime 文本日志同源双轨：文本日志给人读，telemetry 给程序消费
+    pub fn telemetry_dir(&self) -> PathBuf {
+        self.log_path().join("telemetry")
+    }
+
+    /// 结构化事件日志文件：data_root/logs/telemetry/YYYY-MM-DD.jsonl
+    pub fn telemetry_file(&self, date: NaiveDate) -> PathBuf {
+        self.telemetry_dir()
+            .join(format!("{}.jsonl", format_date(date)))
+    }
+
     // —— 二级派生 ——
 
     /// 本地 embedding 模型完整路径 = model_cache_dir + local_model

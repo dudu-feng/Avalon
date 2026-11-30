@@ -214,6 +214,21 @@ min_confidence = 0.75                     # 低于该值在工具输出里标注
 model_dir = ""                            # 模型目录；留空 = data_root/models/ocr
 use_angle_cls = true                      # 方向分类器：倒置（180°）文本行先转正再识别；需 cls.onnx
 cls_threshold = 0.9                       # 判定倒置的概率阈值
+
+# ============================================================
+#  心脏模块（Heart）
+#  统一心跳、事件总线、状态快照与结构化日志。
+#  正常情况下保持默认即可；调大 idle_interval 可进一步降低空闲功耗。
+# ============================================================
+[heart]
+base_interval_secs = 30                   # 心搏基线，调度检查精度与此对齐
+idle_interval_secs = 90                   # 空闲时健康探测 / 状态刷新周期
+idle_after_ticks = 4                      # 连续多少个基线周期无活动后进入空闲
+event_capacity = 256                      # 进程内事件总线容量
+state_push_interval_ms = 500              # 前端状态推送最小间隔（合帧）
+telemetry_enabled = true                  # 结构化事件写入 data/logs/telemetry/YYYY-MM-DD.jsonl
+telemetry_max_file_mb = 20                # 单个 telemetry 文件大小上限
+health_checks = ["channels", "data_dir", "heart_lag", "model_config"]
 "#;
 
 /// 加载配置：定位 → 不存在则生成默认模板 → 反序列化 → 回填 config_path → 环境变量覆盖
@@ -294,6 +309,20 @@ pub fn validate(config: &AppConfig) -> Vec<String> {
                 warnings.push("QQ 渠道已启用但 AppSecret 为空".to_string());
             }
         }
+    }
+
+    // 0.4 心脏配置：非法值会在构造时回落默认，这里提前提醒，避免用户以为改了生效
+    if config.heart.base_interval_secs < 1 {
+        warnings.push("heart.base_interval_secs 小于 1 秒，将按 1 秒处理".to_string());
+    }
+    if config.heart.idle_interval_secs < config.heart.base_interval_secs {
+        warnings.push(
+            "heart.idle_interval_secs 小于 base_interval_secs，空闲频率将回落到基线"
+                .to_string(),
+        );
+    }
+    if config.heart.event_capacity < 16 {
+        warnings.push("heart.event_capacity 小于 16，将按 16 处理".to_string());
     }
 
     // 0.5 工具沙箱：两条都只是提醒，不阻断启动 —— 用户可能就是想临时关掉某项。

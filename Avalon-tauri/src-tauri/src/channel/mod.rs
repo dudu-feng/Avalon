@@ -21,6 +21,7 @@ use serde::Serialize;
 use crate::channel::contact::ContactStore;
 use crate::config::{FeishuConfig, QqConfig};
 use crate::engine::Engine;
+use crate::heart::{EventLevel, Heart, HeartEventKind};
 
 pub use feishu::api::Target;
 pub use handle::{FeishuHandle, QqHandle};
@@ -43,7 +44,7 @@ impl ChannelKind {
 }
 
 /// 渠道运行状态，直接序列化给前端
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ChannelStatus {
     /// 未启用或凭证不全
@@ -69,6 +70,69 @@ impl ChannelStatus {
     }
 }
 
+/// 共享的渠道状态单元
+///
+/// 状态原本有两条更新路径（ChannelManager 与 ws / gateway 内部），现在都
+/// 收敛到 `set()`：内容变化时才发布 Heart 事件，避免重连循环刷屏。
+pub struct StatusCell {
+    kind: ChannelKind,
+    status: Mutex<ChannelStatus>,
+    heart: Option<Arc<Heart>>,
+}
+
+impl StatusCell {
+    pub fn new(kind: ChannelKind, heart: Option<Arc<Heart>>) -> Self {
+        Self {
+            kind,
+            status: Mutex::new(ChannelStatus::Disabled),
+            heart,
+        }
+    }
+
+    pub fn get(&self) -> ChannelStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set(&self, next: ChannelStatus) {
+        let changed = {
+            let mut current = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == next {
+                false
+            } else {
+                *current = next.clone();
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+
+        if let Some(heart) = &self.heart {
+            let level = if matches!(next, ChannelStatus::Error { .. }) {
+                EventLevel::Warn
+            } else {
+                EventLevel::Info
+            };
+            // 复用序列化的 tag 形状，保证事件里的 state 与前端看到的一致
+            let state = serde_json::to_value(&next)
+                .ok()
+                .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string());
+            heart.publish(
+                level,
+                None,
+                HeartEventKind::ChannelState {
+                    channel: self.kind.as_str().to_string(),
+                    state,
+                },
+            );
+        }
+    }
+}
+
 /// 正在运行的渠道句柄
 struct Running {
     stop: Arc<AtomicBool>,
@@ -78,26 +142,27 @@ struct Running {
 /// 单个渠道的可变状态
 struct ChannelState {
     running: Mutex<Option<Running>>,
-    status: Arc<Mutex<ChannelStatus>>,
+    status: Arc<StatusCell>,
 }
 
 impl ChannelState {
-    fn new(status: ChannelStatus) -> Self {
+    fn new(kind: ChannelKind, heart: Arc<Heart>) -> Self {
         Self {
             running: Mutex::new(None),
-            status: Arc::new(Mutex::new(status)),
+            status: Arc::new(StatusCell::new(kind, Some(heart))),
         }
     }
 
     fn set_status(&self, s: ChannelStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        self.status.set(s);
     }
 
     fn status(&self) -> ChannelStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.status.get()
+    }
+
+    fn status_cell(&self) -> Arc<StatusCell> {
+        self.status.clone()
     }
 }
 
@@ -119,6 +184,7 @@ impl ChannelManager {
         handle: Arc<FeishuHandle>,
         qq_handle: Arc<QqHandle>,
         contacts: Arc<ContactStore>,
+        heart: Arc<Heart>,
     ) -> Self {
         // 长连接自己走 tokio-tungstenite，这个 client 只用于 REST 调用与凭证测试
         let http = reqwest::Client::builder()
@@ -127,8 +193,8 @@ impl ChannelManager {
             .unwrap_or_default();
 
         Self {
-            feishu: ChannelState::new(ChannelStatus::Disabled),
-            qq: ChannelState::new(ChannelStatus::Disabled),
+            feishu: ChannelState::new(ChannelKind::Feishu, heart.clone()),
+            qq: ChannelState::new(ChannelKind::Qq, heart),
             http,
             handle,
             qq_handle,
@@ -165,9 +231,8 @@ impl ChannelManager {
             return Err("飞书渠道未启用或 app_id / app_secret 未填写".to_string());
         }
 
-
         let stop = Arc::new(AtomicBool::new(false));
-        let status = self.feishu.status.clone();
+        let status = self.feishu.status_cell();
         self.feishu.set_status(ChannelStatus::Connecting);
 
         let http = self.http.clone();
@@ -199,7 +264,7 @@ impl ChannelManager {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let status = self.qq.status.clone();
+        let status = self.qq.status_cell();
         self.qq.set_status(ChannelStatus::Connecting);
 
         let task_stop = stop.clone();

@@ -9,13 +9,13 @@
 pub mod official;
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
 use crate::channel::contact::ContactStore;
-use crate::channel::{ChannelStatus, QqHandle};
+use crate::channel::{ChannelStatus, QqHandle, StatusCell};
 use crate::config::QqConfig;
 use crate::engine::Engine;
 
@@ -26,13 +26,13 @@ pub async fn run(
     config: QqConfig,
     engine: Arc<Engine>,
     stop: Arc<AtomicBool>,
-    status: Arc<Mutex<ChannelStatus>>,
+    status: Arc<StatusCell>,
     contacts: Arc<ContactStore>,
     handle: Arc<QqHandle>,
 ) {
     if !config.is_ready() {
         log::warn!(target: "qq", "QQ 渠道未启用或凭证不全，拒绝启动");
-        *status.lock().unwrap_or_else(|e| e.into_inner()) = ChannelStatus::Disabled;
+        status.set(ChannelStatus::Disabled);
         return;
     }
 
@@ -42,7 +42,7 @@ pub async fn run(
         Err(e) => {
             let message = format!("创建 QQ HTTP 客户端失败: {e}");
             log::error!(target: "qq", "{message}");
-            *status.lock().unwrap_or_else(|e| e.into_inner()) = ChannelStatus::Error { message };
+            status.set(ChannelStatus::Error { message });
             return;
         }
     };

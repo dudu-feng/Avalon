@@ -7,7 +7,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -17,12 +16,10 @@ use tauri_plugin_notification::NotificationExt;
 use crate::channel::{ChannelKind, ChannelManager, ChannelStatus};
 use crate::config::ConfigStore;
 use crate::engine::Engine;
+use crate::heart::{Heart, HeartEventKind};
 
 /// 托盘图标 id，运行时靠它取回句柄改 tooltip
 const TRAY_ID: &str = "main";
-/// 渠道状态轮询间隔。状态几分钟才变一次，5 秒足够跟上；
-/// 且只有文案真的变了才会调系统 API，绝大多数 tick 会被整轮跳过
-const TICK: Duration = Duration::from_secs(5);
 
 /// 正在退出。必须有 —— app.exit(0) 会去关窗口，而关窗口会触发 CloseRequested，
 /// 那里无条件 prevent_close 的话就把自己反锁了，点「退出」毫无反应。
@@ -49,7 +46,7 @@ pub fn is_quitting() -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
 
-/// 建托盘图标与菜单，并启动状态轮询
+/// 建托盘图标与菜单，并订阅渠道状态事件
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     // enabled = false：这些行是只读展示，点它们不该有任何反应
@@ -106,9 +103,9 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         last: Mutex::new(String::new()),
     });
 
-    // 先同步一次，别让菜单停在「查询中…」等满 5 秒
+    // 先同步一次，别让菜单停在「查询中…」
     refresh(app);
-    spawn_status_tick(app.clone());
+    spawn_channel_events(app.clone());
     Ok(())
 }
 
@@ -193,18 +190,24 @@ fn quit(app: &AppHandle) {
     app.exit(0);
 }
 
-/// 后台轮询渠道状态，同步到菜单文字与 tooltip
-fn spawn_status_tick(app: AppHandle) {
+/// 订阅心脏的渠道状态事件，变化时刷新菜单文字与 tooltip。
+///
+/// 不再轮询：状态只在真正变化时发布，空闲时托盘完全不碰系统 API。
+fn spawn_channel_events(app: AppHandle) {
+    let heart = app.state::<Arc<Heart>>().inner().clone();
+    let mut rx = heart.subscribe();
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(TICK);
-        // 首个 tick 立即触发，而 setup 里已经 refresh 过一次，跳掉它
-        ticker.tick().await;
         loop {
-            ticker.tick().await;
-            if is_quitting() {
-                return;
+            match rx.recv().await {
+                Ok(event) => {
+                    if matches!(event.kind, HeartEventKind::ChannelState { .. }) {
+                        refresh(&app);
+                    }
+                }
+                // 落后可能漏掉某次变化；以当前状态补刷一次即可，不必知道丢了什么
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => refresh(&app),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
-            refresh(&app);
         }
     });
 }

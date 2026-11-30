@@ -8,6 +8,7 @@ mod config;
 mod embedding;
 mod engine;
 mod file;
+mod heart;
 mod llm;
 mod logging;
 mod prompt;
@@ -87,6 +88,10 @@ pub fn run() {
 
     // 3. 组装依赖链（决策甲：EmbedderHandle 贯穿 embedding→vector→session，load_mode 由配置驱动）
     let cfg = store.get();
+    // 心脏先于引擎/渠道创建：业务模块只拿到 Arc<Heart>，Heart 不反向依赖它们。
+    // AppHandle 要等 setup 才可用，这里先不启动循环
+    let heart = heart::Heart::new(cfg.heart.clone(), cfg.telemetry_dir());
+    let heart_handle = heart.clone();
     let handle = embedding::EmbedderHandle::new(cfg.clone());
     let llm = LlmState::new(cfg.llm.timeout_secs);
     // 文件存储：根目录取自配置，所有落盘与路径解析都以它为边界
@@ -258,6 +263,7 @@ pub fn run() {
         feishu_handle,
         qq_handle,
         contact_store.clone(),
+        heart.clone(),
     ));
     let channel_engine = engine.clone();
     let channel_manager = channels.clone();
@@ -280,19 +286,23 @@ pub fn run() {
         // 设置页的目录选择器。只用来挑路径 —— 读写文件仍然走沙箱约束的工具层，
         // 这个插件不给模型任何能力，它面向的是坐在电脑前的人
         .plugin(tauri_plugin_dialog::init())
-        .manage(store)
+        // store / usage_store / vision_service 还要在 setup 里注册 Provider，
+        // manage 传克隆，原句柄留给 setup 闭包
+        .manage(store.clone())
         .manage(file_store)
         .manage(llm)
         .manage(engine)
-        .manage(usage_store)
-        .manage(vision_service)
+        .manage(usage_store.clone())
+        .manage(vision_service.clone())
         .manage(task_store)
         .manage(contact_store)
         .manage(soul_registry)
         .manage(skill_registry)
         .manage(prompt_asm)
         .manage(channels)
+        .manage(heart)
         .invoke_handler(tauri::generate_handler![
+            commands::heart::get_heart_state,
             commands::config::get_config,
             commands::config::save_config,
             commands::config::set_active_model,
@@ -369,8 +379,13 @@ pub fn run() {
                 log::log!(target: "boot", level, "{message}");
             }
 
+            // 心脏先接管 AppHandle；周期任务注册完再 start（见下方调度器）
+            heart_handle.attach_app(app.handle().clone());
+
             // Engine 拿到 AppHandle 后，所有来源的 run 事件都会广播为 session-event
             engine_handle.attach_app(app.handle().clone());
+            // run 生命周期 / 工具结果以低频事件进入 Heart（delta 不进入）
+            engine_handle.attach_heart(heart_handle.clone());
 
             // eager 预热：启动时后台加载，不阻塞主线程；失败降级（首次使用时 get_sync 再试）
             if cfg.embedding.load_mode == config::EmbeddingLoadMode::Eager {
@@ -388,15 +403,198 @@ pub fn run() {
                 scheduler_qq,
                 scheduler_contacts,
             ));
-            let scheduler = scheduler::Scheduler::new(
+            let scheduler_tasks = scheduler_store.clone();
+            let scheduler = Arc::new(scheduler::Scheduler::new(
                 scheduler_engine,
                 scheduler_store,
                 app.handle().clone(),
                 notifier,
-            );
-            tauri::async_runtime::spawn(async move {
-                scheduler.run_loop(std::time::Duration::from_secs(30)).await;
-            });
+                heart_handle.clone(),
+            ));
+            // 调度检查必须保持 30s 精度：固定任务，空闲也不降频
+            {
+                let scheduler = scheduler.clone();
+                heart_handle.register_task(heart::HeartTask::new(
+                    "scheduler.check",
+                    std::time::Duration::from_secs(30),
+                    false,
+                    move || scheduler.check_due(),
+                ));
+            }
+
+            // —— 域快照：只读内存 / 轻量状态，不做阻塞 IO ——
+            {
+                let engine = engine_handle.clone();
+                let config = store.clone();
+                heart_handle.register_provider(Arc::new(heart::FnProvider::new(
+                    "engine",
+                    move || {
+                        let active = engine.active_runs();
+                        let cfg = config.get();
+                        serde_json::json!({
+                            "pending": engine.pending_count(),
+                            "busy": engine.is_busy(),
+                            "active_count": active.len(),
+                            "active_runs": active,
+                            "model": cfg
+                                .active_model_config()
+                                .map(|m| m.modelname.clone())
+                                .unwrap_or_default(),
+                        })
+                    },
+                )));
+            }
+            {
+                let channels = channel_manager.clone();
+                heart_handle.register_provider(Arc::new(heart::FnProvider::new(
+                    "channels",
+                    move || {
+                        serde_json::json!({
+                            "feishu": channels.status(channel::ChannelKind::Feishu),
+                            "qq": channels.status(channel::ChannelKind::Qq),
+                        })
+                    },
+                )));
+            }
+            {
+                let tasks = scheduler_tasks.clone();
+                heart_handle.register_provider(Arc::new(heart::FnProvider::new(
+                    "scheduler",
+                    move || {
+                        let all = tasks.list();
+                        let enabled = all.iter().filter(|t| t.enabled).count();
+                        let items: Vec<_> = all
+                            .iter()
+                            .map(|t| {
+                                serde_json::json!({
+                                    "id": t.id,
+                                    "name": t.name,
+                                    "enabled": t.enabled,
+                                    "last_run_at": t.last_run_at,
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "total": all.len(),
+                            "enabled": enabled,
+                            "unread": tasks.unread_count(),
+                            "items": items,
+                        })
+                    },
+                )));
+            }
+            {
+                let vision = vision_service.clone();
+                let config = store.clone();
+                heart_handle.register_provider(Arc::new(heart::FnProvider::new(
+                    "vision",
+                    move || {
+                        let enabled = config.get().vision.enabled;
+                        let model = vision.resolve_model();
+                        let available = model.is_some();
+                        let model = model.map(|m| m.modelname).unwrap_or_default();
+                        serde_json::json!({
+                            "enabled": enabled,
+                            "available": available,
+                            "model": model,
+                        })
+                    },
+                )));
+            }
+
+            // —— 健康探测 ——
+            {
+                let channels = channel_manager.clone();
+                let config = store.clone();
+                heart_handle.register_check(Arc::new(heart::FnHealthCheck::new(
+                    "channels",
+                    std::time::Duration::from_secs(30),
+                    move || {
+                        let cfg = config.get();
+                        for (kind, ready) in [
+                            (channel::ChannelKind::Feishu, cfg.feishu.is_ready()),
+                            (channel::ChannelKind::Qq, cfg.qq.is_ready()),
+                        ] {
+                            if !ready {
+                                continue;
+                            }
+                            let status = channels.status(kind);
+                            if let channel::ChannelStatus::Error { .. } = status {
+                                return Err(format!("{}: 连接错误", kind.as_str()));
+                            }
+                            if !status.is_active() {
+                                return Err(format!("{}: 未连接", kind.as_str()));
+                            }
+                        }
+                        Ok(())
+                    },
+                )));
+
+                let config = store.clone();
+                heart_handle.register_check(Arc::new(heart::FnHealthCheck::new(
+                    "data_dir",
+                    std::time::Duration::from_secs(300),
+                    move || {
+                        let root = config.get().data_root();
+                        if root.is_dir() {
+                            Ok(())
+                        } else {
+                            Err(format!("数据目录不存在: {}", root.display()))
+                        }
+                    },
+                )));
+
+                let config = store.clone();
+                heart_handle.register_check(Arc::new(heart::FnHealthCheck::new(
+                    "model_config",
+                    std::time::Duration::from_secs(300),
+                    move || {
+                        let cfg = config.get();
+                        let Some(model) = cfg.active_model_config() else {
+                            return Err("没有可用模型".to_string());
+                        };
+                        if model.url.trim().is_empty()
+                            || model.key.trim().is_empty()
+                            || model.modelname.trim().is_empty()
+                        {
+                            return Err(format!("模型 {} 配置不完整", model.name));
+                        }
+                        Ok(())
+                    },
+                )));
+            }
+
+            // —— 读盘类的状态更新走 60s 自适应任务（空闲降为 90s）——
+            {
+                let engine = engine_handle.clone();
+                let usage = usage_store.clone();
+                let heart = heart_handle.clone();
+                heart_handle.register_task(heart::HeartTask::new(
+                    "state.session_usage",
+                    std::time::Duration::from_secs(60),
+                    true,
+                    move || {
+                        if let Ok(usage) = engine.get_context_usage() {
+                            if let Ok(value) = serde_json::to_value(usage) {
+                                heart.push_state("session", value);
+                            }
+                        }
+                        if let Ok(value) = serde_json::to_value(usage.query_daily(1)) {
+                            heart.push_state("usage", value);
+                        }
+                    },
+                ));
+            }
+
+            // 启动即填一次 session / usage，避免首屏与 60s 内快照缺域
+            if let Ok(usage) = engine_handle.get_context_usage() {
+                if let Ok(value) = serde_json::to_value(usage) {
+                    heart_handle.push_state("session", value);
+                }
+            }
+            if let Ok(value) = serde_json::to_value(usage_store.query_daily(1)) {
+                heart_handle.push_state("usage", value);
+            }
 
             // 渠道自启：配置开启且凭证齐全才连，否则静默跳过。
             // 两个渠道互相独立，一个失败不影响另一个
@@ -412,6 +610,10 @@ pub fn run() {
                     Err(e) => log::error!(target: "qq", "渠道自启失败: {e}"),
                 }
             }
+
+            // 周期任务与 Provider 都注册完再启动心脏：首次 refresh 就能带全所有域，
+            // 渠道也已进入 Connecting，健康检查不会把正常启动误判为未连接
+            heart_handle.start();
 
             // 托盘：关窗口后靠它承载进程的可见性与控制入口。
             // 放在渠道自启之后，这样首次 refresh 就能读到真实状态

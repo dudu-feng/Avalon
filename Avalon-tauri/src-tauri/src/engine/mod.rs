@@ -21,6 +21,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::channel::contact::ContactStore;
 use crate::config::ConfigStore;
+use crate::heart::{EventLevel, Heart, HeartEventKind};
 use crate::llm::LlmState;
 use crate::prompt::PromptAssembler;
 use crate::session::{
@@ -254,6 +255,8 @@ pub struct Engine {
     active: Mutex<BTreeMap<String, RunContext>>,
     /// Tauri AppHandle；setup 阶段注入，用于广播 session-event
     app: Mutex<Option<AppHandle>>,
+    /// 心脏句柄；setup 阶段注入。只发低频事件，流式 delta 不经过它
+    heart: Mutex<Option<Arc<Heart>>>,
 }
 
 impl Engine {
@@ -281,12 +284,22 @@ impl Engine {
             cancels: Mutex::new(BTreeMap::new()),
             active: Mutex::new(BTreeMap::new()),
             app: Mutex::new(None),
+            heart: Mutex::new(None),
         }
     }
 
     /// setup 阶段注入 AppHandle，之后每次 run 的事件都会广播到前端。
     pub fn attach_app(&self, app: AppHandle) {
         *self.app.lock().unwrap() = Some(app);
+    }
+
+    /// setup 阶段注入心脏；之后 run 生命周期与工具调用会以低频事件进入 Heart。
+    pub fn attach_heart(&self, heart: Arc<Heart>) {
+        *self.heart.lock().unwrap() = Some(heart);
+    }
+
+    fn heart(&self) -> Option<Arc<Heart>> {
+        self.heart.lock().unwrap().clone()
     }
 
     /// 文件存储句柄。渠道层下载图片后需要落盘，复用视觉服务持有的同一个 FileStore
@@ -312,6 +325,8 @@ impl Engine {
         on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<()> {
         let run_id = run.run_id.clone();
+        let source = source_label(run.origin.source);
+        let started = std::time::Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancels
             .lock()
@@ -322,13 +337,54 @@ impl Engine {
             .unwrap()
             .insert(run_id.clone(), run.clone());
 
-        let result = self
-            .execute(input, &run, cancel, on_event)
-            .await;
+        if let Some(heart) = self.heart() {
+            heart.note_activity("engine");
+            heart.publish(
+                EventLevel::Info,
+                Some(run_id.clone()),
+                HeartEventKind::RunQueued {
+                    run_id: run_id.clone(),
+                    source: source.to_string(),
+                },
+            );
+            // 排队中的 run 也体现在 active_runs，立即刷新一次快照
+            heart.refresh_vitals();
+        }
+
+        let result = self.execute(input, &run, cancel, on_event).await;
 
         self.cancels.lock().unwrap().remove(&run_id);
         self.active.lock().unwrap().remove(&run_id);
         self.emit("session-updated", serde_json::json!({ "run_id": run_id }));
+
+        // 心跳侧的收尾：完成事件、忙碌状态与会话用量。失败也发，ok=false
+        if let Some(heart) = self.heart() {
+            heart.publish(
+                if result.is_ok() {
+                    EventLevel::Info
+                } else {
+                    EventLevel::Warn
+                },
+                Some(run_id.clone()),
+                HeartEventKind::RunFinished {
+                    run_id: run_id.clone(),
+                    source: source.to_string(),
+                    ok: result.is_ok(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
+            );
+            heart.set_busy(self.queue.pending_count() > 0);
+            // busy 未变时 set_busy 不会刷新，这里补一次，让 active_runs 立即反映收尾
+            heart.refresh_vitals();
+
+            // 复用会话层现成的用量结果，不再额外读盘
+            if let Ok(usage) = self.get_context_usage() {
+                if let Ok(value) = serde_json::to_value(usage) {
+                    heart.push_state("session", value);
+                }
+            }
+        }
+
         result
     }
 
@@ -345,7 +401,58 @@ impl Engine {
         let app = self.app.lock().unwrap().clone();
         let run_id = run.run_id.clone();
         let origin = run.origin.clone();
+        let heart = self.heart();
+
+        if let Some(heart) = &heart {
+            heart.set_busy(true);
+            heart.note_activity("engine.run");
+            heart.publish(
+                EventLevel::Info,
+                Some(run_id.clone()),
+                HeartEventKind::RunStarted {
+                    run_id: run_id.clone(),
+                    source: source_label(run.origin.source).to_string(),
+                },
+            );
+        }
+
         let mut emit = move |event: EngineEvent| {
+            // 旁路到 Heart：只映射低频的最终结果/错误，流式 delta 保持原路
+            if let Some(heart) = &heart {
+                match &event {
+                    EngineEvent::ToolResult {
+                        tool_name, success, ..
+                    } => {
+                        heart.publish(
+                            if *success {
+                                EventLevel::Info
+                            } else {
+                                EventLevel::Warn
+                            },
+                            Some(run_id.clone()),
+                            HeartEventKind::ToolInvoked {
+                                run_id: run_id.clone(),
+                                tool: tool_name.clone(),
+                                ok: *success,
+                                // 首版不测工具耗时；改为 0 而不是臆造
+                                duration_ms: 0,
+                            },
+                        );
+                    }
+                    EngineEvent::Error { code, message } => {
+                        heart.publish(
+                            EventLevel::Error,
+                            Some(run_id.clone()),
+                            HeartEventKind::Error {
+                                scope: format!("engine.{code}"),
+                                message: message.clone(),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
             if let Some(app) = &app {
                 let payload = SessionEvent {
                     run_id: run_id.clone(),
@@ -487,5 +594,15 @@ impl Engine {
     /// 重命名会话标题
     pub fn rename_session(&self, id: &str, title: &str) -> Result<()> {
         self.session.rename_session(id, title)
+    }
+}
+
+/// 心跳事件里的来源标识，与前端/日志口径保持一致
+fn source_label(source: MessageSource) -> &'static str {
+    match source {
+        MessageSource::Desktop => "desktop",
+        MessageSource::Feishu => "feishu",
+        MessageSource::Qq => "qq",
+        MessageSource::Task => "task",
     }
 }

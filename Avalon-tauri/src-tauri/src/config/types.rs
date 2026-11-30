@@ -43,6 +43,9 @@ pub struct AppConfig {
     /// 视觉输入配置（新增段，老配置文件缺失时取默认值）
     #[serde(default)]
     pub vision: VisionConfig,
+    /// 心脏模块配置（新增段，老配置文件缺失时取默认值）
+    #[serde(default)]
+    pub heart: HeartConfig,
 
     // —— 运行时派生，不落盘 ——
     /// Avalon-config.toml 完整路径（保存时写回原位置）
@@ -642,6 +645,64 @@ impl VisionConfig {
         cfg.timeout_secs = cfg.timeout_secs.max(5);
         cfg.concurrency = cfg.concurrency.clamp(1, 8);
         cfg.ocr.cls_threshold = cfg.ocr.cls_threshold.clamp(0.5, 0.99);
+        cfg
+    }
+}
+
+/// 心脏模块配置（对应 [heart] 段）
+///
+/// 全部有默认值：老配置缺段时直接用默认，不需要用户迁移。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeartConfig {
+    /// 心搏基线。调度检查精度与此对齐
+    pub base_interval_secs: u64,
+    /// 空闲降频后的探测 / 状态刷新周期
+    pub idle_interval_secs: u64,
+    /// 连续多少个基线周期无活动后进入空闲
+    pub idle_after_ticks: u32,
+    /// 进程内事件总线容量
+    pub event_capacity: usize,
+    /// 前端状态推送最小间隔（合帧）
+    pub state_push_interval_ms: u64,
+    /// 是否把结构化事件写入 telemetry
+    pub telemetry_enabled: bool,
+    /// 单个 telemetry 文件大小上限（MB）
+    pub telemetry_max_file_mb: u64,
+    /// 启用的健康探测项
+    pub health_checks: Vec<String>,
+}
+
+impl Default for HeartConfig {
+    fn default() -> Self {
+        Self {
+            base_interval_secs: 30,
+            idle_interval_secs: 90,
+            idle_after_ticks: 4,
+            event_capacity: 256,
+            state_push_interval_ms: 500,
+            telemetry_enabled: true,
+            telemetry_max_file_mb: 20,
+            health_checks: ["channels", "data_dir", "heart_lag", "model_config"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+}
+
+impl HeartConfig {
+    /// 归一化：非法值回落到安全范围，不阻断启动。
+    ///
+    /// 配置错误不该让应用起不来 —— 心跳是观测设施，退化成默认频率也比没有好。
+    pub fn normalized(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.base_interval_secs = cfg.base_interval_secs.max(1);
+        cfg.idle_interval_secs = cfg.idle_interval_secs.max(cfg.base_interval_secs);
+        cfg.idle_after_ticks = cfg.idle_after_ticks.max(1);
+        cfg.event_capacity = cfg.event_capacity.max(16);
+        cfg.state_push_interval_ms = cfg.state_push_interval_ms.clamp(100, 5000);
+        cfg.telemetry_max_file_mb = cfg.telemetry_max_file_mb.max(1);
         cfg
     }
 }

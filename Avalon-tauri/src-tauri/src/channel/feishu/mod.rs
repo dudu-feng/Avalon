@@ -13,13 +13,13 @@ pub mod token;
 pub mod ws;
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
 use crate::channel::contact::ContactStore;
 use crate::channel::handle::{FeishuHandle, HandleGuard};
-use crate::channel::ChannelStatus;
+use crate::channel::StatusCell;
 use crate::config::FeishuConfig;
 use crate::engine::Engine;
 
@@ -31,7 +31,7 @@ pub async fn run(
     config: FeishuConfig,
     engine: Arc<Engine>,
     stop: Arc<AtomicBool>,
-    status: Arc<Mutex<ChannelStatus>>,
+    status: Arc<StatusCell>,
     handle: Arc<FeishuHandle>,
     contacts: Arc<ContactStore>,
 ) {

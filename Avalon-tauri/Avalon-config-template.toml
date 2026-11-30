@@ -199,3 +199,18 @@ min_confidence = 0.75                     # 低于该值在工具输出里标注
 model_dir = ""                            # 模型目录；留空 = data_root/models/ocr
 use_angle_cls = true                      # 方向分类器：倒置（180°）文本行先转正再识别；需 cls.onnx
 cls_threshold = 0.9                       # 判定倒置的概率阈值
+
+# ============================================================
+#  心脏模块（Heart）
+#  统一心跳、事件总线、状态快照与结构化日志。
+#  正常情况下保持默认即可；调大 idle_interval 可进一步降低空闲功耗。
+# ============================================================
+[heart]
+base_interval_secs = 30                   # 心搏基线，调度检查精度与此对齐
+idle_interval_secs = 90                   # 空闲时健康探测 / 状态刷新周期
+idle_after_ticks = 4                      # 连续多少个基线周期无活动后进入空闲
+event_capacity = 256                      # 进程内事件总线容量
+state_push_interval_ms = 500              # 前端状态推送最小间隔（合帧）
+telemetry_enabled = true                  # 结构化事件写入 data/logs/telemetry/YYYY-MM-DD.jsonl
+telemetry_max_file_mb = 20                # 单个 telemetry 文件大小上限
+health_checks = ["channels", "data_dir", "heart_lag", "model_config"]

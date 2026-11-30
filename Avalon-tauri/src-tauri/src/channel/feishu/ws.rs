@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::proto::{self, Frame};
-use crate::channel::ChannelStatus;
+use crate::channel::{ChannelKind, ChannelStatus, StatusCell};
 
 /// 分片缓存的存活时间，与官方 SDK 一致
 const FRAGMENT_TTL: Duration = Duration::from_secs(5);
@@ -160,7 +160,7 @@ pub struct WsClient {
     app_id: String,
     app_secret: String,
     stop: Arc<AtomicBool>,
-    status: Arc<std::sync::Mutex<ChannelStatus>>,
+    status: Arc<StatusCell>,
 }
 
 impl WsClient {
@@ -170,7 +170,7 @@ impl WsClient {
         app_id: &str,
         app_secret: &str,
         stop: Arc<AtomicBool>,
-        status: Arc<std::sync::Mutex<ChannelStatus>>,
+        status: Arc<StatusCell>,
     ) -> Self {
         Self {
             http,
@@ -183,7 +183,7 @@ impl WsClient {
     }
 
     fn set_status(&self, s: ChannelStatus) {
-        *self.status.lock().unwrap() = s;
+        self.status.set(s);
     }
 
     fn stopped(&self) -> bool {
@@ -520,7 +520,7 @@ pub async fn test_credentials(
         app_id,
         app_secret,
         Arc::new(AtomicBool::new(false)),
-        Arc::new(std::sync::Mutex::new(ChannelStatus::Stopped)),
+        Arc::new(StatusCell::new(ChannelKind::Feishu, None)),
     );
     client
         .negotiate()

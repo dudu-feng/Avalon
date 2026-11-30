@@ -13,7 +13,7 @@
 // 断线重连优先 Resume：服务端会补发断线期间的事件，减少漏消息。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -28,7 +28,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::api::QqApi;
 use super::proto::GatewayEvent;
-use crate::channel::ChannelStatus;
+use crate::channel::{ChannelStatus, StatusCell};
 
 /// 服务端没给 Hello 时的兜底心跳间隔
 const DEFAULT_HEARTBEAT_MS: u64 = 41_250;
@@ -116,7 +116,7 @@ pub struct GatewayClient {
     api: QqApi,
     intents: i64,
     stop: Arc<AtomicBool>,
-    status: Arc<Mutex<ChannelStatus>>,
+    status: Arc<StatusCell>,
 }
 
 impl GatewayClient {
@@ -124,7 +124,7 @@ impl GatewayClient {
         api: QqApi,
         intents: i64,
         stop: Arc<AtomicBool>,
-        status: Arc<Mutex<ChannelStatus>>,
+        status: Arc<StatusCell>,
     ) -> Self {
         Self {
             api,
@@ -135,7 +135,7 @@ impl GatewayClient {
     }
 
     fn set_status(&self, s: ChannelStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        self.status.set(s);
     }
 
     fn stopped(&self) -> bool {

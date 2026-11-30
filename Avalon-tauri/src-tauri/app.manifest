@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- 由 build.rs 统一注入给 bin / cdylib / 测试目标。
+       tauri-build 默认清单只有这一条依赖，这里替代它：
+       测试可执行文件同样链接了托盘/窗口符号（TaskDialogIndirect 等），
+       缺少清单时加载器会报 STATUS_ENTRYPOINT_NOT_FOUND。 -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
