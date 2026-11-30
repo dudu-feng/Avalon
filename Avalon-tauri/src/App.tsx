@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { MainLayout, Sidebar, Header } from './components/layout';
+import { PageContainer, Skeleton } from './components/ui';
 import { ThemeToggle } from './components/ui/ThemeToggle';
 import { useTheme } from './hooks/useTheme';
 import { pages } from './pages';
@@ -36,7 +37,16 @@ function App() {
 
   return (
     <MainLayout sidebar={sidebar} header={header}>
-      <ActivePage />
+      {/* 懒加载页面首次进入时占位；仪表盘是同步导入，启动路径不会经过这里 */}
+      <Suspense
+        fallback={
+          <PageContainer title={active.label} description="加载中…">
+            <Skeleton style={{ height: 240 }} />
+          </PageContainer>
+        }
+      >
+        <ActivePage />
+      </Suspense>
     </MainLayout>
   );
 }
