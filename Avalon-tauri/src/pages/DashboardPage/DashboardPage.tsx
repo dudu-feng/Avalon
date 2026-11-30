@@ -6,6 +6,7 @@
 import { PageContainer, Skeleton, StatTile, Tabs } from '../../components/ui';
 import type { StatTileProps } from '../../components/ui';
 import {
+  HeartStatusCard,
   ModelRankCard,
   RunStatusCard,
   TaskStatsCard,
@@ -120,6 +121,8 @@ export function DashboardPage() {
         </div>
 
         <TaskStatsCard status={runStatus} />
+
+        <HeartStatusCard />
       </div>
     </PageContainer>
   );

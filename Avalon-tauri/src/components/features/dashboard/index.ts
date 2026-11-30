@@ -16,4 +16,8 @@ export type { RunStatusCardProps } from './RunStatusCard';
 export { TaskStatsCard } from './TaskStatsCard';
 export type { TaskStatsCardProps } from './TaskStatsCard';
 
+export { HeartStatusCard } from './HeartStatusCard';
+export { useHeartState } from './useHeartState';
+export type { UseHeartStateResult } from './useHeartState';
+
 export { formatCompact, formatFull, formatPercent, formatShortDate } from './dashboardData';
