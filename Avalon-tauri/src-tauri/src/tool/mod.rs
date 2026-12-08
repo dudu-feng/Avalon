@@ -14,9 +14,9 @@ pub mod history_tools;
 pub mod memory_tools;
 pub mod qq_tools;
 pub mod registry;
-mod schema;
 pub mod sandbox;
 pub mod scheduler_tools;
+mod schema;
 pub mod skill_tools;
 pub mod soul_tools;
 pub mod vision_tools;
@@ -65,10 +65,7 @@ impl ToolContext {
             MessageSource::Task => "scheduler",
             MessageSource::Desktop => "desktop",
         };
-        let channel_kind = origin
-            .source
-            .channel_prefix()
-            .unwrap_or(channel_kind);
+        let channel_kind = origin.source.channel_prefix().unwrap_or(channel_kind);
 
         Self {
             channel: channel_kind.to_string(),
@@ -114,8 +111,79 @@ pub trait ToolRegistry: Send + Sync {
     /// 生成 OpenAI 原生 `tools` 参数（function.name + description + parameters JSON Schema）。
     /// 需要按上下文隐藏的工具（如非主人不暴露通讯录枚举）在这里过滤
     fn get_tools_schema(&self, ctx: &ToolContext) -> Vec<Value>;
-    /// 按名字调用工具，统一返回字符串结果（含错误信息）
-    async fn invoke_tool(&self, ctx: &ToolContext, name: &str, arguments: &Value) -> String;
+    /// 按名字调用工具，区分成功内容与错误信息。
+    async fn invoke_tool_result(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<String, String>;
+
+    #[allow(dead_code)]
+    async fn invoke_tool(&self, ctx: &ToolContext, name: &str, arguments: &Value) -> String {
+        self.invoke_tool_result(ctx, name, arguments)
+            .await
+            .unwrap_or_else(|error| error)
+    }
+}
+
+/// 仍以固定文本返回错误的工具，在注册表边界统一转换。
+pub(crate) fn tool_failed(result: &str) -> bool {
+    const FAIL_PREFIXES: &[&str] = &[
+        "参数错误",
+        "权限不足",
+        "未找到工具",
+        "读取文件失败",
+        "写入文件失败",
+        "删除文件失败",
+        "获取目录内容失败",
+        "执行命令失败",
+        "执行命令超时",
+        "记忆检索失败",
+        "记忆检索未配置",
+        "会话历史读取失败",
+        "会话历史未配置",
+        "读取工具结果失败",
+        "通讯录:",
+        "通讯录未配置",
+        "通讯录写入失败",
+        "通讯录更新失败",
+        "灵魂条目读取失败",
+        "灵魂条目创建失败",
+        "灵魂条目更新失败",
+        "灵魂条目删除失败",
+        "灵魂注册表未配置",
+        "技能未配置",
+        "技能加载失败",
+        "技能参考加载失败",
+        "技能创建失败",
+        "技能更新失败",
+        "技能删除失败",
+        "技能安装失败",
+        "定时任务未配置",
+        "创建定时任务失败",
+        "更新定时任务失败",
+        "删除定时任务失败",
+        "联网搜索未启用",
+        "搜索失败",
+        "读取网页失败",
+        "尚未记录飞书主人",
+        "尚未记录 QQ 主人",
+        "飞书工具未配置",
+        "QQ 工具未配置",
+        "发送失败",
+        "图片查看未启用",
+        "图片输入未启用",
+        "图片不在允许范围",
+        "图片超过上限",
+        "读取图片失败",
+        "OCR 未启用",
+        "OCR 引擎不可用",
+        "OCR 失败",
+    ];
+    FAIL_PREFIXES
+        .iter()
+        .any(|prefix| result.starts_with(prefix))
 }
 
 #[allow(unused_imports)] // ToolSet 供未来 engine 显式引用

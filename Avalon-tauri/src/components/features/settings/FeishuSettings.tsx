@@ -26,8 +26,8 @@ const MENTION_OPTIONS = [
   { value: 'false', label: '群内任何消息都响应' },
 ];
 const SESSION_MODES = [
-  { value: 'isolated', label: 'isolated（每个聊天独立上下文）' },
-  { value: 'unified', label: 'unified（全部汇入同一会话）' },
+  { value: 'isolated', label: '每个聊天单独排队' },
+  { value: 'unified', label: '所有飞书聊天一起排队' },
 ];
 
 /** 状态轮询间隔。连接中／重连中时状态变化较快，3 秒足够跟上又不至于太吵 */
@@ -226,7 +226,7 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
       <Card
         eyebrow="行为"
         title="响应与会话"
-        description="谁能触发、群里怎么触发，以及各个聊天之间记忆是否隔离。"
+        description="设置触发条件和消息排队方式。桌面、飞书、QQ 和定时任务共享当前会话的历史与记忆。"
       >
         <div className={styles.grid}>
           <Dropdown
@@ -236,7 +236,7 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
             onChange={(v) => patch('group_require_mention', v === 'true')}
           />
           <Dropdown
-            label="会话隔离 session_mode"
+            label="消息排队"
             options={SESSION_MODES}
             value={config.session_mode}
             onChange={(v) => patch('session_mode', v as FeishuSessionMode)}
@@ -256,8 +256,8 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
           />
         </div>
         <p className={styles.hint}>
-          主人 open_id 已迁入「设置 → 通讯录」：第一个私聊并通过白名单校验的用户会被自动记录，
-          定时任务的推送靠它把结果发到你的手机上。误记录时可在通讯录顶部更正。
+          飞书尚未绑定主人时，请先用自己的账号私聊机器人。首位符合准入条件的私聊者会自动绑定，
+          白名单留空时所有人均可通过准入。绑定后可在「设置 → 通讯录」核对或更正。
         </p>
         <p className={styles.hint}>
           飞书的图片和文字是两条消息。填写询问文本后，收到图片只会先回复这句话并把图片挂起，

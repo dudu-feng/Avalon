@@ -9,21 +9,13 @@
 .ownerHead {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
 .ownerTitle {
   font: 500 13px/1.4 var(--font-sans);
   color: var(--foreground);
-}
-
-.ownerBadge {
-  padding: 1px 7px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--muted-foreground);
 }
 
 .ownerRow {

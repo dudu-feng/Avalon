@@ -13,6 +13,7 @@ import {
   markTaskRead,
   onTaskFinished,
   onTaskNotification,
+  onTaskRunUpdated,
   toggleScheduledTask,
   updateScheduledTask,
   type ScheduleKind,
@@ -25,6 +26,7 @@ interface SchedulerState {
 }
 
 let state: SchedulerState = { tasks: [], unread: 0, loaded: false };
+let refreshVersion = 0;
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -44,8 +46,10 @@ function getSnapshot(): SchedulerState {
 
 /** 拉取任务列表 + 未读数，替换 state 触发订阅者刷新（内部吞错，不向上抛） */
 export async function refreshScheduler() {
+  const version = ++refreshVersion;
   try {
     const [tasks, unread] = await Promise.all([listScheduledTasks(), getUnreadTaskCount()]);
+    if (version !== refreshVersion) return;
     state = { tasks, unread, loaded: true };
     emit();
   } catch (e) {
@@ -66,6 +70,9 @@ export function initScheduler() {
     initialized = false;
     console.error('订阅 task-finished 失败:', e);
   });
+  onTaskRunUpdated(() => {
+    void refreshScheduler();
+  }).catch((e) => console.error('订阅 task-run-updated 失败:', e));
   // 任务 notify_channel = desktop 时后端广播；WebView 的 Notification 会落到系统通知中心。
   // 权限未授予时先请求一次；失败只记日志，不影响任务本身。
   onTaskNotification(({ title, body }) => {

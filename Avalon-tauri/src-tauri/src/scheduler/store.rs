@@ -8,9 +8,7 @@ use std::sync::Mutex;
 
 use anyhow::{anyhow, Context, Result};
 
-use super::{
-    RunStatus, ScheduleType, ScheduledTask, TaskNotifyChannel, TaskSource, TaskRunMeta,
-};
+use super::{RunStatus, ScheduleType, ScheduledTask, TaskNotifyChannel, TaskRunMeta, TaskSource};
 
 /// agent 创建的任务数量上限（护栏）
 pub const AGENT_TASK_LIMIT: usize = 10;
@@ -64,6 +62,22 @@ impl TaskStore {
         }
     }
 
+    pub fn recover_interrupted(&self) -> Result<()> {
+        let mut tasks = self.inner.lock().unwrap();
+        let mut changed = false;
+        for run in tasks.iter_mut().flat_map(|task| &mut task.runs) {
+            if run.status == RunStatus::Running {
+                run.status = RunStatus::Interrupted;
+                run.read = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_locked(&tasks)?;
+        }
+        Ok(())
+    }
+
     /// 全部任务（创建时间倒序，最新在前）
     pub fn list(&self) -> Vec<ScheduledTask> {
         let mut tasks = self.inner.lock().unwrap().clone();
@@ -86,7 +100,10 @@ impl TaskStore {
 
         let mut tasks = self.inner.lock().unwrap();
         if source == TaskSource::Agent {
-            let count = tasks.iter().filter(|t| t.source == TaskSource::Agent).count();
+            let count = tasks
+                .iter()
+                .filter(|t| t.source == TaskSource::Agent)
+                .count();
             if count >= AGENT_TASK_LIMIT {
                 return Err(anyhow!(
                     "智能体创建的任务已达上限（{}），请先删除部分",
@@ -180,22 +197,83 @@ impl TaskStore {
             .collect()
     }
 
-    /// 记录一次执行结果：追加 run 元数据 + 更新 last_run_at，写回
-    pub fn mark_ran(&self, id: &str, status: RunStatus, notify_error: Option<String>) -> Result<()> {
-        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    /// 在启动 Agent 前登记执行。手动重跑通过原记录序号校验，避免重复提交。
+    pub(super) fn claim_run(
+        &self,
+        id: &str,
+        retry_of: Option<usize>,
+    ) -> Result<Option<(ScheduledTask, usize)>> {
+        let now = chrono::Local::now();
         let mut tasks = self.inner.lock().unwrap();
-        let task = tasks
+        let Some(index) = tasks.iter().position(|task| task.id == id) else {
+            return Ok(None);
+        };
+        let task = &tasks[index];
+        let due = super::is_due(task, now);
+        let eligible = match retry_of {
+            None => due,
+            Some(run_index) => {
+                task.runs.len().checked_sub(1) == Some(run_index)
+                    && task.runs[run_index].status == RunStatus::Interrupted
+            }
+        };
+        if !eligible {
+            return Ok(None);
+        }
+        let mut next = task.clone();
+        let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
+        if due {
+            next.last_run_at = Some(ts.clone());
+        }
+        let run_index = next.runs.len();
+        next.runs.push(TaskRunMeta {
+            triggered_at: ts,
+            status: RunStatus::Running,
+            read: true,
+            notify_error: None,
+        });
+        let previous = std::mem::replace(&mut tasks[index], next);
+        if let Err(error) = self.write_locked(&tasks) {
+            tasks[index] = previous;
+            return Err(error);
+        }
+        Ok(Some((tasks[index].clone(), run_index)))
+    }
+
+    pub(super) fn finish_run(&self, id: &str, run_index: usize, status: RunStatus) -> Result<()> {
+        self.update_run(id, run_index, |run| {
+            run.status = status;
+            run.read = false;
+        })
+    }
+
+    pub(super) fn record_notify_error(
+        &self,
+        id: &str,
+        run_index: usize,
+        error: String,
+    ) -> Result<()> {
+        self.update_run(id, run_index, |run| {
+            run.notify_error = Some(error);
+        })
+    }
+
+    fn update_run(
+        &self,
+        id: &str,
+        run_index: usize,
+        update: impl FnOnce(&mut TaskRunMeta),
+    ) -> Result<()> {
+        let mut tasks = self.inner.lock().unwrap();
+        if let Some(run) = tasks
             .iter_mut()
             .find(|t| t.id == id)
-            .ok_or_else(|| anyhow!("任务 '{id}' 不存在"))?;
-        task.last_run_at = Some(ts.clone());
-        task.runs.push(TaskRunMeta {
-            triggered_at: ts,
-            status,
-            read: false,
-            notify_error,
-        });
-        self.write_locked(&tasks[..])
+            .and_then(|task| task.runs.get_mut(run_index))
+        {
+            update(run);
+            self.write_locked(&tasks)?;
+        }
+        Ok(())
     }
 
     /// 清空某任务的未读标记（前端查看执行历史后调用）
@@ -235,5 +313,95 @@ impl TaskStore {
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("原子替换定时任务文件失败: {}", self.path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn due_task(store: &TaskStore) -> ScheduledTask {
+        let at = (chrono::Local::now() - chrono::Duration::minutes(5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        store
+            .create(
+                TaskSource::User,
+                "测试",
+                "测试",
+                ScheduleType::Once { at },
+                TaskNotifyChannel::None,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn test_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "avalon-scheduler-{}-{name}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn claim_survives_restart_and_manual_retry_creates_one_record() {
+        let path = test_path("interrupted");
+        let store = TaskStore::new(path.clone());
+        let task = due_task(&store);
+        let (_, first) = store.claim_run(&task.id, None).unwrap().unwrap();
+        assert!(store.claim_run(&task.id, None).unwrap().is_none());
+        drop(store);
+
+        let store = TaskStore::new(path.clone());
+        store.recover_interrupted().unwrap();
+        assert_eq!(store.list()[0].runs[first].status, RunStatus::Interrupted);
+        assert_eq!(store.unread_count(), 1);
+        assert!(store.claim_run(&task.id, None).unwrap().is_none());
+        let (_, retry) = store.claim_run(&task.id, Some(first)).unwrap().unwrap();
+        assert!(store.claim_run(&task.id, Some(first)).unwrap().is_none());
+        store
+            .finish_run(&task.id, retry, RunStatus::Succeeded)
+            .unwrap();
+        let task = &store.list()[0];
+        assert_eq!(task.runs[first].status, RunStatus::Interrupted);
+        assert_eq!(task.runs[retry].status, RunStatus::Succeeded);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn notification_failure_does_not_change_the_result_or_reopen_the_schedule() {
+        let path = test_path("notify");
+        let store = TaskStore::new(path.clone());
+        let task = due_task(&store);
+        let (_, index) = store.claim_run(&task.id, None).unwrap().unwrap();
+        store
+            .finish_run(&task.id, index, RunStatus::Succeeded)
+            .unwrap();
+        assert!(store.claim_run(&task.id, None).unwrap().is_none());
+        store
+            .record_notify_error(&task.id, index, "超时".into())
+            .unwrap();
+        drop(store);
+
+        let store = TaskStore::new(path.clone());
+        assert!(store.due_tasks().is_empty());
+        let result = &store.list()[0].runs[index];
+        assert_eq!(result.status, RunStatus::Succeeded);
+        assert_eq!(result.notify_error.as_deref(), Some("超时"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_claim_leaves_the_task_available_and_creates_no_run() {
+        let path = test_path("claim");
+        let store = TaskStore::new(path.clone());
+        let task = due_task(&store);
+        let blocked = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(store.claim_run(&task.id, None).is_err());
+        assert!(store.list()[0].runs.is_empty());
+        assert_eq!(store.due_tasks().len(), 1);
+        std::fs::remove_dir(blocked).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

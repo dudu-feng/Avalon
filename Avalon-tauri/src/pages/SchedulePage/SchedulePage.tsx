@@ -9,16 +9,23 @@ import { PageContainer, Badge, Button, Input, Modal, ConfirmDialog } from '../..
 import { MessageList } from '../../components/features/chat';
 import { loadTaskMessages } from '../../components/features/chat/useChatStore';
 import { useScheduler } from '../../hooks/useSchedulerStore';
-import type { ScheduleKind } from '../../lib/schedulerApi';
+import { retryInterruptedTask, type ScheduleKind } from '../../lib/schedulerApi';
 import type { ChatMessage } from '../../types/chat';
 import type {
   ScheduledTask,
+  RunStatus,
   ScheduleType,
   TaskNotifyChannel,
 } from '../../types/scheduler';
 import styles from './SchedulePage.module.css';
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const RUN_STATUS_LABELS: Record<RunStatus, string> = {
+  running: '执行中',
+  succeeded: '成功',
+  failed: '失败',
+  interrupted: '执行中断',
+};
 
 /** 新建/编辑表单的提交契约（通知目标空串在提交前归一为 null） */
 type TaskFormSubmit = (
@@ -51,7 +58,7 @@ function unreadOf(task: ScheduledTask): number {
 function lastRunText(task: ScheduledTask): string {
   if (task.runs.length === 0) return '尚未执行';
   const last = task.runs[task.runs.length - 1];
-  const base = `上次执行 ${last.triggered_at} · ${last.status === 'succeeded' ? '成功' : '失败'}`;
+  const base = `${last.triggered_at} · ${RUN_STATUS_LABELS[last.status]}`;
   return last.notify_error ? `${base} · 通知失败` : base;
 }
 
@@ -64,6 +71,8 @@ export function SchedulePage() {
 
   // 删除确认
   const [confirmDelete, setConfirmDelete] = useState<ScheduledTask | null>(null);
+  const [confirmRetry, setConfirmRetry] = useState<ScheduledTask | null>(null);
+  const [retryError, setRetryError] = useState('');
 
   // 执行历史（内部 TaskHistoryModal 用 useChat 驱动，可继续对话）
   const [viewing, setViewing] = useState<ScheduledTask | null>(null);
@@ -102,6 +111,18 @@ export function SchedulePage() {
     await remove(id);
   };
 
+  const doRetry = async () => {
+    if (!confirmRetry) return;
+    const task = confirmRetry;
+    setConfirmRetry(null);
+    setRetryError('');
+    try {
+      await retryInterruptedTask(task.id, task.runs.length - 1);
+    } catch (e) {
+      setRetryError(String(e));
+    }
+  };
+
   return (
     <PageContainer
       title="定时任务"
@@ -116,6 +137,7 @@ export function SchedulePage() {
           ＋ 新建任务
         </Button>
       </div>
+      {retryError && <p className={styles.error} role="alert">{retryError}</p>}
 
       {loaded && tasks.length === 0 ? (
         <div className={styles.empty}>
@@ -132,7 +154,7 @@ export function SchedulePage() {
                   <span className={styles.cardName}>{task.name}</span>
                   <div className={styles.badges}>
                     <Badge variant={task.enabled ? 'filled' : 'muted'}>
-                      {task.enabled ? '运行中' : '已停用'}
+                      {task.enabled ? '已启用' : '已停用'}
                     </Badge>
                     {task.source === 'agent' && <Badge variant="outline">agent</Badge>}
                     {u > 0 && <Badge variant="filled">{u}</Badge>}
@@ -142,6 +164,11 @@ export function SchedulePage() {
                 <p className={styles.cardPrompt}>{task.prompt}</p>
                 <p className={styles.cardMeta}>{lastRunText(task)}</p>
                 <div className={styles.cardActions}>
+                  {task.runs[task.runs.length - 1]?.status === 'interrupted' && (
+                    <Button variant="secondary" size="sm" onClick={() => setConfirmRetry(task)}>
+                      手动重跑
+                    </Button>
+                  )}
                   <Button variant="secondary" size="sm" onClick={() => viewHistory(task)}>
                     历史
                   </Button>
@@ -190,6 +217,14 @@ export function SchedulePage() {
         danger
         onConfirm={doDelete}
         onCancel={() => setConfirmDelete(null)}
+      />
+      <ConfirmDialog
+        open={confirmRetry != null}
+        title="重跑中断任务"
+        description={`「${confirmRetry?.name ?? ''}」可能已经完成了部分操作。确定按当前任务设置重新执行一次？`}
+        confirmText="重跑"
+        onConfirm={doRetry}
+        onCancel={() => setConfirmRetry(null)}
       />
     </PageContainer>
   );

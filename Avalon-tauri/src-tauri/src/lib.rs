@@ -26,6 +26,7 @@ mod vision;
 mod test_file; // 单元测试（仅 cargo test 编译）
 
 use std::sync::Arc;
+use tauri::Manager;
 
 use config::ConfigStore;
 use llm::LlmState;
@@ -231,12 +232,6 @@ pub fn run() {
         tool_set = tool_set.with_search(tool::web_tools::SearchClient::new(cfg.search.clone()));
         boot_log.push((log::Level::Info, "联网搜索工具已启用".to_string()));
     }
-    // session_mode 在统一会话后不再影响存储位置：所有来源都写入 main。
-    // 字段保留解析只为兼容旧配置，启动时提示一次（不按值判断，避免默认配置每次告警）
-    boot_log.push((
-        log::Level::Info,
-        "feishu.session_mode / qq.session_mode 已废弃：所有来源统一写入 main 会话".to_string(),
-    ));
     let tool_registry: Arc<dyn tool::ToolRegistry> = Arc::new(tool_set);
     let engine = Arc::new(engine::Engine::new(
         store.clone(),
@@ -339,6 +334,7 @@ pub fn run() {
             commands::scheduler::update_scheduled_task,
             commands::scheduler::mark_task_read,
             commands::scheduler::get_unread_task_count,
+            commands::scheduler::retry_interrupted_task,
             commands::channel::feishu_start,
             commands::channel::feishu_stop,
             commands::channel::feishu_status,
@@ -404,6 +400,9 @@ pub fn run() {
                 scheduler_contacts,
             ));
             let scheduler_tasks = scheduler_store.clone();
+            if let Err(error) = scheduler_tasks.recover_interrupted() {
+                log::error!(target: "scheduler", "保存中断任务失败: {error:#}");
+            }
             let scheduler = Arc::new(scheduler::Scheduler::new(
                 scheduler_engine,
                 scheduler_store,
@@ -411,6 +410,7 @@ pub fn run() {
                 notifier,
                 heart_handle.clone(),
             ));
+            app.manage(scheduler.clone());
             // 调度检查必须保持 30s 精度：固定任务，空闲也不降频
             {
                 let scheduler = scheduler.clone();

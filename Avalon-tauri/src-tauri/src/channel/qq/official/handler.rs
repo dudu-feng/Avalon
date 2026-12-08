@@ -117,7 +117,7 @@ impl MessageHandler {
             return Ok(());
         }
 
-        // 准入通过后才记主人：任意路人私聊一句不能把自己设成 owner
+        // 准入通过后才尝试绑定主人。白名单为空时，首位符合准入条件的私聊者生效。
         self.record_owner(&msg);
 
         self.dispatch(msg).await

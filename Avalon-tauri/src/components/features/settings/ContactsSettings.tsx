@@ -138,12 +138,19 @@ export function ContactsSettings() {
     <Card
       eyebrow="渠道"
       title="通讯录"
-      description="主人由渠道在首次私聊时自动记录；普通用户由智能体在对话中主动登记，不自动拉取群成员。主人只有 id 与昵称（画像归灵魂模块），用户只有 id、显示名和画像。"
+      description="在这里核对或更正各渠道的主人绑定，并管理智能体在对话中登记的用户。"
     >
       <div className={styles.owners}>
         <div className={styles.ownerHead}>
           <span className={styles.ownerTitle}>主人</span>
-          <span className={styles.ownerBadge}>系统自动记录</span>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={loading || savingOwner}
+            onClick={() => setReload((n) => n + 1)}
+          >
+            刷新绑定
+          </Button>
         </div>
         {OWNER_CHANNELS.map(({ key, label }) => {
           const owner = owners[key];
@@ -157,7 +164,7 @@ export function ContactsSettings() {
                     <span className={styles.id}>{owner.id}</span>
                   </>
                 ) : (
-                  <span className={styles.ownerEmpty}>未记录 · 首次私聊机器人后自动记录</span>
+                  <span className={styles.ownerEmpty}>未绑定 · 请先用自己的账号私聊机器人</span>
                 )}
               </div>
               <Button
@@ -171,7 +178,8 @@ export function ContactsSettings() {
           );
         })}
         <p className={styles.hint}>
-          主人只存 id 和昵称，没有用户画像；主人画像由灵魂模块维护。普通用户由智能体在对话中主动记录到下方列表。
+          每个渠道分别绑定。首位符合准入条件的私聊者会自动绑定为主人，无需提前查找账号 ID。
+          私聊后点击「刷新绑定」核对结果。
         </p>
       </div>
 
@@ -268,7 +276,7 @@ export function ContactsSettings() {
         open={Boolean(editingOwner)}
         onClose={() => !savingOwner && setEditingOwner(null)}
         title={editingOwner ? `更正${editingOwner.label}主人` : '更正主人'}
-        description="通常由首次私聊自动记录；这里用于纠正误记录。保存时自动补渠道前缀。"
+        description="填写正确的渠道账号 ID 后保存。主人权限和主动推送都将使用更新后的账号。"
         width={520}
         footer={
           <>

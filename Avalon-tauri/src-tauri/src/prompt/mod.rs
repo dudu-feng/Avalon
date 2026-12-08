@@ -88,10 +88,18 @@ impl PromptAssembler {
         }
         // 多来源与群聊规则对所有来源常驻，避免按当前渠道改写 system[0] 破坏前缀缓存。
         files.push(UNIFIED_SESSION_RULES.to_string());
+        files.push(TOOL_RETRY_RULES.to_string());
         Ok(assemble_stable_system_prompt(&files))
     }
 
 }
+
+const TOOL_RETRY_RULES: &str = "\
+## 工具失败处理
+
+- 工具失败后先检查错误和任务进展。只有在故障可能是暂时的情况下才重试同一调用。
+- 遇到持续失败时，修正有问题的参数、选择合理的替代工具，或说明已完成的工作、未完成的部分以及原因。
+- 收到同一调用已达失败上限的提示后，停止原样重试。只在确实能推进任务时继续调用其他工具。";
 
 /// 统一会话的固定安全规则（多来源 + 群聊/外部会话）。
 const UNIFIED_SESSION_RULES: &str = "\

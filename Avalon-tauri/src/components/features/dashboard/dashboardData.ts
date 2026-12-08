@@ -123,7 +123,7 @@ function countTaskRuns(tasks: ScheduledTask[]): { success: number; failure: numb
   for (const t of tasks) {
     for (const r of t.runs) {
       if (r.status === 'succeeded') success++;
-      else failure++;
+      else if (r.status === 'failed') failure++;
     }
   }
   return { success, failure };

@@ -211,13 +211,13 @@ pub struct VectorConfig {
     pub backend: VectorBackend,
 }
 
-/// 飞书会话隔离粒度
+/// 飞书渠道侧的消息排队分组
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FeishuSessionMode {
-    /// 每个聊天独立：私聊按人、群聊按群，上下文互不污染
+    /// 私聊按人、群聊按群，各自排队
     Isolated,
-    /// 所有飞书消息汇入同一个永恒会话（对齐 Python 版），跨群跨私聊记忆连贯
+    /// 所有飞书聊天共用渠道队列
     Unified,
 }
 
@@ -246,7 +246,7 @@ pub struct FeishuConfig {
     /// 避免把已经废弃的字段重新写回配置文件
     #[serde(default, skip_serializing)]
     pub owner_open_id: String,
-    /// 会话隔离粒度
+    /// 渠道侧的消息排队分组
     pub session_mode: FeishuSessionMode,
     /// 收到图片消息后、等用户说明意图前发送的询问文本。
     /// 外部渠道的图片与文字通常分两条消息到达，先确认再挂起，避免在用户
@@ -311,13 +311,13 @@ pub enum QqBackend {
     Onebot,
 }
 
-/// QQ 会话隔离粒度，语义与飞书一致
+/// QQ 渠道侧的消息排队分组，语义与飞书一致
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QqSessionMode {
-    /// 每个群 / 私聊独立上下文
+    /// 每个群或私聊单独排队
     Isolated,
-    /// 全部 QQ 消息汇入同一个会话
+    /// 所有 QQ 聊天共用渠道队列
     Unified,
 }
 
@@ -399,7 +399,7 @@ pub struct QqConfig {
     pub enabled: bool,
     /// 后端。official 是唯一实现的路径
     pub backend: QqBackend,
-    /// 会话隔离粒度
+    /// 渠道侧的消息排队分组
     pub session_mode: QqSessionMode,
     /// 群聊是否只响应 @ 机器人的消息。全量群消息模式下尤其重要
     pub group_require_mention: bool,

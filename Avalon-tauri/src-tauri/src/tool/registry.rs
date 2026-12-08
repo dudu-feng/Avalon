@@ -28,16 +28,16 @@ use super::memory_tools;
 use super::qq_tools;
 use super::sandbox::Sandbox;
 use super::scheduler_tools;
-use super::skill_tools;
-use super::soul_tools;
-use super::vision_tools;
-use super::web_tools::SearchClient;
-use super::{tool_scope, ToolContext, ToolRegistry, ToolScope};
 use super::schema::{
     contact_tool_defs, feishu_tool_defs, history_tool_defs, memory_tool_def, ocr_tool_def,
     qq_tool_defs, read_tool_result_def, scheduler_tool_defs, skill_tool_defs, soul_tool_defs,
     tool_defs, vision_tool_def, web_tool_defs, ToolDef,
 };
+use super::skill_tools;
+use super::soul_tools;
+use super::vision_tools;
+use super::web_tools::SearchClient;
+use super::{tool_scope, ToolContext, ToolRegistry, ToolScope};
 use crate::vision::VisionService;
 
 /// 工具注册表实现：基础文件/终端工具 + 可选记忆检索（注入 MemoryIndex 后启用）
@@ -291,7 +291,12 @@ impl ToolRegistry for ToolSet {
             .collect()
     }
 
-    async fn invoke_tool(&self, ctx: &ToolContext, name: &str, args: &Value) -> String {
+    async fn invoke_tool_result(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: &Value,
+    ) -> Result<String, String> {
         // schema 已经按上下文隐藏，这里再兜一层：模型可能凭历史记忆硬调工具名。
         // 非主人默认一个都不放行；白名单也只对 NonOwnerSafe 生效。
         if !ctx.is_owner {
@@ -303,11 +308,11 @@ impl ToolRegistry for ToolSet {
             let permitted = tool_scope(name) == ToolScope::NonOwnerSafe
                 && allow.iter().any(|allowed| allowed == name);
             if !permitted {
-                return "权限不足: 该工具未对非主人开放".to_string();
+                return Err("权限不足: 该工具未对非主人开放".to_string());
             }
         }
 
-        match name {
+        let output = match name {
             "record_user" => match &self.contacts {
                 Some(s) => contact_tools::record_user(args, s, ctx),
                 None => "通讯录未配置".to_string(),
@@ -328,10 +333,10 @@ impl ToolRegistry for ToolSet {
                 Some(s) => contact_tools::get_owner_contact(s, ctx),
                 None => "通讯录未配置".to_string(),
             },
-            "read_file" => fs_tools::read_file(args, &self.sandbox()),
+            "read_file" => return fs_tools::read_file(args, &self.sandbox()),
             "write_file" => fs_tools::write_file(args, &self.sandbox()),
             "delete_file" => fs_tools::delete_file(args, &self.sandbox()),
-            "run_shell_command" => fs_tools::run_shell_command(args, &self.sandbox()).await,
+            "run_shell_command" => return fs_tools::run_shell_command(args, &self.sandbox()).await,
             "get_directory_contents" => fs_tools::get_directory_contents(args, &self.sandbox()),
             "view_image" => match &self.vision {
                 Some(v) => {
@@ -446,6 +451,11 @@ impl ToolRegistry for ToolSet {
                 self.invoke_soul_mutation(|s| soul_tools::set_soul_entry_enabled(args, s))
             }
             _ => format!("未找到工具: {name}"),
+        };
+        if super::tool_failed(&output) {
+            Err(output)
+        } else {
+            Ok(output)
         }
     }
 }

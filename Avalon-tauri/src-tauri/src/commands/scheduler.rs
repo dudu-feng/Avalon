@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::scheduler::{
-    parse_schedule, ScheduledTask, TaskNotifyChannel, TaskSource, TaskStore,
+    parse_schedule, ScheduledTask, Scheduler, TaskNotifyChannel, TaskSource, TaskStore,
 };
 
 /// 创建定时任务（用户 UI 入口，source=User）。参数扁平化，返回完整任务。
@@ -20,9 +20,8 @@ pub fn create_scheduled_task(
     store: State<'_, Arc<TaskStore>>,
 ) -> Result<ScheduledTask, String> {
     let schedule = parse_schedule(&schedule_type, &schedule_value).map_err(|e| e.to_string())?;
-    let notify_channel =
-        TaskNotifyChannel::parse(notify_channel.as_deref().unwrap_or("none"))
-            .map_err(|e| e.to_string())?;
+    let notify_channel = TaskNotifyChannel::parse(notify_channel.as_deref().unwrap_or("none"))
+        .map_err(|e| e.to_string())?;
     store
         .create(
             TaskSource::User,
@@ -76,9 +75,8 @@ pub fn update_scheduled_task(
     store: State<'_, Arc<TaskStore>>,
 ) -> Result<ScheduledTask, String> {
     let schedule = parse_schedule(&schedule_type, &schedule_value).map_err(|e| e.to_string())?;
-    let notify_channel =
-        TaskNotifyChannel::parse(notify_channel.as_deref().unwrap_or("none"))
-            .map_err(|e| e.to_string())?;
+    let notify_channel = TaskNotifyChannel::parse(notify_channel.as_deref().unwrap_or("none"))
+        .map_err(|e| e.to_string())?;
     store
         .update(
             &task_id,
@@ -101,4 +99,15 @@ pub fn mark_task_read(task_id: String, store: State<'_, Arc<TaskStore>>) -> Resu
 #[tauri::command]
 pub fn get_unread_task_count(store: State<'_, Arc<TaskStore>>) -> Result<usize, String> {
     Ok(store.unread_count())
+}
+
+#[tauri::command]
+pub fn retry_interrupted_task(
+    task_id: String,
+    run_index: usize,
+    scheduler: State<'_, Arc<Scheduler>>,
+) -> Result<(), String> {
+    scheduler
+        .retry_interrupted(&task_id, run_index)
+        .map_err(|e| e.to_string())
 }

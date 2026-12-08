@@ -44,22 +44,15 @@ fn resolve_arg(args: &Value, key: &str, sb: &Sandbox) -> Result<PathBuf, String>
 }
 
 /// 读取指定文件内容（UTF-8 文本），超 5MB 截断
-pub fn read_file(args: &Value, sb: &Sandbox) -> String {
-    let file_path = match resolve_arg(args, "file_path", sb) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-
-    let file = match std::fs::File::open(&file_path) {
-        Ok(f) => f,
-        Err(e) => return format!("读取文件失败: {e}"),
-    };
+pub fn read_file(args: &Value, sb: &Sandbox) -> Result<String, String> {
+    let file_path = resolve_arg(args, "file_path", sb)?;
+    let file = std::fs::File::open(&file_path).map_err(|e| format!("读取文件失败: {e}"))?;
 
     // 多读 1 字节判断是否超限
     let mut buf = Vec::new();
-    if let Err(e) = file.take((MAX_READ + 1) as u64).read_to_end(&mut buf) {
-        return format!("读取文件失败: {e}");
-    }
+    file.take((MAX_READ + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取文件失败: {e}"))?;
     let truncated = buf.len() > MAX_READ;
     if truncated {
         buf.truncate(MAX_READ);
@@ -68,12 +61,12 @@ pub fn read_file(args: &Value, sb: &Sandbox) -> String {
     match String::from_utf8(buf) {
         Ok(content) => {
             if truncated {
-                format!("{content}\n...[文件过大，已截断前 5MB]")
+                Ok(format!("{content}\n...[文件过大，已截断前 5MB]"))
             } else {
-                content
+                Ok(content)
             }
         }
-        Err(_) => "读取文件失败: 文件不是有效的 UTF-8 文本（可能是二进制文件）".to_string(),
+        Err(_) => Err("读取文件失败: 文件不是有效的 UTF-8 文本（可能是二进制文件）".to_string()),
     }
 }
 
@@ -161,23 +154,20 @@ pub fn get_directory_contents(args: &Value, sb: &Sandbox) -> String {
 /// 这是白名单能成立的前提：交给 shell 解释的话，检查「第一个词是不是 ping」
 /// 挡不住 `ping x && del /s /q C:\`，而 && | > ; 在这里没有任何特殊含义。
 /// 副作用是管道与重定向也一并没了，这是设计取舍不是缺陷。
-pub async fn run_shell_command(args: &Value, sb: &Sandbox) -> String {
+pub async fn run_shell_command(args: &Value, sb: &Sandbox) -> Result<String, String> {
     let Some(command) = args.get("command").and_then(Value::as_str) else {
-        return "参数错误: 缺少 command 或类型应为字符串".to_string();
+        return Err("参数错误: 缺少 command 或类型应为字符串".to_string());
     };
 
     let exe = match sb.resolve_command(command) {
         Ok(p) => p,
         Err(e) => {
             log::warn!(target: "tool", "沙箱拦截终端命令: {command}（{e}）");
-            return format!("参数错误: {e}");
+            return Err(format!("参数错误: {e}"));
         }
     };
 
-    let argv = match parse_args(args) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
+    let argv = parse_args(args)?;
 
     let mut cmd = Command::new(&exe);
     cmd.args(&argv)
@@ -195,7 +185,7 @@ pub async fn run_shell_command(args: &Value, sb: &Sandbox) -> String {
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return format!("执行命令失败: {e}"),
+        Err(e) => return Err(format!("执行命令失败: {e}")),
     };
     let pid = child.id();
 
@@ -210,13 +200,17 @@ pub async fn run_shell_command(args: &Value, sb: &Sandbox) -> String {
             out.push_str(&err);
             if code != 0 {
                 out.push_str(&format!("\n[退出码: {code}]"));
+                return Err(out);
             }
-            out
+            Ok(out)
         }
-        Ok(Err(e)) => format!("执行命令失败: {e}"),
+        Ok(Err(e)) => Err(format!("执行命令失败: {e}")),
         Err(_) => {
             kill_tree(pid);
-            format!("执行命令超时（{} 秒），已终止", SHELL_TIMEOUT.as_secs())
+            Err(format!(
+                "执行命令超时（{} 秒），已终止",
+                SHELL_TIMEOUT.as_secs()
+            ))
         }
     }
 }
@@ -348,16 +342,21 @@ mod tests {
         let p = workspace("rw").join("子目录/笔记.txt");
         let p = p.to_str().unwrap();
 
-        let out = write_file(&json!({"file_path": p, "content": "内容"}), &sb);
+        let content = "读取文件失败: 这是文件里的文字";
+        let out = write_file(&json!({"file_path": p, "content": content}), &sb);
         assert!(out.contains("写入成功"), "实际: {out}");
-        assert_eq!(read_file(&json!({"file_path": p}), &sb), "内容");
+        assert_eq!(read_file(&json!({"file_path": p}), &sb).unwrap(), content);
         assert!(delete_file(&json!({"file_path": p}), &sb).contains("已删除"));
     }
 
     #[test]
     fn 越界读取被拒且不落到磁盘操作() {
         // 拒绝必须发生在 open 之前，错误里不能出现「系统找不到文件」这类 IO 措辞
-        let out = read_file(&json!({"file_path": "../../Avalon-config.toml"}), &sb("deny"));
+        let out = read_file(
+            &json!({"file_path": "../../Avalon-config.toml"}),
+            &sb("deny"),
+        )
+        .unwrap_err();
         assert!(out.starts_with("参数错误"), "实际: {out}");
     }
 
@@ -387,7 +386,9 @@ mod tests {
 
     #[tokio::test]
     async fn 白名单命令能正常执行() {
-        let out = run_shell_command(&json!({"command": "hostname"}), &sb("run")).await;
+        let out = run_shell_command(&json!({"command": "hostname"}), &sb("run"))
+            .await
+            .unwrap();
         assert!(!out.is_empty());
         assert!(!out.starts_with("参数错误"), "实际: {out}");
         assert!(!out.starts_with("执行命令失败"), "实际: {out}");
@@ -402,7 +403,7 @@ mod tests {
         let target = ws.join("被重定向出来的文件.txt");
         let _ = std::fs::remove_file(&target);
 
-        run_shell_command(
+        let _ = run_shell_command(
             &json!({"command": "hostname", "args": [">", target.to_str().unwrap()]}),
             &sb("meta"),
         )
@@ -413,14 +414,18 @@ mod tests {
 
     #[tokio::test]
     async fn 白名单外的命令被拒() {
-        let out = run_shell_command(&json!({"command": "curl"}), &sb("deny3")).await;
+        let out = run_shell_command(&json!({"command": "curl"}), &sb("deny3"))
+            .await
+            .unwrap_err();
         assert!(out.starts_with("参数错误"), "实际: {out}");
         assert!(out.contains("不在白名单"), "实际: {out}");
     }
 
     #[tokio::test]
     async fn 旧形态整串命令给出迁移提示() {
-        let out = run_shell_command(&json!({"command": "ping -n 1 127.0.0.1"}), &sb("legacy")).await;
+        let out = run_shell_command(&json!({"command": "ping -n 1 127.0.0.1"}), &sb("legacy"))
+            .await
+            .unwrap_err();
         assert!(out.contains("args"), "实际: {out}");
     }
 }

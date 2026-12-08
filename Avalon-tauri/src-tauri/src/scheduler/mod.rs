@@ -41,8 +41,10 @@ pub enum TaskSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    Running,
     Succeeded,
     Failed,
+    Interrupted,
 }
 
 /// 任务结果通知渠道
@@ -162,7 +164,7 @@ pub fn parse_schedule(schedule_type: &str, schedule_value: &str) -> Result<Sched
 
 /// 判断任务此刻是否到期（启用 + 已到触发时刻 + 本周期尚未执行）
 pub fn is_due(task: &ScheduledTask, now: DateTime<Local>) -> bool {
-    if !task.enabled {
+    if !task.enabled || task.runs.last().is_some_and(|run| run.status == RunStatus::Running) {
         return false;
     }
     let today = now.format("%Y-%m-%d").to_string();

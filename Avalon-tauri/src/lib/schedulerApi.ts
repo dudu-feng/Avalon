@@ -70,6 +70,14 @@ export async function markTaskRead(taskId: string): Promise<void> {
   await invoke('mark_task_read', { taskId });
 }
 
+export async function retryInterruptedTask(taskId: string, runIndex: number): Promise<void> {
+  await invoke('retry_interrupted_task', { taskId, runIndex });
+}
+
+export async function onTaskRunUpdated(cb: () => void): Promise<() => void> {
+  return listen('task-run-updated', cb);
+}
+
 /** 全部任务未读执行总数（驱动侧边栏角标） */
 export async function getUnreadTaskCount(): Promise<number> {
   return invoke<number>('get_unread_task_count');
