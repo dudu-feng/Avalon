@@ -76,6 +76,16 @@ npm run tauri dev
 
 大部分配置项在应用内「设置」页就能改，改完即时生效；标注「需重启」的除外。
 
+### Rust 测试
+
+在 `Avalon-tauri/src-tauri` 运行 `cargo test --locked` 可执行仓库内的 Rust 测试。个人自测放在 Git 忽略的 `src/test_file/`。已在本机准备好该目录时，可在 PowerShell 显式启用。
+
+```powershell
+$env:AVALON_LOCAL_TESTS = '1'
+try { cargo test --locked test_file:: }
+finally { Remove-Item Env:AVALON_LOCAL_TESTS }
+```
+
 ### 接入飞书（可选）
 
 在飞书开放平台创建一个**企业自建应用**（商店应用无法使用长连接），然后：

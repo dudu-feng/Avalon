@@ -22,8 +22,8 @@ mod usage;
 mod vector;
 mod vision;
 
-#[cfg(test)]
-mod test_file; // 单元测试（仅 cargo test 编译）
+#[cfg(all(test, avalon_local_tests))]
+mod test_file;
 
 use std::sync::Arc;
 use tauri::Manager;

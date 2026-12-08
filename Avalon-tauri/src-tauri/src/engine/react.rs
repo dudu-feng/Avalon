@@ -34,8 +34,7 @@ use super::events::EngineEvent;
 use super::history;
 use super::{until_stopped, RunContext, RunOutcome, UserInput};
 
-#[cfg(test)]
-#[allow(unused_imports)]
+#[cfg(all(test, avalon_local_tests))]
 pub(crate) use crate::tool::tool_failed;
 
 const TOOL_FAILURE_LIMIT: usize = 5;

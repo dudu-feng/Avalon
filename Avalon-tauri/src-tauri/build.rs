@@ -1,4 +1,14 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=AVALON_LOCAL_TESTS");
+    println!("cargo:rustc-check-cfg=cfg(avalon_local_tests)");
+    if std::env::var("AVALON_LOCAL_TESTS").as_deref() == Ok("1") {
+        assert!(
+            std::path::Path::new("src/test_file/mod.rs").is_file(),
+            "AVALON_LOCAL_TESTS=1 需要本地自测入口 src/test_file/mod.rs"
+        );
+        println!("cargo:rustc-cfg=avalon_local_tests");
+    }
+
     // Windows 清单注入策略：
     //
     // tauri-build 默认会生成一份只含 Common-Controls v6 依赖的清单，并通过
