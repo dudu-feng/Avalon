@@ -111,11 +111,10 @@ impl FileSessionStore {
     /// `super_compressed` 只有一层，不再对摘要反复做二级嵌套。
     async fn progressive_summarize(&self, data: &mut SessionData) -> Result<()> {
         let max_chunks = self.config.get().session_memory.max_chunks;
-        // max_chunks < 2 时 merge_batch < 1，无意义，跳过
-        if max_chunks < 2 || data.compressed.len() <= max_chunks {
+        let merge_batch = rolling_merge_count(data.compressed.len(), max_chunks);
+        if merge_batch == 0 {
             return Ok(());
         }
-        let merge_batch = max_chunks / 2;
 
         let old_rolling = data.super_compressed.clone();
         let old_chunks: Vec<CompressedChunk> = data.compressed[..merge_batch].to_vec();
@@ -226,6 +225,23 @@ impl FileSessionStore {
         );
         Ok(())
     }
+}
+
+fn rolling_merge_count(chunks: usize, max_chunks: usize) -> usize {
+    // 0 沿用关闭滚动合并的语义。调低上限时，一次至少合并超出的块。
+    if max_chunks == 0 || chunks <= max_chunks {
+        return 0;
+    }
+    (max_chunks / 2).max(chunks - max_chunks)
+}
+
+#[cfg(test)]
+#[test]
+fn rolling_merge_keeps_the_configured_maximum_even_after_lowering_it() {
+    assert_eq!(rolling_merge_count(2, 1), 1);
+    assert_eq!(rolling_merge_count(9, 2), 7);
+    assert_eq!(rolling_merge_count(11, 10), 5);
+    assert_eq!(rolling_merge_count(3, 0), 0);
 }
 
 /// 压缩块 → 滚动摘要提示词的结构化载荷

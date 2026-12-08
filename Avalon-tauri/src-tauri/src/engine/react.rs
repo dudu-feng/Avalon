@@ -81,7 +81,7 @@ const NON_OWNER_TOOL_RULE: &str = "[本轮限制: 只能调用本轮提供的工
 ///
 /// 请求上下文是追加式的：不做轮组选择、不做预算裁剪。历史超出预算时由
 /// 压缩把全部未压缩消息转成摘要，而不是在每次请求时移动前缀。
-/// 固定部分（system / tools / 记忆 / 当前输入）已经超过输入预算时直接报错。
+/// 固定部分超过输入预算时直接报错；包含历史的请求由运行循环在发送前预检。
 fn plan_context(
     system_prompt: &str,
     session: &SessionData,
@@ -98,29 +98,33 @@ fn plan_context(
         messages.push(json!({"role": "system", "content": memory_block}));
     }
 
+    // current_user 是正文，预算按实际发送的 role=user 消息计算。
+    let current_user = json!({"role": "user", "content": current_user});
     let fixed_tokens = estimate_messages_tokens(&messages)
         .saturating_add(estimate_tools_tokens(tools_schema))
-        .saturating_add(estimate_message_tokens(current_user));
+        .saturating_add(estimate_message_tokens(&current_user));
     if fixed_tokens > budget.input_budget {
-        anyhow::bail!(
-            "当前输入预计 {fixed_tokens} tokens，超过模型输入预算 {}（窗口 {}，输出预留 {}，安全余量 {}），请缩短输入或切换到更大上下文的模型",
-            budget.input_budget,
-            budget.context_window,
-            budget.max_output_tokens,
-            budget.safety_margin
-        );
+        return Err(context_budget_error(fixed_tokens, budget));
     }
 
     messages.extend(build_history_messages(session));
-    // current_user 是本轮 content（字符串或图文 parts 数组），必须包成完整的
-    // role=user 消息对象；直接 push 会让 OpenAI 兼容接口收到裸字符串并报 422。
-    messages.push(json!({"role": "user", "content": current_user.clone()}));
+    messages.push(current_user);
     Ok(messages)
+}
+
+fn context_budget_error(tokens: usize, budget: ContextBudget) -> anyhow::Error {
+    anyhow::anyhow!(
+        "当前上下文预计 {tokens} tokens，超过模型输入预算 {}（窗口 {}，输出预留 {}，安全余量 {}）。请缩短输入或切换到上下文窗口更大的模型。",
+        budget.input_budget,
+        budget.context_window,
+        budget.max_output_tokens,
+        budget.safety_margin
+    )
 }
 
 /// 下一次请求的输入锚点：上一次真实请求的 input + output。
 ///
-/// 模型切换后旧锚点不再可比，返回 0（本次跳过检查，直接发送并重新锚定）。
+/// 模型切换后旧锚点不再可比，返回 0，预检会用实际组装的请求估算。
 fn anchor_tokens(session: &SessionData, model_name: &str) -> usize {
     if session.stats.last_model != model_name {
         return 0;
@@ -129,6 +133,15 @@ fn anchor_tokens(session: &SessionData, model_name: &str) -> usize {
         .stats
         .last_input_tokens
         .saturating_add(session.stats.last_output_tokens)
+}
+
+fn should_compress_history(
+    estimated: usize,
+    first_request_anchor: Option<usize>,
+    budget: ContextBudget,
+) -> bool {
+    estimated > budget.input_budget
+        || first_request_anchor.is_some_and(|anchor| estimated.max(anchor) >= budget.trigger_tokens)
 }
 
 /// ReAct 循环核心（依赖 trait object，可注入 mock 单测循环逻辑）
@@ -217,38 +230,6 @@ where
     // 当前轮前缀与历史轮共用同一渲染；限制只加在本轮，已生成的历史保持不变。
     let user_content = apply_current_user_prefix(user_content, &origin, &now, restriction);
 
-    // 预检：用上一次真实请求的 input + output 作为锚点，加上当前 user 估算，
-    // 判断下一轮是否会越过触发线。锚点为 0（新会话 / 刚压缩 / 换模型）时直接发送，
-    // 不做全量估算，由 provider 返回的 usage 重新锚定。
-    let anchor = anchor_tokens(&session_data, &model_name);
-    let predicted = anchor.saturating_add(estimate_message_tokens(&user_content));
-    if anchor > 0 && predicted >= budget.trigger_tokens && !session_data.messages.is_empty() {
-        on_event(EngineEvent::CompressStart);
-        let Some(compressed) = until_stopped(cancel, session.compress_session()).await else {
-            on_event(EngineEvent::CompressDone {
-                success: false,
-                error: Some("已停止压缩等待".into()),
-            });
-            return finish_stopped_input(&input, &origin, vision, session, on_event);
-        };
-        match &compressed {
-            Ok(_) => on_event(EngineEvent::CompressDone {
-                success: true,
-                error: None,
-            }),
-            Err(e) => {
-                log::warn!(target: "session", "预检压缩失败: {e:#}");
-                on_event(EngineEvent::CompressDone {
-                    success: false,
-                    error: Some(e.to_string()),
-                });
-            }
-        }
-        if matches!(compressed, Ok(true)) {
-            session_data = session.get_current_session()?;
-        }
-    }
-
     if *cancel.borrow() {
         return finish_stopped_input(&input, &origin, vision, session, on_event);
     }
@@ -262,6 +243,14 @@ where
         budget,
         cfg.session_memory.context_chunks,
     )?;
+    let tool_tokens = estimate_tools_tokens(&tools_schema);
+    let mut base_len = messages.len();
+    let mut first_request_anchor = Some(
+        anchor_tokens(&session_data, &model_name)
+            .saturating_add(estimate_message_tokens(&messages[base_len - 1])),
+    );
+    let mut tried_history_compression = false;
+    let mut budget_error = None;
 
     // 持久化轨迹（user + 每轮 assistant + tool 消息）+ 跨轮累积的正文/思考/用量。
     // 用 for_history —— 落盘只存原文，来源信息由 meta 结构化承载，不重复写进正文。
@@ -280,6 +269,58 @@ where
     let mut last_round_usage = TokenUsage::default();
     let mut last_round_model = model_name.clone();
     while !*cancel.borrow() {
+        let mut estimated = estimate_messages_tokens(&messages).saturating_add(tool_tokens);
+        if !tried_history_compression
+            && !session_data.messages.is_empty()
+            && should_compress_history(estimated, first_request_anchor, budget)
+        {
+            tried_history_compression = true;
+            on_event(EngineEvent::CompressStart);
+            let compressed = until_stopped(cancel, session.compress_session()).await;
+            let (success, error) = match &compressed {
+                Some(Ok(_)) => (true, None),
+                Some(Err(e)) => {
+                    log::warn!(target: "session", "请求前压缩失败: {e:#}");
+                    (false, Some(e.to_string()))
+                }
+                None => (false, Some("已停止压缩等待".into())),
+            };
+            on_event(EngineEvent::CompressDone { success, error });
+            if compressed.is_none() {
+                break;
+            }
+            if matches!(compressed, Some(Ok(true))) {
+                let compacted = session.get_current_session().and_then(|data| {
+                    session_data = data;
+                    plan_context(
+                        &system_prompt,
+                        &session_data,
+                        &user_content,
+                        &tools_schema,
+                        budget,
+                        cfg.session_memory.context_chunks,
+                    )
+                });
+                match compacted {
+                    Ok(mut compacted) => {
+                        let in_flight = messages.drain(base_len..);
+                        base_len = compacted.len();
+                        compacted.extend(in_flight);
+                        messages = compacted;
+                        estimated = estimate_messages_tokens(&messages).saturating_add(tool_tokens);
+                    }
+                    Err(error) => {
+                        budget_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if estimated > budget.input_budget {
+            budget_error = Some(context_budget_error(estimated, budget));
+            break;
+        }
+        first_request_anchor = None;
         // 轮次边界：每轮大模型调用开始前发标记，前端据此封口上一轮气泡、开新气泡
         on_event(EngineEvent::RoundStart);
         let mut partial_message = String::new();
@@ -431,7 +472,7 @@ where
     if cancelled {
         history::mark_stopped(&mut persisted, partial_reply, &origin);
         session.update_current_session(&persisted)?;
-    } else {
+    } else if budget_error.is_none() || persisted.len() > 1 {
         session.update_current_session(&persisted)?;
         // 会话已提交，记录最后一轮真实用量，作为下一次请求的锚点。
         if let Err(e) = session.record_request_usage(&last_round_model, &last_round_usage) {
@@ -447,6 +488,14 @@ where
     if cancelled {
         on_event(EngineEvent::Stopped);
         return Ok(RunOutcome::Stopped);
+    }
+
+    if let Some(error) = budget_error {
+        on_event(EngineEvent::Error {
+            code: 2,
+            message: error.to_string(),
+        });
+        return Err(error);
     }
 
     if blocked_tool_round {
@@ -773,6 +822,39 @@ mod tests {
         assert_eq!(last["content"], current);
         assert!(messages.iter().all(|m| m.is_object()));
         assert!(messages.iter().all(|m| m.get("role").is_some()));
+    }
+
+    #[test]
+    fn history_crossing_the_trigger_compresses_even_without_a_model_usage_anchor() {
+        let mut session = SessionData::empty();
+        session.messages.push(history::user_entry(&"测".repeat(120), None, ""));
+        let budget = ContextBudget {
+            input_budget: 180,
+            trigger_tokens: 100,
+            ..test_budget()
+        };
+        let messages = plan_context("s", &session, &json!("接着聊"), &[], budget, 0).unwrap();
+        let estimated = estimate_messages_tokens(&messages);
+        assert_eq!(anchor_tokens(&session, "new-model"), 0);
+        assert!(estimated < budget.input_budget);
+        assert!(should_compress_history(estimated, Some(0), budget));
+        assert!(!should_compress_history(estimated, None, budget));
+    }
+
+    #[test]
+    fn tool_results_count_toward_later_requests_and_trigger_compression_on_overflow() {
+        let session = SessionData::empty();
+        let budget = ContextBudget {
+            input_budget: 100,
+            trigger_tokens: 80,
+            ..test_budget()
+        };
+        let mut messages = plan_context("s", &session, &json!("查询"), &[], budget, 0).unwrap();
+        assert!(!should_compress_history(estimate_messages_tokens(&messages), None, budget));
+        messages.push(json!({"role": "tool", "tool_call_id": "tool-1", "content": "测".repeat(100)}));
+        let estimated = estimate_messages_tokens(&messages);
+        assert!(should_compress_history(estimated, None, budget));
+        assert!(context_budget_error(estimated, budget).to_string().contains("超过模型输入预算"));
     }
 
     /// 固定部分（system + tools + 当前输入）已超预算时必须直接报错，
