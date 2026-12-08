@@ -7,13 +7,11 @@
 
 #![allow(dead_code)]
 
-use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::collections::HashMap;
 
 use anyhow::Result;
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
 use crate::channel::contact::ContactStore;
 use crate::config::ConfigStore;
@@ -30,11 +28,11 @@ use crate::session::{
 };
 use crate::tool::{ToolContext, ToolRegistry};
 use crate::usage::UsageStore;
-use crate::vision::VisionService;
+use crate::vision::{VisionService, MAX_ATTACHMENTS_PER_MESSAGE};
 
 use super::events::EngineEvent;
 use super::history;
-use super::{RunContext, UserInput};
+use super::{until_stopped, RunContext, RunOutcome, UserInput};
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -146,9 +144,9 @@ pub(crate) async fn run_loop<F>(
     usage: &UsageStore,
     vision: &VisionService,
     contacts: &ContactStore,
-    cancel: &AtomicBool,
+    cancel: &mut watch::Receiver<bool>,
     on_event: &mut F,
-) -> Result<()>
+) -> Result<RunOutcome>
 where
     F: FnMut(EngineEvent) + Send,
 {
@@ -159,6 +157,9 @@ where
         input.meta.take().or_else(|| Some(run.origin.clone())),
         contacts,
     );
+    if *cancel.borrow() {
+        return finish_stopped_input(&input, &origin, vision, session, on_event);
+    }
     let tool_ctx = ToolContext::from_origin(&origin);
     let tools_schema = tools.get_tools_schema(&tool_ctx);
     let cfg = config.get();
@@ -195,9 +196,15 @@ where
         )
     } else {
         let paths: Vec<String> = input.attachments.iter().map(|a| a.path.clone()).collect();
-        vision
-            .build_user_message(input.for_model, &paths, active_supports_vision)
-            .await?
+        let Some(prepared) = until_stopped(
+            cancel,
+            vision.build_user_message(input.for_model, &paths, active_supports_vision),
+        )
+        .await
+        else {
+            return finish_stopped_input(&input, &origin, vision, session, on_event);
+        };
+        prepared?
     };
     // 附件快照（路径 + 观察）并入 origin，后续轮次不再重发图片字节。
     if !attachments.is_empty() {
@@ -217,7 +224,13 @@ where
     let predicted = anchor.saturating_add(estimate_message_tokens(&user_content));
     if anchor > 0 && predicted >= budget.trigger_tokens && !session_data.messages.is_empty() {
         on_event(EngineEvent::CompressStart);
-        let compressed = session.compress_session().await;
+        let Some(compressed) = until_stopped(cancel, session.compress_session()).await else {
+            on_event(EngineEvent::CompressDone {
+                success: false,
+                error: Some("已停止压缩等待".into()),
+            });
+            return finish_stopped_input(&input, &origin, vision, session, on_event);
+        };
         match &compressed {
             Ok(_) => on_event(EngineEvent::CompressDone {
                 success: true,
@@ -236,6 +249,9 @@ where
         }
     }
 
+    if *cancel.borrow() {
+        return finish_stopped_input(&input, &origin, vision, session, on_event);
+    }
     // 本轮 messages：稳定 system + 长期记忆 + 全部未压缩历史 + 当前 user，
     // 循环内再累加 assistant(tool_calls)/tool 消息。
     let mut messages = plan_context(
@@ -257,39 +273,41 @@ where
     let mut accumulated_usage = TokenUsage::default();
     let mut tool_failures = ToolFailureCounts::new();
     let mut blocked_tool_round = false;
+    let mut partial_reply = None;
 
-    // 用户主动中断时，本轮轨迹整体丢弃，不写入存储。
-    let mut cancelled = false;
     // 只保留最后一轮的真实用量：下一轮请求的锚点是「最后一次 input + output」，
     // 而不是整个 ReAct 循环所有轮次的累加值。
     let mut last_round_usage = TokenUsage::default();
     let mut last_round_model = model_name.clone();
-    let last_result = loop {
-        // 取消检查：新一轮发起前已停止，则直接收尾（不再发请求）
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break ChatResult {
-                message: accumulated_message.clone(),
-                thought: accumulated_thought.clone(),
-                tool_calls: Vec::new(),
-                usage: accumulated_usage.clone(),
-                model: model_name.clone(),
-            };
-        }
+    while !*cancel.borrow() {
         // 轮次边界：每轮大模型调用开始前发标记，前端据此封口上一轮气泡、开新气泡
         on_event(EngineEvent::RoundStart);
-        let mut result = match client
-            .chat_stream(&messages, &tools_schema, cancel, |ev| match ev {
-                StreamEvent::ThoughtDelta { delta } => {
-                    on_event(EngineEvent::ThoughtDelta { delta })
-                }
-                StreamEvent::MessageDelta { delta } => {
-                    on_event(EngineEvent::MessageDelta { delta })
-                }
-                StreamEvent::Done { .. } => {}
-            })
-            .await
-        {
+        let mut partial_message = String::new();
+        let mut partial_thought = String::new();
+        let request = client.chat_stream(&messages, &tools_schema, |ev| match ev {
+            StreamEvent::ThoughtDelta { delta } => {
+                partial_thought.push_str(&delta);
+                on_event(EngineEvent::ThoughtDelta { delta });
+            }
+            StreamEvent::MessageDelta { delta } => {
+                partial_message.push_str(&delta);
+                on_event(EngineEvent::MessageDelta { delta });
+            }
+            StreamEvent::Done { .. } => {}
+        });
+        let Some(response) = until_stopped(cancel, request).await else {
+            if !partial_message.is_empty() || !partial_thought.is_empty() {
+                partial_reply = Some(ChatResult {
+                    message: partial_message,
+                    thought: partial_thought,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    model: model_name.clone(),
+                });
+            }
+            break;
+        };
+        let mut result = match response {
             Ok(r) => r,
             Err(e) => {
                 // 后续轮请求失败（5xx / 超时）时，前面已完成的 assistant + 工具链是完整的，
@@ -332,26 +350,8 @@ where
         // 持久化本轮 assistant 消息（中间 tool_calls 轮 / 最终正文轮都存）
         persisted.push(history::assistant_entry(&result, &origin));
 
-        // 取消检查：本轮流式被中断，不再执行工具、不进入下一轮
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break ChatResult {
-                message: accumulated_message.clone(),
-                thought: accumulated_thought.clone(),
-                tool_calls: Vec::new(),
-                usage: accumulated_usage.clone(),
-                model: model_name.clone(),
-            };
-        }
-
-        if result.tool_calls.is_empty() {
-            break ChatResult {
-                message: accumulated_message,
-                thought: accumulated_thought,
-                tool_calls: Vec::new(),
-                usage: accumulated_usage,
-                model: model_name.clone(),
-            };
+        if *cancel.borrow() || result.tool_calls.is_empty() {
+            break;
         }
 
         // 追加 assistant 消息（tool_calls 转 OpenAI 格式，arguments 序列化为字符串）
@@ -360,9 +360,8 @@ where
         // 逐个执行工具，回填 role=tool，推前端事件，记精简记录
         let mut any_tool_attempted = false;
         for tc in &result.tool_calls {
-            // 已请求停止：本轮轨迹整体丢弃，剩余工具不能再产生副作用（写文件 / 执行命令）
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
+            // 停止只拦截后续工具。已经进入 attempt_tool 的调用会执行完。
+            if *cancel.borrow() {
                 break;
             }
             on_event(EngineEvent::ToolCall {
@@ -411,29 +410,27 @@ where
                 "content": model_content,
             }));
         }
-        if !cancelled && !any_tool_attempted {
+        if !any_tool_attempted {
             blocked_tool_round = true;
-            break ChatResult {
-                message: accumulated_message,
-                thought: accumulated_thought,
-                tool_calls: Vec::new(),
-                usage: accumulated_usage,
-                model: model_name.clone(),
-            };
+            break;
         }
+    }
+
+    let cancelled = cancel.has_changed().is_err() || *cancel.borrow();
+    let last_result = ChatResult {
+        message: accumulated_message,
+        thought: accumulated_thought,
+        tool_calls: Vec::new(),
+        usage: accumulated_usage,
+        model: model_name.clone(),
     };
 
-    // 每轮收尾：先持久化轨迹（中断则整轮丢弃），再发 Done（模型回答完成，前端光标停），
+    // 每轮收尾：先持久化轨迹，再通知前端结束。
     // 最后做压缩维护。Done 与压缩解耦 —— 压缩里藏着非流式 LLM 调用，若排在 Done 之前，
     // 会把「回答已结束」的信号拖到压缩完成后才发，前端气泡光标会一直跳。
     if cancelled {
-        // 中断的轮次不落盘：用户提问、已生成内容、已执行的工具结果一起丢弃，
-        // 存储回到本轮开始前的状态。前端在停止前已明确提示本轮历史会丢失。
-        log::info!(
-            target: "session",
-            "对话被中断，丢弃本轮未落盘轨迹 {} 条",
-            persisted.len()
-        );
+        history::mark_stopped(&mut persisted, partial_reply, &origin);
+        session.update_current_session(&persisted)?;
     } else {
         session.update_current_session(&persisted)?;
         // 会话已提交，记录最后一轮真实用量，作为下一次请求的锚点。
@@ -445,6 +442,11 @@ where
     // 旁路统计：失败只记日志，绝不把 chat 主流程带崩（决策 D5）
     if let Err(e) = usage.record_usage(&last_result.model, &last_result.usage) {
         log::warn!(target: "usage", "记录 token 用量失败: {e}");
+    }
+
+    if cancelled {
+        on_event(EngineEvent::Stopped);
+        return Ok(RunOutcome::Stopped);
     }
 
     if blocked_tool_round {
@@ -462,36 +464,85 @@ where
 
     // 机会压缩：先发「压缩中」气泡可视化，再串行执行（决策 D3：init/save 留给调用方）。
     // 压缩是读改写 current 的临界区，串行保证不丢消息；这里只把它挪出「消息结束」的关键路径。
-    // 中断轮次不落盘，也不进入压缩维护 —— 存储没有变化，无需为被丢弃的内容再跑一次模型。
-    if !cancelled {
-        let latest = session.get_current_session()?;
-        let anchor = anchor_tokens(&latest, &model_name);
-        if anchor >= budget.trigger_tokens && !latest.messages.is_empty() {
-            on_event(EngineEvent::CompressStart);
-            match session.auto_compress_check(anchor, false).await {
-                Ok(_) => on_event(EngineEvent::CompressDone {
-                    success: true,
-                    error: None,
-                }),
-                Err(e) => {
-                    log::warn!(target: "session", "自动压缩失败: {e:#}");
-                    on_event(EngineEvent::CompressDone {
-                        success: false,
-                        error: Some(e.to_string()),
-                    });
-                }
+    let latest = session.get_current_session()?;
+    let anchor = anchor_tokens(&latest, &model_name);
+    if anchor >= budget.trigger_tokens && !latest.messages.is_empty() {
+        on_event(EngineEvent::CompressStart);
+        match until_stopped(cancel, session.auto_compress_check(anchor, false)).await {
+            Some(Ok(_)) => on_event(EngineEvent::CompressDone {
+                success: true,
+                error: None,
+            }),
+            Some(Err(e)) => {
+                log::warn!(target: "session", "自动压缩失败: {e:#}");
+                on_event(EngineEvent::CompressDone {
+                    success: false,
+                    error: Some(e.to_string()),
+                });
             }
+            None => on_event(EngineEvent::CompressDone {
+                success: false,
+                error: Some("已停止压缩等待".into()),
+            }),
         }
     }
 
-    Ok(())
+    Ok(RunOutcome::Completed)
+}
+
+fn finish_stopped_input(
+    input: &UserInput<'_>,
+    origin: &MessageOrigin,
+    vision: &VisionService,
+    session: &dyn SessionStore,
+    on_event: &mut impl FnMut(EngineEvent),
+) -> Result<RunOutcome> {
+    let outcome = save_stopped_input(input, origin, vision, session)?;
+    on_event(EngineEvent::Stopped);
+    Ok(outcome)
+}
+
+pub(super) fn save_stopped_input(
+    input: &UserInput<'_>,
+    origin: &MessageOrigin,
+    vision: &VisionService,
+    session: &dyn SessionStore,
+) -> Result<RunOutcome> {
+    let mut origin = origin.clone();
+    if !input.attachments.is_empty() && !origin.extra.contains_key("attachments") {
+        let attachments: Vec<Value> = input
+            .attachments
+            .iter()
+            .take(MAX_ATTACHMENTS_PER_MESSAGE)
+            .filter_map(|attachment| {
+                let meta = vision.file_store().read_sidecar(&attachment.path).ok().flatten()?;
+                Some(json!({
+                    "path": attachment.path, "mime": meta.mime, "size": meta.size,
+                    "sha256": meta.sha256, "original_name": meta.original_name,
+                    "width": meta.image.as_ref().map(|image| image.width),
+                    "height": meta.image.as_ref().map(|image| image.height),
+                }))
+            })
+            .collect();
+        if !attachments.is_empty() {
+            origin.extra.insert("attachments".into(), Value::Array(attachments));
+        }
+    }
+    let mut messages = vec![history::user_entry(
+        input.for_history,
+        Some(origin.clone()),
+        &history::now_str(),
+    )];
+    history::mark_stopped(&mut messages, None, &origin);
+    session.update_current_session(&messages)?;
+    Ok(RunOutcome::Stopped)
 }
 
 /// 结合通讯录判定本轮可信级别。
 ///
 /// 桌面端与定时任务固定为 Owner；飞书/QQ 一律按当前通讯录重算，
 /// 不采信调用方写入的 trust，避免旧文件或渠道层误判。
-fn resolve_origin(meta: Option<MessageOrigin>, contacts: &ContactStore) -> MessageOrigin {
+pub(super) fn resolve_origin(meta: Option<MessageOrigin>, contacts: &ContactStore) -> MessageOrigin {
     let mut origin = meta.unwrap_or_default();
 
     if matches!(
@@ -625,6 +676,7 @@ fn clip_tool_result(out: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[derive(Default)]
     struct TestTools(std::sync::atomic::AtomicUsize);

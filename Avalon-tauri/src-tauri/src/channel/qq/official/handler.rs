@@ -310,6 +310,7 @@ impl MessageHandler {
                 match ev {
                     EngineEvent::MessageDelta { delta } => out.push(&delta).await,
                     EngineEvent::Done { result } => out.set_fallback(&result.message),
+                    EngineEvent::Stopped => out.push("\n\n（已停止）").await,
                     _ => {}
                 }
             }

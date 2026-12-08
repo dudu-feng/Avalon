@@ -263,6 +263,7 @@ pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
             Message::Assistant {
                 content,
                 tool_calls,
+                origin,
                 ..
             } => match tool_calls {
                 Some(calls) if !calls.is_empty() => {
@@ -287,7 +288,14 @@ pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
                     }));
                 }
                 _ => {
-                    if !content.is_empty() {
+                    if origin.as_ref().is_some_and(MessageOrigin::is_stopped) {
+                        let content = if content.is_empty() {
+                            "[本轮已停止]".to_string()
+                        } else {
+                            format!("{content}\n\n[本轮已停止，以上是部分回复]")
+                        };
+                        out.push(json!({"role": "assistant", "content": content}));
+                    } else if !content.is_empty() {
                         out.push(json!({
                             "role": "assistant",
                             "content": content,

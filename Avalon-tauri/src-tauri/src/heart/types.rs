@@ -93,6 +93,7 @@ pub enum HeartEventKind {
         run_id: String,
         source: String,
         ok: bool,
+        stopped: bool,
         duration_ms: u64,
     },
     ToolInvoked {
@@ -116,6 +117,7 @@ pub enum HeartEventKind {
     TaskFinished {
         task_id: String,
         ok: bool,
+        stopped: bool,
         duration_ms: u64,
     },
 

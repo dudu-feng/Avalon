@@ -30,11 +30,15 @@ pub fn build_transcript(messages: &[Message]) -> String {
             Message::Assistant {
                 content,
                 tool_calls,
+                origin,
                 ..
             } => {
                 let content = content.trim();
                 if !content.is_empty() {
                     blocks.push(format!("[assistant]\n{content}"));
+                }
+                if origin.as_ref().is_some_and(crate::session::MessageOrigin::is_stopped) {
+                    blocks.push("[assistant]\n[本轮已停止]".to_string());
                 }
                 if let Some(calls) = tool_calls {
                     for call in calls {

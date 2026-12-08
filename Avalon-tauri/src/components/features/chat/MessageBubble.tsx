@@ -179,6 +179,7 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
             <MarkdownContent streaming={isStreaming}>{message.content}</MarkdownContent>
           )
         )}
+        {message.status === 'stopped' && <p className={styles.timeText}>已停止</p>}
       </div>
     </div>
   );

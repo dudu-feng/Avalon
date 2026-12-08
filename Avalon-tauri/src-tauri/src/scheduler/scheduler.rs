@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter};
 
-use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
+use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, RunOutcome, UserInput};
 use crate::heart::{EventLevel, Heart, HeartEventKind};
 use crate::session::MessageOrigin;
 
@@ -122,10 +122,11 @@ impl Scheduler {
             // 失败原因必须落日志 —— 之前只把 Failed 记进 store，
             // 用户看到红点却查不出为什么失败
             let status = match &result {
-                Ok(()) => {
+                Ok(RunOutcome::Completed) => {
                     log::info!(target: "scheduler", "任务 {} 执行完成", task.id);
                     RunStatus::Succeeded
                 }
+                Ok(RunOutcome::Stopped) => RunStatus::Stopped,
                 Err(e) => {
                     log::error!(target: "scheduler", "任务 {} 执行失败: {e:#}", task.id);
                     RunStatus::Failed
@@ -145,7 +146,8 @@ impl Scheduler {
                 Some(task.id.clone()),
                 HeartEventKind::TaskFinished {
                     task_id: task.id.clone(),
-                    ok: result.is_ok(),
+                    ok: status == RunStatus::Succeeded,
+                    stopped: status == RunStatus::Stopped,
                     duration_ms: started.elapsed().as_millis() as u64,
                 },
             );
@@ -153,7 +155,7 @@ impl Scheduler {
             let _ = app.emit("task-finished", task.id.clone());
 
             // 执行结果先落盘，通知失败只更新对应执行记录的通知错误。
-            if result.is_ok() && task.notify_channel != super::TaskNotifyChannel::None {
+            if status == RunStatus::Succeeded && task.notify_channel != super::TaskNotifyChannel::None {
                 let body = final_text.trim();
                 if body.is_empty() {
                     log::warn!(target: "scheduler", "任务 {} 没有最终回复，跳过通知", task.id);

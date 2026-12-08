@@ -248,7 +248,7 @@ function ChatInputImpl({
     pendingSendRef.current = null;
   };
 
-  // 停止前确认：后端会丢弃本轮，必须让用户明确知道本轮历史不会保存
+  // 停止前说明本轮记录如何保留。
   const handleStop = () => {
     setStopConfirmOpen(false);
     onStop();
@@ -433,7 +433,7 @@ function ChatInputImpl({
       <ConfirmDialog
         open={stopConfirmOpen}
         title="停止生成？"
-        description="中断会丢失本轮对话历史：你刚发送的消息、已生成的内容和工具调用都不会被保存。"
+        description="提问、已完成的工具操作和已经生成的回复会保留。正在执行的工具会完成后再停止。"
         confirmText="停止"
         danger
         onConfirm={handleStop}

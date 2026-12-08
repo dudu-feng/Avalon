@@ -12,12 +12,14 @@ pub mod history;
 pub mod react;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
+use tokio::sync::watch;
 
 use crate::channel::contact::ContactStore;
 use crate::config::ConfigStore;
@@ -34,6 +36,24 @@ use crate::vector::{RebuildProgress, RebuildStats};
 use crate::vision::{ChatAttachment, VisionService};
 
 pub use events::EngineEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Completed,
+    Stopped,
+}
+
+/// 在可中止的等待点竞争停止信号。已启动的工具不经过这里。
+async fn until_stopped<T>(
+    stop: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => None,
+        result = work => Some(result),
+    }
+}
 
 /// 一次用户输入。
 ///
@@ -249,8 +269,8 @@ pub struct Engine {
     contacts: Arc<ContactStore>,
     /// 全局单写者队列
     queue: RunQueue,
-    /// 按 run_id 维度的取消标志（run 提交时注册，stop_chat 置位中断）
-    cancels: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    /// 按 run_id 唤醒可取消的等待（排队、模型请求）。
+    cancels: Mutex<BTreeMap<String, watch::Sender<bool>>>,
     /// 正在执行 / 排队中的 run 来源，供桌面展示
     active: Mutex<BTreeMap<String, RunContext>>,
     /// Tauri AppHandle；setup 阶段注入，用于广播 session-event
@@ -323,15 +343,18 @@ impl Engine {
         input: UserInput<'_>,
         run: RunContext,
         on_event: impl FnMut(EngineEvent) + Send,
-    ) -> Result<()> {
+    ) -> Result<RunOutcome> {
         let run_id = run.run_id.clone();
         let source = source_label(run.origin.source);
         let started = std::time::Instant::now();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancels
-            .lock()
-            .unwrap()
-            .insert(run_id.clone(), cancel.clone());
+        let (stop, cancel) = watch::channel(false);
+        {
+            let mut cancels = self.cancels.lock().unwrap();
+            if cancels.contains_key(&run_id) {
+                anyhow::bail!("请求 {run_id} 已经在执行或排队");
+            }
+            cancels.insert(run_id.clone(), stop);
+        }
         self.active
             .lock()
             .unwrap()
@@ -357,7 +380,9 @@ impl Engine {
         self.active.lock().unwrap().remove(&run_id);
         self.emit("session-updated", serde_json::json!({ "run_id": run_id }));
 
-        // 心跳侧的收尾：完成事件、忙碌状态与会话用量。失败也发，ok=false
+        let completed = matches!(result, Ok(RunOutcome::Completed));
+        let stopped = matches!(result, Ok(RunOutcome::Stopped));
+        // 心跳侧的收尾：完成事件、忙碌状态与会话用量。
         if let Some(heart) = self.heart() {
             heart.publish(
                 if result.is_ok() {
@@ -369,7 +394,8 @@ impl Engine {
                 HeartEventKind::RunFinished {
                     run_id: run_id.clone(),
                     source: source.to_string(),
-                    ok: result.is_ok(),
+                    ok: completed,
+                    stopped,
                     duration_ms: started.elapsed().as_millis() as u64,
                 },
             );
@@ -392,29 +418,14 @@ impl Engine {
         &self,
         input: UserInput<'_>,
         run: &RunContext,
-        cancel: Arc<AtomicBool>,
+        mut cancel: watch::Receiver<bool>,
         on_event: impl FnMut(EngineEvent) + Send,
-    ) -> Result<()> {
-        let _permit = self.queue.acquire(run.priority()).await;
-
+    ) -> Result<RunOutcome> {
         let mut on_event = on_event;
         let app = self.app.lock().unwrap().clone();
         let run_id = run.run_id.clone();
         let origin = run.origin.clone();
         let heart = self.heart();
-
-        if let Some(heart) = &heart {
-            heart.set_busy(true);
-            heart.note_activity("engine.run");
-            heart.publish(
-                EventLevel::Info,
-                Some(run_id.clone()),
-                HeartEventKind::RunStarted {
-                    run_id: run_id.clone(),
-                    source: source_label(run.origin.source).to_string(),
-                },
-            );
-        }
 
         let mut emit = move |event: EngineEvent| {
             // 旁路到 Heart：只映射低频的最终结果/错误，流式 delta 保持原路
@@ -466,6 +477,31 @@ impl Engine {
             on_event(event);
         };
 
+        let Some(_permit) = until_stopped(&mut cancel, self.queue.acquire(run.priority())).await
+        else {
+            // 原等待票据已移除。先告知前端，再经单写者队列补记停止历史。
+            emit(EngineEvent::Stopped);
+            let _history_permit = self.queue.acquire(0).await;
+            let origin = react::resolve_origin(
+                input.meta.clone().or_else(|| Some(run.origin.clone())),
+                &self.contacts,
+            );
+            return react::save_stopped_input(&input, &origin, &self.vision, self.session.as_ref());
+        };
+
+        if let Some(heart) = self.heart() {
+            heart.set_busy(true);
+            heart.note_activity("engine.run");
+            heart.publish(
+                EventLevel::Info,
+                Some(run.run_id.clone()),
+                HeartEventKind::RunStarted {
+                    run_id: run.run_id.clone(),
+                    source: source_label(run.origin.source).to_string(),
+                },
+            );
+        }
+
         react::run_loop(
             input,
             run,
@@ -477,7 +513,7 @@ impl Engine {
             self.usage.as_ref(),
             self.vision.as_ref(),
             self.contacts.as_ref(),
-            &cancel,
+            &mut cancel,
             &mut emit,
         )
         .await
@@ -491,17 +527,17 @@ impl Engine {
         }
     }
 
-    /// 置位某 run 的取消标志；run 收尾时整轮丢弃，不落盘。
+    /// 唤醒排队或模型等待。正在执行的工具返回后才结束本次运行。
     pub fn stop_chat(&self, run_id: &str) {
-        if let Some(flag) = self.cancels.lock().unwrap().get(run_id) {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(stop) = self.cancels.lock().unwrap().get(run_id) {
+            stop.send_replace(true);
         }
     }
 
     /// 停止所有执行中 / 排队中的 run（退出应用等场景）
     pub fn stop_all(&self) {
-        for flag in self.cancels.lock().unwrap().values() {
-            flag.store(true, Ordering::SeqCst);
+        for stop in self.cancels.lock().unwrap().values() {
+            stop.send_replace(true);
         }
     }
 
@@ -604,5 +640,64 @@ fn source_label(source: MessageSource) -> &'static str {
         MessageSource::Feishu => "feishu",
         MessageSource::Qq => "qq",
         MessageSource::Task => "task",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stopping_a_queued_run_removes_its_ticket_while_the_active_run_continues() {
+        let queue = RunQueue::new();
+        let active = queue.acquire(0).await;
+        let (stop, mut signal) = watch::channel(false);
+        let mut waiting = std::pin::pin!(until_stopped(&mut signal, queue.acquire(0)));
+
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        assert_eq!(queue.pending_count(), 2);
+        stop.send_replace(true);
+        let permit = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+        assert!(permit.is_none());
+        assert_eq!(queue.pending_count(), 1);
+
+        drop(active);
+        let _next = tokio::time::timeout(Duration::from_secs(1), queue.acquire(0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_drops_a_pending_request_and_prevents_new_requests() {
+        struct DropProbe<'a>(&'a mut bool);
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) {
+                *self.0 = true;
+            }
+        }
+
+        let (stop, mut signal) = watch::channel(false);
+        let mut dropped = false;
+        {
+            let work = async {
+                let _probe = DropProbe(&mut dropped);
+                future::pending::<()>().await;
+            };
+            let mut request = std::pin::pin!(until_stopped(&mut signal, work));
+            assert_eq!(futures_util::poll!(request.as_mut()), Poll::Pending);
+            stop.send_replace(true);
+            let response = tokio::time::timeout(Duration::from_secs(1), request)
+                .await
+                .unwrap();
+            assert_eq!(response, None);
+        }
+        assert!(dropped);
+        let response = until_stopped(&mut signal, async { panic!("请求已停止") }).await;
+        assert_eq!(response, None::<()>);
     }
 }

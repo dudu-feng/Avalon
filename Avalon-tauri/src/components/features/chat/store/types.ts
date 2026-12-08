@@ -97,7 +97,7 @@ export interface ChatStore {
   epoch: number;
   /** msg-* 计数器（桶内自增，不再是组件 useRef —— 卸载重挂不再从 1 重来） */
   idSeq: number;
-  /** 本轮是否已请求停止：send 收尾时据此重拉后端历史，丢弃被中断的轮次 */
+  /** 本轮是否已请求停止，用于收尾时重拉后端保存的部分回复及工具结果。 */
   stopRequested: boolean;
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => ChatState;

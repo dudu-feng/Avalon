@@ -381,6 +381,12 @@ pub async fn pump(
                                 message = result.message;
                             }
                         }
+                        EngineEvent::Stopped => {
+                            if !message.is_empty() {
+                                message.push_str("\n\n");
+                            }
+                            message.push_str("（已停止）");
+                        }
                         EngineEvent::RoundStart => {}
                         // 压缩上下文事件：飞书走过程卡片，无气泡可更新，忽略即可
                         EngineEvent::CompressStart | EngineEvent::CompressDone { .. } => {}

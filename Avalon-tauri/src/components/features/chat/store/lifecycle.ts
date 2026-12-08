@@ -131,7 +131,7 @@ function applyBackgroundEvent(payload: SessionEventPayload) {
   flushStreams();
   applyEvent(store, event, payload.origin.source);
 
-  if (event.type === 'done' || event.type === 'error') {
+  if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
     bgRunId = '';
     setState(store, { activeSource: null });
     if (streamPerf.streamPerfEnabled) {

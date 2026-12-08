@@ -33,10 +33,11 @@ pub async fn chat(
             let _ = on_event.send(ev);
         })
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
-/// 停止指定 run 的流式生成（置位取消标志，chat 提前收尾返回部分结果）
+/// 停止指定运行，已经启动的工具执行完再收尾。
 #[tauri::command]
 pub fn stop_chat(run_id: String, engine: State<'_, Arc<Engine>>) -> Result<(), String> {
     engine.stop_chat(&run_id);

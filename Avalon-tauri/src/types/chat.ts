@@ -183,13 +183,14 @@ export type EngineEvent =
   | { type: 'tool_call'; id: string; tool_name: string; arguments?: unknown }
   | { type: 'tool_result'; tool_name: string; success: boolean; result: string }
   | { type: 'done'; result: ChatResult }
+  | { type: 'stopped' }
   | { type: 'compress_start' }
   | { type: 'compress_done'; success: boolean; error?: string | null }
   | { type: 'error'; code: number; message: string };
 
 // ============ 展示模型（camelCase，前端内部）============
 
-export type MessageStatus = 'streaming' | 'done' | 'error';
+export type MessageStatus = 'streaming' | 'done' | 'error' | 'stopped';
 
 /** 单个工具调用记录（tool 消息的自包含载体：参数 + 状态 + 结果） */
 export interface ToolCallRecord {

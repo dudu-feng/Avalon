@@ -24,7 +24,7 @@ import {
   refreshUsage,
   runInit,
 } from './lifecycle';
-import { mapHistoryMessages, newStream, streamToMessage } from './reducer';
+import { applyEvent, mapHistoryMessages, newStream, streamToMessage } from './reducer';
 import { newRunId, rememberDesktopRun } from './runs';
 import { enqueueDesktopEvent, flushStreams } from './streaming';
 import type { ChatStore } from './types';
@@ -134,8 +134,8 @@ export async function renameSession(store: ChatStore, id: string, title: string)
   }
 }
 
-/** 停止当前流式生成：置位后端取消标志，chat 提前收尾返回部分结果。
- *  后端会丢弃本轮不落盘，send 的 finally 据此重拉历史，把 UI 同步回存储状态。
+/** 停止当前请求：唤醒排队或模型等待，已启动的工具完成后收尾。
+ *  后端会保存部分回复和已完成的工具，send 结束后重拉历史对齐。
  *  刻意不在这里清 isBusy —— 由 send 的 finally 在后端返回后清，避免停止瞬间就允许再次发送。 */
 export function stop(store: ChatStore) {
   if (!store.state.isBusy) return;
@@ -216,6 +216,7 @@ export async function send(
   // 本轮是否已收尾：invoke 回复与 Channel 事件没有严格先后保证，
   // 收尾后晚到的 done / error 不能再落一次，否则同一条回复会出现两遍。
   let finalized = false;
+  let saved = false;
 
   try {
     await chat(
@@ -223,12 +224,12 @@ export async function send(
       runId,
       attachments.map((a) => ({ path: a.path })),
       (ev) => {
-        // 已请求停止或代次已变：本轮消息不会再落盘，忽略所有晚到事件（含增量），
-        // 由 finally 从后端重拉，避免事件与重拉结果互相覆盖。
+        // 停止请求发出后仍接收已启动工具的结果，直到后端收尾。
         if (finalized) return;
         enqueueDesktopEvent(store, runEpoch, ev);
       },
     );
+    saved = true;
   } catch (error) {
     // 命令本身失败（还没走到事件流）：把当前流式内容落成错误气泡
     const stream = store.state.streaming;
@@ -240,9 +241,11 @@ export async function send(
         ],
         streaming: null,
       });
+    } else if (store.stopRequested) {
+      applyEvent(store, { type: 'error', code: 1, message: String(error) }, 'desktop');
     }
   } finally {
-    // 收尾前把缓冲里的增量落进状态；已停止的轮次会在 flushStreams 内被丢弃
+    // 收尾前把缓冲里的增量落进状态，包括停止时已收到的部分回复。
     flushStreams();
     // 后端正常收尾一定会发 done；没收到时把已有内容落成普通消息，避免光标一直闪
     if (!store.stopRequested && store.state.streaming) {
@@ -256,8 +259,7 @@ export async function send(
     finalized = true;
     if (store.stopRequested) {
       store.stopRequested = false;
-      // 后端不保存中断轮次；重拉当前会话，避免 UI 继续显示已丢弃的消息。
-      await runInit(store);
+      if (saved) await runInit(store);
     }
     if (store.currentRunId === runId) store.currentRunId = '';
     setState(store, { isBusy: false });

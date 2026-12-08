@@ -45,6 +45,7 @@ pub enum RunStatus {
     Succeeded,
     Failed,
     Interrupted,
+    Stopped,
 }
 
 /// 任务结果通知渠道

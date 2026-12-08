@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { EngineEvent, TokenUsage } from "../../../types/chat";
 import { applyEvent, createStore, type ChatStore } from "./useChatStore";
+import { mapHistoryMessages } from "./store/reducer";
 
 const USAGE: TokenUsage = {
   input_tokens: 1,
@@ -142,6 +143,29 @@ describe("applyEvent 事件归约", () => {
       expect(msg.error).toBe("连接中断");
       expect(msg.content).toBe("半截");
     }
+  });
+
+  it("停止事件和重新加载历史都保留部分回复并显示已停止", () => {
+    applyEvent(store, { type: "round_start" }, "desktop");
+    applyEvent(store, { type: "message_delta", delta: "已经处理了一部分" }, "desktop");
+    applyEvent(store, { type: "stopped" }, "desktop");
+    expect(store.state.streaming).toBeNull();
+    expect(store.state.messages).toMatchObject([
+      { role: "assistant", content: "已经处理了一部分", status: "stopped" },
+    ]);
+
+    const messages = mapHistoryMessages([
+      {
+        role: "assistant",
+        time: "2026-12-08-10:00:00",
+        content: "已经处理了一部分",
+        token_usage: USAGE,
+        origin: { source: "desktop", run_status: "stopped" },
+      },
+    ], "cur");
+    expect(messages).toMatchObject([
+      { role: "assistant", content: "已经处理了一部分", status: "stopped" },
+    ]);
   });
 
   it("压缩提示先 running，compress_done 回填失败原因", () => {

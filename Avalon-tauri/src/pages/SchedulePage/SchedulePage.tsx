@@ -25,6 +25,7 @@ const RUN_STATUS_LABELS: Record<RunStatus, string> = {
   succeeded: '成功',
   failed: '失败',
   interrupted: '执行中断',
+  stopped: '已停止',
 };
 
 /** 新建/编辑表单的提交契约（通知目标空串在提交前归一为 null） */

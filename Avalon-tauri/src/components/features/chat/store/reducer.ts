@@ -35,7 +35,7 @@ export function mapHistoryMessages(msgs: HistoryMessage[], key: string): ChatMes
       out.push({
         id: `hist-${key}-${idx++}`,
         role: 'assistant',
-        status: 'done',
+        status: m.origin?.run_status === 'stopped' ? 'stopped' : 'done',
         thought: m.reasoning_content ?? '',
         content: m.content,
         tokenUsage: m.token_usage,
@@ -78,7 +78,7 @@ export function newStream(id: string, source: MessageSource): StreamState {
 /** 流式内容 → 提交后的 assistant 消息（done / error 时沿用同一个 id） */
 export function streamToMessage(
   stream: StreamState,
-  patch: { status?: 'done' | 'error'; content?: string; error?: string; usage?: TokenUsage },
+  patch: { status?: 'done' | 'error' | 'stopped'; content?: string; error?: string; usage?: TokenUsage },
 ): AssistantMessage {
   return {
     id: stream.id,
@@ -211,6 +211,13 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
       return;
     }
     const message = streamToMessage(stream, { usage: ev.result.usage });
+    setState(store, { messages: [...st.messages, message], streaming: null });
+    return;
+  }
+
+  if (ev.type === 'stopped') {
+    const stream = st.streaming ?? newStream(nextId(store), source);
+    const message = streamToMessage(stream, { status: 'stopped' });
     setState(store, { messages: [...st.messages, message], streaming: null });
     return;
   }

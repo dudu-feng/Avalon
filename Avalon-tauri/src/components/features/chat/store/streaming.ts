@@ -49,8 +49,8 @@ export function flushStreams() {
   desktopStream = null;
   bgStream = null;
 
-  // 会话已切换 / 用户已停止：缓冲内容属于作废轮次，直接丢弃
-  if (desktop && desktop.epoch === store.epoch && !store.stopRequested) {
+  // 会话切换后，旧会话缓冲不能渲染到新会话。
+  if (desktop && desktop.epoch === store.epoch) {
     const events = coalesceStreamEvents(desktop.events);
     const started = streamPerf.streamPerfEnabled ? performance.now() : 0;
     for (const ev of events) {
@@ -79,7 +79,7 @@ function scheduleStreamFlush() {
 
 /** 桌面命令流：增量进缓冲，其余事件立即冲刷后应用 */
 export function enqueueDesktopEvent(store: ChatStore, epoch: number, ev: EngineEvent) {
-  if (store.stopRequested || store.epoch !== epoch) return;
+  if (store.epoch !== epoch) return;
   if (ev.type === 'message_delta' || ev.type === 'thought_delta') {
     streamPerf.noteDeltaReceived();
     if (!desktopStream || desktopStream.epoch !== epoch) {

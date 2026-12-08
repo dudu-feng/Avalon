@@ -14,7 +14,7 @@ export type ScheduleType =
 export type TaskSource = 'user' | 'agent';
 
 /** 执行状态 */
-export type RunStatus = 'running' | 'succeeded' | 'failed' | 'interrupted';
+export type RunStatus = 'running' | 'succeeded' | 'failed' | 'interrupted' | 'stopped';
 
 /** 结果通知渠道（none = 只写入主会话，不主动发送） */
 export type TaskNotifyChannel = 'none' | 'desktop' | 'feishu' | 'qq';
