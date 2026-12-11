@@ -212,19 +212,3 @@ export type ChannelStatus =
   | { state: 'running' }
   | { state: 'reconnecting' }
   | { state: 'error'; message: string };
-
-/** 重建向量库统计（rebuild_memory_index 命令返回） */
-export interface RebuildStats {
-  cleared: boolean;
-  archived_sessions: number;
-  active_sessions: number;
-  total_chunks: number;
-  errors: string[];
-}
-
-/** 重建进度事件（rebuild_memory_index 经 Channel 推送） */
-export interface RebuildProgress {
-  processed: number;
-  total: number;
-  current: string;
-}

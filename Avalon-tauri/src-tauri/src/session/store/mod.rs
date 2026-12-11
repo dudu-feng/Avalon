@@ -30,14 +30,14 @@ use super::SessionStore;
 use files::ensure_safe_session_id;
 
 /// 旧会话工具链清洗标记：存在即表示已扫描过，无需每次启动重复读全部历史
-const TOOLCHAIN_CLEANUP_MARKER: &str = ".toolchain_cleanup_v1";
+pub(crate) const TOOLCHAIN_CLEANUP_MARKER: &str = ".toolchain_cleanup_v1";
 
 /// 统一会话的唯一活跃槽位文件（current/main.json）。
 /// channel 只作为消息属性存在，不再参与文件分区。
 pub(crate) const ACTIVE_SESSION_KEY: &str = "main";
 
 /// 统一会话迁移标记：存在即表示旧 current 已归档合并完毕
-const UNIFIED_SESSION_MARKER: &str = ".unified_session_v1";
+pub(crate) const UNIFIED_SESSION_MARKER: &str = ".unified_session_v1";
 
 /// 会话文件存储实现
 pub struct FileSessionStore {

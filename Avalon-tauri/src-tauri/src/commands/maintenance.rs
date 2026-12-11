@@ -1,0 +1,62 @@
+// IPC：数据运维控制台。
+//
+// 体检与计划是只读操作，放到阻塞线程执行；执行通过维护服务获得 Engine
+// 全局单写者队列的独占许可，并沿 Channel 推送逐步骤进度。
+
+use std::sync::Arc;
+
+use tauri::ipc::Channel;
+use tauri::State;
+
+use crate::maintenance::types::{
+    MaintenanceOverview, MaintenancePlan, MaintenanceProgress, MaintenanceReport,
+    RunMaintenanceRequest, RunRecord,
+};
+use crate::maintenance::MaintenanceService;
+
+#[tauri::command]
+pub async fn maintenance_overview(
+    service: State<'_, Arc<MaintenanceService>>,
+) -> Result<MaintenanceOverview, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.overview())
+        .await
+        .map_err(|e| format!("维护体检线程失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn maintenance_plan(
+    service: State<'_, Arc<MaintenanceService>>,
+    action_ids: Vec<String>,
+    backup: Option<bool>,
+) -> Result<MaintenancePlan, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.plan(&action_ids, backup))
+        .await
+        .map_err(|e| format!("维护计划线程失败: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn run_maintenance(
+    service: State<'_, Arc<MaintenanceService>>,
+    request: RunMaintenanceRequest,
+    on_event: Channel<MaintenanceProgress>,
+) -> Result<MaintenanceReport, String> {
+    let service = service.inner().clone();
+    service
+        .run(request, move |progress| {
+            let _ = on_event.send(progress);
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn maintenance_history(
+    service: State<'_, Arc<MaintenanceService>>,
+    limit: Option<usize>,
+) -> Vec<RunRecord> {
+    service.history(limit.unwrap_or(20))
+}

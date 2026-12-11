@@ -12,6 +12,7 @@ mod file;
 mod heart;
 mod llm;
 mod logging;
+mod maintenance;
 mod prompt;
 mod scheduler;
 mod session;
@@ -109,8 +110,13 @@ pub fn run() {
             return;
         }
     };
-    let file_session_store =
-        session::FileSessionStore::new(store.clone(), llm.clone(), vector_store);
+    // 维护台需要直接持有具体实现（rebuild/迁移方法不在 SessionStore 契约中），
+    // 因此这里用 Arc<FileSessionStore>，再以 trait object 视角注入 engine/tool。
+    let file_session_store = Arc::new(session::FileSessionStore::new(
+        store.clone(),
+        llm.clone(),
+        vector_store.clone(),
+    ));
     // 旧版本停止时可能把半条工具链写进会话。新投影不做运行时配对修复，
     // 启动时清洗一次（带标记，只扫描一次）；失败只提示，不阻断启动
     match file_session_store.cleanup_legacy_tool_chains() {
@@ -143,7 +149,7 @@ pub fn run() {
             format!("统一会话迁移失败: {e:#}"),
         )),
     }
-    let session_store: Arc<dyn session::SessionStore> = Arc::new(file_session_store);
+    let session_store: Arc<dyn session::SessionStore> = file_session_store.clone();
     // 灵魂注册表：统一管理灵魂/画像条目（registry.json），首次启动时从旧分节 .md 迁移
     let soul_registry: Arc<soul::SoulRegistry> = Arc::new(
         soul::SoulRegistry::new(cfg.prompt_file_path())
@@ -245,6 +251,15 @@ pub fn run() {
         contact_store.clone(),
     ));
 
+    // 数据运维控制台：持有具体会话存储与向量库的维护视角，
+    // 执行时经 engine 的全局队列获得独占许可。
+    let maintenance_service = Arc::new(maintenance::MaintenanceService::new(
+        store.clone(),
+        file_session_store,
+        vector_store,
+        engine.clone(),
+    ));
+
     // 供 setup 里启动心跳循环（manage 会 move 原句柄，这里提前 clone）
     let scheduler_engine = engine.clone();
     let scheduler_store = task_store.clone();
@@ -299,6 +314,7 @@ pub fn run() {
         .manage(prompt_asm)
         .manage(channels)
         .manage(heart)
+        .manage(maintenance_service)
         .invoke_handler(tauri::generate_handler![
             dream::dream_start, dream::dream_stop, dream::dream_status, dream::dream_logs, dream::dream_log_details, dream::dream_undo,
             commands::heart::get_heart_state,
@@ -330,6 +346,10 @@ pub fn run() {
             commands::session::delete_session,
             commands::session::rename_session,
             commands::session::rebuild_memory_index,
+            commands::maintenance::maintenance_overview,
+            commands::maintenance::maintenance_plan,
+            commands::maintenance::run_maintenance,
+            commands::maintenance::maintenance_history,
             commands::usage::query_daily_usage,
             commands::scheduler::create_scheduled_task,
             commands::scheduler::list_scheduled_tasks,

@@ -1,8 +1,10 @@
-// 存储标签页：向量库后端、数据目录与向量库重建。
+// 存储标签页：向量库后端与数据目录。
+//
+// 索引重建已迁入“数据运维控制台”，与新加的会话块回填等维护操作放在一起。
 
-import { Button, Card, Dropdown, ProgressBar } from '../../../components/ui';
+import { Card, Dropdown } from '../../../components/ui';
 import { PathInput } from '../../../components/features/settings';
-import type { AppConfig, RebuildProgress, VectorBackend } from '../../../types/config';
+import type { AppConfig, VectorBackend } from '../../../types/config';
 import { VECTOR_BACKENDS } from '../constants';
 import type { UpdateConfig } from '../types';
 import styles from '../SettingsPage.module.css';
@@ -10,20 +12,9 @@ import styles from '../SettingsPage.module.css';
 interface Props {
   config: AppConfig;
   update: UpdateConfig;
-  rebuilding: boolean;
-  rebuildProgress: RebuildProgress | null;
-  rebuildResult: string | null;
-  onRebuild: () => void;
 }
 
-export function StoragePanel({
-  config,
-  update,
-  rebuilding,
-  rebuildProgress,
-  rebuildResult,
-  onRebuild,
-}: Props) {
+export function StoragePanel({ config, update }: Props) {
   return (
     <>
       <Card eyebrow="向量库" title="后端存储" description="向量检索的后端实现。">
@@ -60,35 +51,6 @@ export function StoragePanel({
           改动需重启应用才生效 —— 会话记忆、向量库、日志的位置在启动时确定。
           默认工作区是 data_root/workspace，换了数据根目录，模型的工作区也跟着搬。
         </p>
-      </Card>
-
-      <Card
-        eyebrow="维护"
-        title="重建向量库"
-        description="清空现有索引，重新扫描全部归档与活跃会话并入库。升级到记忆压缩 v2 后建议重建一次，让旧块按新的 embed_text / index_text 重新生成。"
-      >
-        <div className={styles.maintain}>
-          <Button variant="secondary" size="sm" onClick={onRebuild} disabled={rebuilding}>
-            {rebuilding ? '重建中…' : '重建会话向量库'}
-          </Button>
-          {rebuilding && (
-            <div className={styles.rebuildProgress}>
-              <ProgressBar
-                value={
-                  rebuildProgress
-                    ? (rebuildProgress.processed / rebuildProgress.total) * 100
-                    : undefined
-                }
-              />
-              <p className={styles.rebuildResult}>
-                {rebuildProgress
-                  ? `重建中 ${rebuildProgress.processed}/${rebuildProgress.total} — ${rebuildProgress.current}`
-                  : '重建中…'}
-              </p>
-            </div>
-          )}
-          {rebuildResult && <p className={styles.rebuildResult}>{rebuildResult}</p>}
-        </div>
       </Card>
     </>
   );

@@ -36,4 +36,5 @@ export const TABS = [
   { value: 'tools', label: '工具' },
   { value: 'channel', label: '渠道' },
   { value: 'storage', label: '存储' },
+  { value: 'maintenance', label: '数据运维控制台' },
 ];

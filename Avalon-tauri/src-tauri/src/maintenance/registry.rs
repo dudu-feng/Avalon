@@ -1,0 +1,246 @@
+// 维护步骤注册表。
+//
+// 每个步骤声明所属域、风险、是否需要空闲与备份，并提供只读 check；
+// 可执行步骤再提供 apply。P1 只接入向量重建，其余入口按设计文档分阶段补齐。
+
+use std::collections::HashSet;
+
+use anyhow::{bail, Result};
+
+use super::steps;
+use super::types::{CheckResult, Domain, MaintenanceCtx, ProgressSink, Risk, StepApply};
+
+pub type CheckFn = for<'a, 'b> fn(&'a MaintenanceCtx<'b>) -> CheckResult;
+pub type ApplyFn =
+    for<'a, 'b, 'c, 'd> fn(&'a MaintenanceCtx<'b>, &'c ProgressSink<'d>) -> Result<StepApply>;
+
+#[derive(Clone, Copy)]
+pub struct StepDef {
+    pub id: &'static str,
+    /// 写入 state.json 的结构版本；步骤语义变化时递增
+    pub version: u32,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub domain: Domain,
+    pub risk: Risk,
+    /// 可执行时按钮文案；None 表示纯检测项
+    pub action_label: Option<&'static str>,
+    pub auto_at_startup: bool,
+    pub needs_idle: bool,
+    pub needs_backup: bool,
+    pub requires: &'static [&'static str],
+    pub check: CheckFn,
+    pub apply: Option<ApplyFn>,
+}
+
+#[derive(Clone, Copy)]
+pub struct BundleDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub action_ids: &'static [&'static str],
+}
+
+pub const STEPS: &[StepDef] = &[
+    StepDef {
+        id: "config.legacy_llm",
+        version: 1,
+        label: "旧版 LLM 配置结构",
+        description: "检查配置文件是否仍为旧版 [llm] 结构；加载阶段已自动兼容，只需在设置页保存一次。",
+        domain: Domain::Config,
+        risk: Risk::Safe,
+        action_label: None,
+        auto_at_startup: false,
+        needs_idle: false,
+        needs_backup: false,
+        requires: &[],
+        check: steps::config::check,
+        apply: None,
+    },
+    StepDef {
+        id: "session.unified_main",
+        version: 1,
+        label: "统一主会话迁移",
+        description: "把旧的分渠道 current 会话迁移到统一 main；启动时自动执行，维护台读取迁移标记。",
+        domain: Domain::Session,
+        risk: Risk::Rewrite,
+        action_label: None,
+        auto_at_startup: true,
+        needs_idle: true,
+        needs_backup: true,
+        requires: &[],
+        check: steps::session::unified_main_check,
+        apply: None,
+    },
+    StepDef {
+        id: "session.toolchain_cleanup",
+        version: 1,
+        label: "旧工具链清洗",
+        description: "清洗旧版本取消时留下的不完整工具链；启动时自动执行，维护台读取清洗标记。",
+        domain: Domain::Session,
+        risk: Risk::Rewrite,
+        action_label: None,
+        auto_at_startup: true,
+        needs_idle: true,
+        needs_backup: true,
+        requires: &[],
+        check: steps::session::toolchain_cleanup_check,
+        apply: None,
+    },
+    StepDef {
+        id: "session.chunks_v2_backfill",
+        version: 1,
+        label: "压缩块 v2 无损回填",
+        description: "为旧普通块补齐 schema_version/title/keywords，不裁剪原有摘要；执行入口在 P2 提供。",
+        domain: Domain::Session,
+        risk: Risk::Rewrite,
+        action_label: Some("无损回填"),
+        auto_at_startup: false,
+        needs_idle: true,
+        needs_backup: true,
+        requires: &[],
+        check: steps::session::chunks_v2_check,
+        apply: None,
+    },
+    StepDef {
+        id: "vector.rebuild",
+        version: 1,
+        label: "重建会话向量库",
+        description: "清空当前索引，按会话文件重新提取普通压缩块并入库；阶段记忆不参与向量化。",
+        domain: Domain::Vector,
+        risk: Risk::Safe,
+        action_label: Some("重建"),
+        auto_at_startup: false,
+        needs_idle: true,
+        needs_backup: false,
+        requires: &[],
+        check: steps::vector::check,
+        apply: Some(steps::vector::apply),
+    },
+    StepDef {
+        id: "files.legacy_root_copy",
+        version: 1,
+        label: "旧文件目录",
+        description: "检测 v0.6 及更早版本的 project_root/file；维护台只提示，复制迁移在 P3 提供且不删除源目录。",
+        domain: Domain::Files,
+        risk: Risk::Rewrite,
+        action_label: Some("复制到新目录"),
+        auto_at_startup: false,
+        needs_idle: true,
+        needs_backup: false,
+        requires: &[],
+        check: steps::files::legacy_root_check,
+        apply: None,
+    },
+    StepDef {
+        id: "files.cache_cleanup",
+        version: 1,
+        label: "临时与缓存清理",
+        description: "统计 temp/cache/quarantine 的可清理占用；执行入口在 P3 接入现有清理逻辑。",
+        domain: Domain::Files,
+        risk: Risk::Safe,
+        action_label: Some("清理"),
+        auto_at_startup: false,
+        needs_idle: true,
+        needs_backup: false,
+        requires: &[],
+        check: steps::files::cache_cleanup_check,
+        apply: None,
+    },
+    StepDef {
+        id: "dream.ledger_info",
+        version: 1,
+        label: "梦境决策账本",
+        description: "只读展示梦境折叠决策数量与运行记录；账本条目随源块版本变化自动失效。",
+        domain: Domain::Dream,
+        risk: Risk::Safe,
+        action_label: None,
+        auto_at_startup: false,
+        needs_idle: false,
+        needs_backup: false,
+        requires: &[],
+        check: steps::dream::ledger_info_check,
+        apply: None,
+    },
+];
+
+pub const BUNDLES: &[BundleDef] = &[BundleDef {
+    id: "bundle.vector_refresh",
+    label: "刷新向量索引",
+    description: "按当前会话文件重建向量库，适合检索结果缺失或索引与实际块数不一致时使用。",
+    action_ids: &["vector.rebuild"],
+}];
+
+pub fn step(id: &str) -> Option<&'static StepDef> {
+    STEPS.iter().find(|s| s.id == id)
+}
+
+/// 把操作 ID 解析为有序步骤列表：去重、校验存在性、按 `requires` 拓扑排序。
+pub fn resolve(ids: &[String]) -> Result<Vec<&'static StepDef>> {
+    let mut ordered = Vec::new();
+    let mut done = HashSet::new();
+    let mut visiting = HashSet::new();
+    for id in ids {
+        if let Some(step) = step(id) {
+            visit(step, &mut ordered, &mut done, &mut visiting)?;
+        } else {
+            bail!("未知的维护操作: {id}");
+        }
+    }
+    if ordered.is_empty() {
+        bail!("没有选择任何维护操作");
+    }
+    Ok(ordered)
+}
+
+fn visit(
+    step: &'static StepDef,
+    ordered: &mut Vec<&'static StepDef>,
+    done: &mut HashSet<&'static str>,
+    visiting: &mut HashSet<&'static str>,
+) -> Result<()> {
+    if done.contains(step.id) {
+        return Ok(());
+    }
+    if !visiting.insert(step.id) {
+        bail!("维护操作存在循环依赖: {}", step.id);
+    }
+    for dep in step.requires {
+        match self::step(dep) {
+            Some(dep) => visit(dep, ordered, done, visiting)?,
+            None => bail!("维护操作 {} 依赖了不存在的步骤 {dep}", step.id),
+        }
+    }
+    visiting.remove(step.id);
+    done.insert(step.id);
+    ordered.push(step);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_keeps_order_and_dedupes() {
+        let ids = vec!["vector.rebuild".to_string(), "vector.rebuild".to_string()];
+        let steps = resolve(&ids).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].id, "vector.rebuild");
+    }
+
+    #[test]
+    fn resolve_rejects_unknown() {
+        assert!(resolve(&["nope".to_string()]).is_err());
+        assert!(resolve(&[]).is_err());
+    }
+
+    #[test]
+    fn every_requirement_exists() {
+        for step in STEPS {
+            for dep in step.requires {
+                assert!(self::step(dep).is_some(), "{} -> {dep}", step.id);
+            }
+        }
+    }
+}

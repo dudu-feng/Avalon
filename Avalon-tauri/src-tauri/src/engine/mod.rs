@@ -602,6 +602,26 @@ impl Engine {
         self.session.rebuild_index(&on_progress)
     }
 
+    /// 独占执行维护任务。
+    ///
+    /// 有对话正在执行或排队时直接拒绝，避免维护写入与会话写入交错；
+    /// 队列优先级取最低值 9，即使检查与抢占之间来了新消息，也先让对话完成。
+    /// 实际工作放到阻塞线程执行（扫描/重建是 CPU 与 IO 密集操作）。
+    pub async fn run_maintenance<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let pending = self.pending_count();
+        if pending > 0 {
+            anyhow::bail!("当前有 {pending} 条消息正在执行或排队，暂不能执行维护操作");
+        }
+        let _permit = self.queue.acquire(9).await;
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| anyhow::anyhow!("维护任务线程失败: {e}"))?
+    }
+
     /// 列出全部会话元信息（active 置顶 + 归档按时间倒序）
     pub fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
         self.session.list_sessions()

@@ -12,13 +12,14 @@ import { TABS } from './constants';
 import { useSettingsConfig } from './hooks/useSettingsConfig';
 import { useSettingsConfirm } from './hooks/useSettingsConfirm';
 import { useModelOperations } from './hooks/useModelOperations';
-import { useRebuildIndex } from './hooks/useRebuildIndex';
+import { useMaintenance } from './hooks/useMaintenance';
 import { ModelPanel } from './panels/ModelPanel';
 import { EmbeddingPanel } from './panels/EmbeddingPanel';
 import { SessionPanel } from './panels/SessionPanel';
 import { ToolsPanel } from './panels/ToolsPanel';
 import { ChannelPanel } from './panels/ChannelPanel';
 import { StoragePanel } from './panels/StoragePanel';
+import { MaintenancePanel } from './panels/MaintenancePanel';
 import styles from './SettingsPage.module.css';
 
 export function SettingsPage() {
@@ -30,8 +31,7 @@ export function SettingsPage() {
     mutate,
     requestConfirm,
   );
-  const { rebuilding, rebuildProgress, rebuildResult, handleRebuild } =
-    useRebuildIndex(requestConfirm);
+  const maintenance = useMaintenance(requestConfirm);
   const [tab, setTab] = useState('model');
 
   if (!config) {
@@ -98,15 +98,10 @@ export function SettingsPage() {
 
       {tab === 'channel' && <ChannelPanel config={config} update={update} dirty={dirty} />}
 
-      {tab === 'storage' && (
-        <StoragePanel
-          config={config}
-          update={update}
-          rebuilding={rebuilding}
-          rebuildProgress={rebuildProgress}
-          rebuildResult={rebuildResult}
-          onRebuild={handleRebuild}
-        />
+      {tab === 'storage' && <StoragePanel config={config} update={update} />}
+
+      {tab === 'maintenance' && (
+        <MaintenancePanel maintenance={maintenance} dirty={dirty} />
       )}
 
       <ConfirmDialog
