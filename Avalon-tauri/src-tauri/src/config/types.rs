@@ -157,6 +157,8 @@ pub struct SessionMemoryConfig {
     pub max_chunks: usize,
     /// 系统提示加载最近 N 个压缩块
     pub context_chunks: usize,
+    /// 压缩时保留最近 N 轮原文（0 = 全部压缩）
+    pub preserve_recent_rounds: usize,
     /// 检索模式
     pub search_mode: SearchMode,
     /// 模型未单独配置时的上下文窗口兜底
@@ -177,14 +179,15 @@ impl Default for SessionMemoryConfig {
     fn default() -> Self {
         Self {
             compress_threshold: 0,
-            max_chunks: 10,
+            max_chunks: 5,
             context_chunks: 5,
+            preserve_recent_rounds: 2,
             search_mode: SearchMode::Hybrid,
             context_window: 128_000,
             max_output_tokens: 8_192,
             safety_margin_ratio: 0.05,
             compress_trigger_ratio: 0.85,
-            memory_budget_ratio: 0.20,
+            memory_budget_ratio: 0.08,
             artifact_threshold_bytes: 2_048,
         }
     }

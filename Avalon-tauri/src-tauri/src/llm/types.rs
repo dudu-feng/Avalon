@@ -64,16 +64,21 @@ pub struct ChatResult {
     pub model: String,
 }
 
-/// 压缩层结果
+/// 压缩层结果。
+///
+/// 普通压缩只消费 summary/keywords/facts/decisions/open_tasks/tool_outcomes；
+/// 阶段记忆只消费 title/overview/durable_facts/threads/keywords。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompressResult {
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub summary: Vec<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
     #[serde(default)]
     pub usage: TokenUsage,
-    // ---- 结构化摘要（提示词要求返回；旧模型/解析失败时为空） ----
+    // ---- 普通压缩块的结构化字段 ----
     #[serde(default)]
     pub facts: Vec<String>,
     #[serde(default)]
@@ -82,21 +87,48 @@ pub struct CompressResult {
     pub open_tasks: Vec<String>,
     #[serde(default)]
     pub tool_outcomes: Vec<String>,
+    // ---- 阶段记忆字段 ----
+    #[serde(default)]
+    pub overview: Vec<String>,
+    #[serde(default)]
+    pub durable_facts: Vec<String>,
+    #[serde(default)]
+    pub threads: Vec<CompressThread>,
     #[serde(default)]
     pub time_range: Option<String>,
 }
 
+/// 阶段记忆中的一条跨阶段线索。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompressThread {
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub state: String,
+}
+
 impl CompressResult {
-    /// 解析失败回退：把原始文本当作一条摘要，至少不阻断压缩
+    /// 解析失败回退：把原始文本整理成「标题 + 摘要」，至少不阻断压缩。
     pub fn from_fallback_text(text: &str, usage: TokenUsage) -> Self {
-        let summary = text.trim();
-        let summary = if summary.is_empty() {
-            Vec::new()
-        } else {
-            vec![summary.chars().take(500).collect()]
-        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Self {
+                usage,
+                ..Default::default()
+            };
+        }
+        let title: String = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(30)
+            .collect();
+        let summary: String = text.chars().take(300).collect();
         Self {
-            summary,
+            title,
+            summary: vec![summary],
             usage,
             ..Default::default()
         }

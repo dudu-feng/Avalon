@@ -12,22 +12,42 @@ use crate::session::Message;
 const COMPRESS_TOOL_PREVIEW_CHARS: usize = 4_000;
 
 /// 把消息渲染成压缩模型可读的对话转录。
+///
+/// 每条消息带 `#序号`、时间与渠道头；序号从 1 开始、按本段消息计数，
+/// 用于压缩块 `source_message_ids` 与后续定位。工具调用与结果分属不同消息，
+/// 各自占一个序号，但 assistant 正文与它的 tool_calls 共用同一个序号。
 pub fn build_transcript(messages: &[Message]) -> String {
     let mut blocks: Vec<String> = Vec::new();
 
-    for message in messages {
+    for (idx, message) in messages.iter().enumerate() {
+        let seq = idx + 1;
         match message {
             Message::User {
                 time,
                 content,
                 meta,
             } => {
+                // 复用统一来源渲染（含时间、渠道、场景、发送者、可信级别、附件），
+                // 再把第一行前缀改写成紧凑的 `#seq · ...`。
                 let body = render_user_content(content, meta.as_ref(), time);
-                if !body.trim().is_empty() {
-                    blocks.push(format!("[user]\n{body}"));
+                let (prefix, rest) = body.split_once("\n\n").unwrap_or((&body, ""));
+                let origin = prefix
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let mut block = if origin.is_empty() {
+                    format!("[#{seq}]")
+                } else {
+                    format!("[#{seq} · {origin}]")
+                };
+                if !rest.trim().is_empty() {
+                    block.push('\n');
+                    block.push_str(rest);
                 }
+                blocks.push(block);
             }
             Message::Assistant {
+                time,
                 content,
                 tool_calls,
                 origin,
@@ -35,16 +55,20 @@ pub fn build_transcript(messages: &[Message]) -> String {
             } => {
                 let content = content.trim();
                 if !content.is_empty() {
-                    blocks.push(format!("[assistant]\n{content}"));
+                    blocks.push(format!("[#{seq} · assistant · {}]\n{content}", short_time(time)));
                 }
                 if origin.as_ref().is_some_and(crate::session::MessageOrigin::is_stopped) {
-                    blocks.push("[assistant]\n[本轮已停止]".to_string());
+                    blocks.push(format!("[#{seq} · assistant · {}]\n[本轮已停止]", short_time(time)));
                 }
                 if let Some(calls) = tool_calls {
                     for call in calls {
                         let args = serde_json::to_string(&call.arguments)
                             .unwrap_or_else(|_| "{}".to_string());
-                        blocks.push(format!("[assistant tool_calls]\n{}({args})", call.name));
+                        blocks.push(format!(
+                            "[#{seq} · tool_call · {}]\n{}({args})",
+                            short_time(time),
+                            call.name
+                        ));
                     }
                 }
             }
@@ -54,11 +78,15 @@ pub fn build_transcript(messages: &[Message]) -> String {
                 success,
                 content,
                 artifact,
+                time,
                 ..
             } => {
-                let status = if *success { "" } else { "（失败）" };
+                let status = if *success { "成功" } else { "失败" };
                 let preview = clip_chars(content, COMPRESS_TOOL_PREVIEW_CHARS);
-                let mut block = format!("[tool result {tool_call_id}] {name}{status}\n{preview}");
+                let mut block = format!(
+                    "[#{seq} · tool result {tool_call_id} · {name} · {status} · {}]\n{preview}",
+                    short_time(time)
+                );
                 if let Some(artifact) = artifact {
                     block.push_str(&format!(
                         "\n[完整结果: artifact:{}（{} 字符）]",
@@ -71,6 +99,19 @@ pub fn build_transcript(messages: &[Message]) -> String {
     }
 
     blocks.join("\n\n")
+}
+
+/// `2026-11-01-10:00:00` → `2026-11-01 10:00`；无法识别时原样返回。
+fn short_time(time: &str) -> String {
+    match (time.get(..10), time.get(11..16)) {
+        (Some(date), Some(clock))
+            if time.as_bytes().get(10) == Some(&b'-')
+                && time.as_bytes().get(13) == Some(&b':') =>
+        {
+            format!("{date} {clock}")
+        }
+        _ => time.to_string(),
+    }
 }
 
 /// 压缩消息覆盖的时间范围（按 time 字段的日期部分）。
@@ -176,11 +217,11 @@ mod tests {
         ];
 
         let text = build_transcript(&messages);
-        assert!(text.contains("[user]"));
+        assert!(text.contains("[#1 · 2026-11-01 10:00"), "{text}");
         assert!(text.contains("飞书"));
         assert!(text.contains("张三"));
         assert!(text.contains("read_file({\"path\":\"a.txt\"})"));
-        assert!(text.contains("[tool result call_1] read_file"));
+        assert!(text.contains("[#3 · tool result call_1 · read_file · 成功"));
         assert!(text.contains("文件内容"));
         assert!(text.contains("[完整结果: artifact:call_1（12000 字符）]"));
         assert!(!text.contains("内部思考"));
@@ -200,7 +241,7 @@ mod tests {
             origin: None,
         }];
         let text = build_transcript(&messages);
-        assert!(text.contains("（失败）"));
+        assert!(text.contains("· 失败 ·"));
         assert!(text.contains("已截断"));
         assert!(text.chars().count() < COMPRESS_TOOL_PREVIEW_CHARS + 200);
     }
@@ -283,8 +324,8 @@ mod tests {
         }];
 
         let text = build_transcript(&messages);
-        assert!(!text.contains("[assistant]\n"), "空白正文不应成块");
-        assert!(text.contains("[assistant tool_calls]"));
+        assert!(!text.contains("· assistant ·"), "空白正文不应成块");
+        assert!(text.contains("[#1 · tool_call ·"));
         assert!(text.contains("read_file"));
     }
 
@@ -294,7 +335,7 @@ mod tests {
     fn transcript_keeps_user_origin_when_content_is_blank() {
         let messages = vec![user("")];
         let text = build_transcript(&messages);
-        assert!(text.contains("[user]"));
+        assert!(text.contains("[#1 ·"));
         assert!(text.contains("飞书"));
         assert!(text.contains("2026-11-01 10:00"));
     }

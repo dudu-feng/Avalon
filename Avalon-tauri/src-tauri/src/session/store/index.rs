@@ -88,7 +88,10 @@ impl FileSessionStore {
         Ok(stats)
     }
 
-    /// 从会话数据提取 compressed + super_compressed 并插入向量库，返回入库块数
+    /// 从会话数据提取 compressed + 归档 chunks 并插入向量库，返回入库块数。
+    ///
+    /// 阶段记忆不向量化；归档普通块虽然已从当前 compressed 移除，但其向量 doc
+    /// 必须保留/重建，否则永恒会话的远期记忆无法检索。
     fn reindex_from_data(&self, data: &SessionData) -> Result<usize> {
         let channel = data.id.split_once('_').map(|(c, _)| c).unwrap_or("");
         let timestamp = data
@@ -97,27 +100,60 @@ impl FileSessionStore {
             .unwrap_or(&data.id)
             .to_string();
         let mut count = 0;
+        let mut inserted: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for chunk in &data.compressed {
-            let doc_id = format!("{}_chunk_{}", data.id, chunk.chunk);
-            let text = chunk.index_text();
-            if !text.is_empty() {
-                self.vector
-                    .insert(&doc_id, &text, &chunk.keywords, &timestamp)?;
+            if self.index_one_chunk(&data.id, chunk, &timestamp, &mut inserted)? {
                 count += 1;
             }
         }
 
-        if let Some(sc) = &data.super_compressed {
-            let doc_id = format!("{}_chunk_{}", data.id, sc.chunk);
-            let text = sc.index_text();
-            if !text.is_empty() {
-                self.vector
-                    .insert(&doc_id, &text, &sc.keywords, &timestamp)?;
-                count += 1;
+        // history/{id}/chunks/*.json：被阶段记忆滚出的归档普通块
+        let chunk_dir = self.history_dir().join(&data.id).join("chunks");
+        if chunk_dir.is_dir() {
+            for entry in std::fs::read_dir(&chunk_dir)
+                .with_context(|| format!("读取归档块目录失败: {}", chunk_dir.display()))?
+            {
+                let path = entry.context("读取归档块条目失败")?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let content = std::fs::read_to_string(&path)
+                    .with_context(|| format!("读取归档块失败: {}", path.display()))?;
+                let chunk: crate::session::types::CompressedChunk =
+                    serde_json::from_str(&content)
+                        .with_context(|| format!("解析归档块失败: {}", path.display()))?;
+                if self.index_one_chunk(&data.id, &chunk, &timestamp, &mut inserted)? {
+                    count += 1;
+                }
             }
         }
 
         Ok(count)
+    }
+
+    fn index_one_chunk(
+        &self,
+        session_id: &str,
+        chunk: &crate::session::types::CompressedChunk,
+        timestamp: &str,
+        inserted: &mut std::collections::HashSet<String>,
+    ) -> Result<bool> {
+        let doc_id = format!("{session_id}_chunk_{}", chunk.chunk);
+        if !inserted.insert(doc_id.clone()) {
+            return Ok(false);
+        }
+        let text = chunk.index_text();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        self.vector.insert_indexed(
+            &doc_id,
+            &chunk.embed_text(),
+            &text,
+            &chunk.keywords,
+            timestamp,
+        )?;
+        Ok(true)
     }
 }

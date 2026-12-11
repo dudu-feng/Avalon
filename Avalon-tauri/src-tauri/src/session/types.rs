@@ -240,13 +240,21 @@ pub enum SessionStatus {
     Archived,
 }
 
-/// 压缩块：普通块 chunk="2"，合并块 chunk="merged_1_5"
+/// 普通压缩块（事件记忆）：chunk="2"。
+///
+/// v2 起新增 title/schema_version；旧数据缺字段时由派生视图兜底。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompressedChunk {
-    /// 块编号（普通 "2" / 合并 "merged_1_5"）。
+    /// 0/1 = 旧数据，2 = v2 格式
+    #[serde(default)]
+    pub schema_version: u8,
+    /// 块编号（普通 "2"）。
     /// 自定义反序列化兼容 Python 的 int（普通）/ str（合并）混用，统一存 String。
     #[serde(default, deserialize_with = "deserialize_chunk")]
     pub chunk: String,
+    /// 主题名，≤30 字；旧块读取时由 summary[0] 派生
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub summary: Vec<String>,
     #[serde(default)]
@@ -268,7 +276,7 @@ pub struct CompressedChunk {
     /// 工具执行的关键结果
     #[serde(default)]
     pub tool_outcomes: Vec<String>,
-    /// 来源消息 id（本期未引入 Message.id，保留空）
+    /// 来源消息序号范围，如 ["#1..#42"]
     #[serde(default)]
     pub source_message_ids: Vec<String>,
     /// 覆盖的时间范围，如 "2026-11-01 ~ 2026-11-03"
@@ -280,24 +288,205 @@ pub struct CompressedChunk {
 }
 
 impl CompressedChunk {
-    /// 向量索引文本：结构化字段拼成可检索正文
+    /// 主题名：新数据直接使用；旧数据从 summary / keywords 派生
+    pub fn effective_title(&self) -> String {
+        let title = self.title.trim();
+        if !title.is_empty() {
+            return clip_chars(title, 30);
+        }
+        if let Some(first) = self.summary.iter().map(|s| s.trim()).find(|s| !s.is_empty()) {
+            return clip_chars(first, 30);
+        }
+        self.keywords
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .map(|s| clip_chars(s, 30))
+            .unwrap_or_default()
+    }
+
+    /// 语义检索文本：title + summary + keywords，硬截断 450 字，
+    /// 保证本地 bge-small-zh 的 512 token 窗口不被截断。
+    pub fn embed_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let title = self.effective_title();
+        if !title.is_empty() {
+            parts.push(title);
+        }
+        let summary: Vec<&str> = self
+            .summary
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !summary.is_empty() {
+            parts.push(summary.join("；"));
+        }
+        let keywords: Vec<&str> = self
+            .keywords
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .take(12)
+            .collect();
+        if !keywords.is_empty() {
+            parts.push(format!("关键词：{}", keywords.join("、")));
+        }
+        clip_chars(&parts.join("\n"), 450)
+    }
+
+    /// BM25 / 详情 / 梦境文本：纯内容行，每行一条，整块 ≤1800 字。
+    /// 不拼标题和关键词，保证梦境 digest 与逐行去重语义稳定。
     pub fn index_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        for list in [
+        let mut used = 0usize;
+        let sections: [(&Vec<String>, usize, usize); 5] = [
+            (&self.summary, 3, 120),
+            (&self.facts, 8, 80),
+            (&self.decisions, 6, 100),
+            (&self.open_tasks, 6, 100),
+            (&self.tool_outcomes, 5, 100),
+        ];
+        for (items, count, per_item) in sections {
+            for item in items.iter().filter_map(|s| clean_item(s)).take(count) {
+                let item = clip_chars(&item, per_item);
+                let cost = item.chars().count() + 1;
+                if used + cost > 1800 {
+                    return parts.join("\n");
+                }
+                used += cost;
+                parts.push(item);
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// 注入文本：A 级字段必注，B 级字段在预算内追加；C 级（tool_outcomes 等）不注入。
+    pub fn brief_text(&self, max_tokens: usize) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let title = self.effective_title();
+        if !title.is_empty() {
+            lines.push(format!("标题：{title}"));
+        }
+        let summary = self
+            .summary
+            .iter()
+            .filter_map(|s| clean_item(s))
+            .collect::<Vec<_>>()
+            .join("；");
+        if !summary.is_empty() {
+            lines.push(format!("摘要：{}", clip_chars(&summary, 300)));
+        }
+        let open: Vec<String> = self
+            .open_tasks
+            .iter()
+            .filter_map(|s| clean_item(s))
+            .take(2)
+            .collect();
+        if !open.is_empty() {
+            lines.push(format!("未完成：{}", clip_chars(&open.join("；"), 200)));
+        }
+        let keywords: Vec<String> = self
+            .keywords
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .map(|s| clip_chars(s, 20))
+            .collect();
+        if !keywords.is_empty() {
+            lines.push(format!("关键词：{}", keywords.join("、")));
+        }
+
+        // B 级：预算还有空间才追加
+        let decisions: Vec<String> = self
+            .decisions
+            .iter()
+            .filter_map(|s| clean_item(s))
+            .take(2)
+            .collect();
+        if !decisions.is_empty() {
+            lines.push(format!("决定：{}", clip_chars(&decisions.join("；"), 200)));
+        }
+        let facts: Vec<String> = self
+            .facts
+            .iter()
+            .filter_map(|s| clean_item(s))
+            .take(2)
+            .collect();
+        if !facts.is_empty() {
+            lines.push(format!("事实：{}", clip_chars(&facts.join("；"), 160)));
+        }
+
+        fit_token_budget(lines, max_tokens)
+    }
+
+    /// 解析后强制规范化：清洗、去空、去重、裁剪、派生 title / summary。
+    pub fn normalize(&mut self) {
+        self.schema_version = self.schema_version.max(2);
+        self.title = clip_chars(&clean_item(&self.title).unwrap_or_default(), 30);
+        self.summary = clean_items(&self.summary, 3, 120, 300);
+        self.keywords = clean_keywords(&self.keywords, 12, 20, 120);
+        self.facts = clean_items(&self.facts, 8, 80, 400);
+        self.decisions = clean_items(&self.decisions, 6, 100, 360);
+        self.open_tasks = clean_items(&self.open_tasks, 6, 100, 360);
+        self.tool_outcomes = clean_items(&self.tool_outcomes, 5, 100, 300);
+        self.merged_from_chunks = clean_items(&self.merged_from_chunks, usize::MAX, 80, usize::MAX);
+        self.source_message_ids =
+            clean_items(&self.source_message_ids, usize::MAX, 80, usize::MAX);
+
+        if self.title.is_empty() {
+            self.title = self.effective_title();
+        }
+        if self.summary.is_empty() {
+            let mut fallback: Vec<String> = Vec::new();
+            fallback.extend(self.facts.iter().take(1).cloned());
+            fallback.extend(self.decisions.iter().take(1).cloned());
+            if !fallback.is_empty() {
+                self.summary = clean_items(&fallback, 2, 120, 300);
+            }
+        }
+        if self.keywords.is_empty() {
+            if !self.title.is_empty() {
+                self.keywords.push(clip_chars(&self.title, 20));
+            }
+            log::warn!(target: "session", "压缩块 {} 的关键词为空，已用标题兜底", self.chunk);
+        }
+
+        // 整块正文上限：超限时按 tool_outcomes → facts → decisions → summary 顺序削。
+        // 注意不能拿 index_text() 判断：它自身会在 1800 字处停止追加，永远不超过上限。
+        while self.body_chars() > 1800 {
+            if !self.tool_outcomes.is_empty() {
+                self.tool_outcomes.pop();
+            } else if !self.facts.is_empty() {
+                self.facts.pop();
+            } else if !self.decisions.is_empty() {
+                self.decisions.pop();
+            } else if self.summary.len() > 1 {
+                self.summary.pop();
+            } else if !self.keywords.is_empty() {
+                self.keywords.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 所有存储字段的字符总量（不含 title/chunk 元信息）。
+    fn body_chars(&self) -> usize {
+        let lists: [&Vec<String>; 6] = [
             &self.summary,
+            &self.keywords,
             &self.facts,
             &self.decisions,
             &self.open_tasks,
             &self.tool_outcomes,
-        ] {
-            for item in list {
-                let item = item.trim();
-                if !item.is_empty() {
-                    parts.push(item.to_string());
-                }
-            }
-        }
-        parts.join("\n")
+        ];
+        lists
+            .iter()
+            .flat_map(|list| list.iter())
+            .map(|s| s.chars().count() + 1)
+            .sum()
     }
 
     /// 无任何正文内容
@@ -307,6 +496,354 @@ impl CompressedChunk {
             && self.decisions.is_empty()
             && self.open_tasks.is_empty()
             && self.tool_outcomes.is_empty()
+    }
+}
+
+/// 阶段记忆（原“超级压缩块”）：覆盖已被滚动合并的旧普通块。
+///
+/// 它不是事件清单，而是“那段时间整体在做什么、哪些长期事实仍有效、
+/// 哪些线索未结束”。不向量化、不进 BM25、不参与梦境。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SuperChunk {
+    /// 2 = 阶段记忆格式
+    #[serde(default)]
+    pub schema_version: u8,
+    /// merged_{start}_{end}
+    #[serde(default, deserialize_with = "deserialize_chunk")]
+    pub chunk: String,
+    /// 阶段名，≤40 字
+    #[serde(default)]
+    pub title: String,
+    /// 2–4 条阶段叙事，合计 ≤600 字
+    #[serde(default)]
+    pub overview: Vec<String>,
+    /// 跨阶段仍有效的长期事实与已定方案，≤10 条 / 500 字
+    #[serde(default)]
+    pub durable_facts: Vec<String>,
+    /// 跨阶段未完结线索，≤6 条
+    #[serde(default)]
+    pub threads: Vec<MemoryThread>,
+    /// 10–20 个检索锚点
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// 覆盖的原始普通块编号（含旧阶段记忆展开后的编号）
+    #[serde(default)]
+    pub merged_from_chunks: Vec<String>,
+    /// 原始消息序号范围
+    #[serde(default)]
+    pub source_message_ids: Vec<String>,
+    /// 由代码计算，不信任模型
+    #[serde(default)]
+    pub time_range: Option<String>,
+    /// 覆盖的原始 token 总量
+    #[serde(default)]
+    pub token_count: Option<usize>,
+    /// 滚动代数：首次为 1，只用于日志/指标
+    #[serde(default)]
+    pub generation: u32,
+}
+
+/// 阶段记忆中的一条跨阶段线索。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryThread {
+    /// ≤30 字
+    #[serde(default)]
+    pub topic: String,
+    /// ≤60 字
+    #[serde(default)]
+    pub state: String,
+}
+
+impl SuperChunk {
+    /// 注入卡片：固定预算内按 title → overview → threads → durable_facts → keywords 渲染。
+    pub fn brief_text(&self, max_tokens: usize) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        if !self.title.trim().is_empty() {
+            lines.push(clip_chars(self.title.trim(), 40));
+        }
+        for item in self
+            .overview
+            .iter()
+            .filter_map(|s| clean_item(s))
+            .take(2)
+        {
+            lines.push(format!("- 主线：{}", clip_chars(&item, 120)));
+        }
+        for thread in self.threads.iter().take(2) {
+            let topic = thread.topic.trim();
+            let state = thread.state.trim();
+            if topic.is_empty() && state.is_empty() {
+                continue;
+            }
+            let text = match (topic.is_empty(), state.is_empty()) {
+                (false, false) => format!("{topic}：{state}"),
+                (false, true) => topic.to_string(),
+                (true, false) => state.to_string(),
+                _ => continue,
+            };
+            lines.push(format!("- 未完结：{}", clip_chars(&text, 100)));
+        }
+        for fact in self
+            .durable_facts
+            .iter()
+            .filter_map(|s| clean_item(s))
+            .take(3)
+        {
+            lines.push(format!("- 长期事实：{}", clip_chars(&fact, 80)));
+        }
+        let keywords: Vec<String> = self
+            .keywords
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .take(6)
+            .map(|s| clip_chars(s, 20))
+            .collect();
+        if !keywords.is_empty() {
+            lines.push(format!("- 检索词：{}", keywords.join("、")));
+        }
+        fit_token_budget(lines, max_tokens)
+    }
+
+    /// 解析后强制规范化。
+    pub fn normalize(&mut self) {
+        self.schema_version = self.schema_version.max(2);
+        self.title = clip_chars(&clean_item(&self.title).unwrap_or_default(), 40);
+        self.overview = clean_items(&self.overview, 4, 200, 600);
+        self.durable_facts = clean_items(&self.durable_facts, 10, 80, 500);
+        self.keywords = clean_keywords(&self.keywords, 20, 20, 200);
+        self.merged_from_chunks = clean_items(&self.merged_from_chunks, usize::MAX, 80, usize::MAX);
+        self.source_message_ids =
+            clean_items(&self.source_message_ids, usize::MAX, 80, usize::MAX);
+
+        let mut threads: Vec<MemoryThread> = Vec::new();
+        for thread in std::mem::take(&mut self.threads) {
+            let topic = clip_chars(&clean_item(&thread.topic).unwrap_or_default(), 30);
+            let state = clip_chars(&clean_item(&thread.state).unwrap_or_default(), 60);
+            if topic.is_empty() && state.is_empty() {
+                continue;
+            }
+            if threads
+                .iter()
+                .any(|t| t.topic == topic && t.state == state)
+            {
+                continue;
+            }
+            threads.push(MemoryThread { topic, state });
+            if threads.len() >= 6 {
+                break;
+            }
+        }
+        self.threads = threads;
+
+        if self.overview.is_empty() && !self.durable_facts.is_empty() {
+            self.overview = self.durable_facts.iter().take(2).cloned().collect();
+        }
+        if self.keywords.is_empty() {
+            let mut fallback: Vec<String> = Vec::new();
+            if !self.title.is_empty() {
+                fallback.push(self.title.clone());
+            }
+            fallback.extend(self.overview.iter().take(2).cloned());
+            self.keywords = clean_keywords(&fallback, 20, 20, 200);
+        }
+        if self.title.is_empty() {
+            if let Some(first) = self.overview.first() {
+                self.title = clip_chars(first, 40);
+            } else if let Some(first) = self.durable_facts.first() {
+                self.title = clip_chars(first, 40);
+            }
+        }
+
+        while self.body_chars() > 1800 && !self.overview.is_empty() && self.overview.len() > 1 {
+            self.overview.pop();
+        }
+        while self.body_chars() > 1800 && !self.threads.is_empty() {
+            self.threads.pop();
+        }
+        while self.body_chars() > 1800 && !self.durable_facts.is_empty() {
+            self.durable_facts.pop();
+        }
+        while self.body_chars() > 1800 && !self.keywords.is_empty() {
+            self.keywords.pop();
+        }
+    }
+
+    /// overview / durable_facts / threads 全空时视为空块，不注入、不落盘。
+    pub fn is_empty(&self) -> bool {
+        self.overview.is_empty() && self.durable_facts.is_empty() && self.threads.is_empty()
+    }
+
+    /// 旧普通块结构 → 阶段记忆。tool_outcomes 丢弃，细节由归档块与 raw 承担。
+    pub fn from_legacy(chunk: CompressedChunk) -> Self {
+        let title = chunk.effective_title();
+        let overview = chunk.summary;
+        let mut durable_facts = chunk.facts;
+        durable_facts.extend(chunk.decisions);
+        let threads = chunk
+            .open_tasks
+            .into_iter()
+            .filter_map(|task| {
+                let task = clean_item(&task)?;
+                Some(MemoryThread {
+                    topic: clip_chars(&task, 30),
+                    state: String::new(),
+                })
+            })
+            .collect();
+        let keywords = chunk.keywords;
+        let mut out = Self {
+            schema_version: 2,
+            chunk: chunk.chunk,
+            title,
+            overview,
+            durable_facts,
+            threads,
+            keywords,
+            merged_from_chunks: chunk.merged_from_chunks,
+            source_message_ids: chunk.source_message_ids,
+            time_range: chunk.time_range,
+            token_count: chunk.token_count,
+            generation: 1,
+        };
+        out.normalize();
+        out
+    }
+
+    fn body_chars(&self) -> usize {
+        let threads: usize = self
+            .threads
+            .iter()
+            .map(|t| t.topic.chars().count() + t.state.chars().count() + 2)
+            .sum();
+        self.overview.iter().map(|s| s.chars().count() + 1).sum::<usize>()
+            + self
+                .durable_facts
+                .iter()
+                .map(|s| s.chars().count() + 1)
+                .sum::<usize>()
+            + threads
+            + self.keywords.iter().map(|s| s.chars().count() + 1).sum::<usize>()
+    }
+}
+
+/// 按 token 预算裁剪行：先整行丢弃尾部，单行仍超限时按字符硬截断。
+fn fit_token_budget(lines: Vec<String>, max_tokens: usize) -> String {
+    let mut lines = lines;
+    while lines.len() > 1
+        && crate::session::context::estimate_text_tokens(&lines.join("\n")) > max_tokens
+    {
+        lines.pop();
+    }
+    let out = lines.join("\n");
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if crate::session::context::estimate_text_tokens(&out) > max_tokens {
+        clip_chars(&out, max_tokens)
+    } else {
+        out
+    }
+}
+
+/// 清洗单条：去项目符号、编号、引号与首尾空白；占位词返回 None。
+fn clean_item(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s = s.trim_start_matches(['-', '*', '•', '·']).trim();
+    if let Some((head, rest)) = s.split_once('.') {
+        let rest = rest.trim();
+        if !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_digit())
+            && !rest.is_empty()
+            && !rest.starts_with(|c: char| c.is_ascii_digit())
+        {
+            s = rest;
+        }
+    }
+    let s = s.trim_matches(['"', '\'', '“', '”', '‘', '’', '`']).trim();
+    if s.is_empty()
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "无" | "暂无" | "略" | "n/a" | "none" | "null" | "无内容"
+        )
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// 清洗、去重、按条数/单条/总量裁剪。
+fn clean_items(items: &[String], count: usize, per_item: usize, total: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for item in items.iter().filter_map(|s| clean_item(s)) {
+        let item = clip_chars(&item, per_item);
+        let key: String = item
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if key.is_empty() || out.iter().any(|existing| dedup_key(existing) == key) {
+            continue;
+        }
+        let cost = item.chars().count() + 1;
+        if total != usize::MAX && used + cost > total {
+            break;
+        }
+        used += cost;
+        out.push(item);
+        if out.len() >= count {
+            break;
+        }
+    }
+    out
+}
+
+fn clean_keywords(
+    items: &[String],
+    count: usize,
+    per_item: usize,
+    total: usize,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for item in items.iter().filter_map(|s| clean_item(s)) {
+        let item = clip_chars(&item, per_item);
+        let key = dedup_key(&item);
+        if key.is_empty() || out.iter().any(|existing| dedup_key(existing) == key) {
+            continue;
+        }
+        let cost = item.chars().count() + 1;
+        if total != usize::MAX && used + cost > total {
+            break;
+        }
+        used += cost;
+        out.push(item);
+        if out.len() >= count {
+            break;
+        }
+    }
+    out
+}
+
+fn dedup_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 按字符截断，超长加省略号。
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
     }
 }
 
@@ -327,8 +864,11 @@ where
     }
 }
 
-/// super_compressed 反序列化：null / 空数组 []（Python 旧数据）/ 对象 → Option<CompressedChunk>
-fn deserialize_super_compressed<'de, D>(d: D) -> Result<Option<CompressedChunk>, D::Error>
+/// super_compressed 反序列化：
+/// null / 空数组 []（Python 旧数据）→ None；
+/// 含 overview/schema_version≥2 的对象 → SuperChunk；
+/// 其余对象（旧超级压缩块）→ CompressedChunk → SuperChunk::from_legacy。
+fn deserialize_super_compressed<'de, D>(d: D) -> Result<Option<SuperChunk>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -336,11 +876,40 @@ where
     match value {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Array(arr) if arr.is_empty() => Ok(None),
-        other => match serde_json::from_value::<CompressedChunk>(other) {
-            Ok(chunk) => Ok(Some(chunk)),
-            Err(e) => Err(serde::de::Error::custom(e)),
-        },
+        serde_json::Value::Array(arr) => {
+            // 极旧 Python 数据偶尔把块数组放在这里，取最后一个当摘要
+            let Some(last) = arr.into_iter().last() else {
+                return Ok(None);
+            };
+            Ok(non_empty_stage(legacy_to_super(last).map_err(serde::de::Error::custom)?))
+        }
+        serde_json::Value::Object(ref obj) => {
+            let is_v2 = obj.contains_key("overview")
+                || obj
+                    .get("schema_version")
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|v| v >= 2);
+            let stage = if is_v2 {
+                serde_json::from_value::<SuperChunk>(value).map_err(serde::de::Error::custom)?
+            } else {
+                legacy_to_super(value).map_err(serde::de::Error::custom)?
+            };
+            Ok(non_empty_stage(stage))
+        }
+        _ => Err(serde::de::Error::custom(
+            "super_compressed 期望对象或空数组",
+        )),
     }
+}
+
+fn legacy_to_super(value: serde_json::Value) -> Result<SuperChunk, serde_json::Error> {
+    let legacy = serde_json::from_value::<CompressedChunk>(value)?;
+    Ok(SuperChunk::from_legacy(legacy))
+}
+
+/// 空阶段记忆等价于 None，避免旧 `{}` 数据把空会话误判为“有记忆”。
+fn non_empty_stage(stage: SuperChunk) -> Option<SuperChunk> {
+    (!stage.is_empty()).then_some(stage)
 }
 
 /// 会话请求统计（provider 返回的真实用量，作为下一次请求的锚点）
@@ -385,10 +954,10 @@ pub struct SessionData {
     pub compress_round: usize,
     #[serde(default)]
     pub compressed: Vec<CompressedChunk>,
-    /// 渐进式总结产出的超级摘要（0 或 1 个）
-    /// 反序列化兼容 Python 旧数据的空列表 `[]`（等价 None）
+    /// 阶段记忆（0 或 1 个）：旧普通块滚动合并后的整体叙事
+    /// 反序列化兼容 Python 旧数据 `[]` 与旧超级压缩块结构
     #[serde(default, deserialize_with = "deserialize_super_compressed")]
-    pub super_compressed: Option<CompressedChunk>,
+    pub super_compressed: Option<SuperChunk>,
     /// 当前未压缩的消息（user/assistant/tool 平铺）
     #[serde(default)]
     pub messages: Vec<Message>,
@@ -508,4 +1077,134 @@ pub struct ContextUsage {
     pub used_tokens: usize,
     /// 当前预算触发线（input_budget × compress_trigger_ratio，受旧绝对阈值约束）
     pub threshold: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::context::{estimate_text_tokens, render_memory_block};
+
+    #[test]
+    fn normalize_cleans_and_derives_title() {
+        let mut chunk = CompressedChunk {
+            chunk: "1".to_string(),
+            summary: vec![
+                "  1. 用户讨论了压缩方案  ".to_string(),
+                "用户讨论了压缩方案".to_string(),
+                "无".to_string(),
+            ],
+            facts: vec!["长期使用 DeepSeek".to_string()],
+            ..Default::default()
+        };
+        chunk.normalize();
+        assert_eq!(chunk.schema_version, 2);
+        assert_eq!(chunk.title, "用户讨论了压缩方案");
+        assert_eq!(chunk.summary, vec!["用户讨论了压缩方案"]);
+        assert_eq!(chunk.keywords, vec!["用户讨论了压缩方案"]);
+    }
+
+    #[test]
+    fn embed_text_respects_embedding_limit() {
+        let mut chunk = CompressedChunk {
+            chunk: "1".to_string(),
+            title: "主题".to_string(),
+            summary: vec!["字".repeat(120); 3],
+            keywords: (0..12).map(|i| format!("关键词{i}")).collect(),
+            ..Default::default()
+        };
+        chunk.normalize();
+        assert!(chunk.embed_text().chars().count() <= 451);
+        assert!(chunk.index_text().chars().count() <= 1800);
+    }
+
+    #[test]
+    fn brief_text_stays_within_budget() {
+        let mut chunk = CompressedChunk {
+            chunk: "1".to_string(),
+            title: "主题".to_string(),
+            summary: vec!["字".repeat(120); 3],
+            open_tasks: vec!["任务".repeat(50); 6],
+            keywords: (0..12).map(|i| format!("关键词{i}")).collect(),
+            facts: vec!["事实".repeat(40); 8],
+            decisions: vec!["决定".repeat(50); 6],
+            ..Default::default()
+        };
+        chunk.normalize();
+        assert!(chunk.body_chars() <= 1800);
+        let brief = chunk.brief_text(crate::session::context::CHUNK_BRIEF_TOKENS);
+        assert!(estimate_text_tokens(&brief) <= crate::session::context::CHUNK_BRIEF_TOKENS);
+    }
+
+    #[test]
+    fn legacy_super_chunk_is_converted_by_shape() {
+        let value = serde_json::json!({
+            "id": "main_2026-11-01-10_00_00",
+            "status": "inactive",
+            "super_compressed": {
+                "chunk": "merged_1_3",
+                "summary": ["旧超级摘要"],
+                "facts": ["长期事实"],
+                "decisions": ["旧决定"],
+                "open_tasks": ["未完成任务"],
+                "tool_outcomes": ["应丢弃"],
+                "keywords": ["旧关键词"],
+                "time_range": "2026-11-01 ~ 2026-11-03"
+            }
+        });
+        let data: SessionData = serde_json::from_value(value).unwrap();
+        let stage = data.super_compressed.unwrap();
+        assert_eq!(stage.schema_version, 2);
+        assert_eq!(stage.chunk, "merged_1_3");
+        assert_eq!(stage.overview, vec!["旧超级摘要"]);
+        assert!(stage.durable_facts.iter().any(|s| s == "旧决定"));
+        assert_eq!(stage.threads[0].topic, "未完成任务");
+        assert!(!stage.durable_facts.iter().any(|s| s == "应丢弃"));
+    }
+
+    #[test]
+    fn memory_block_has_fixed_shape() {
+        let mut data = SessionData::empty();
+        data.compressed = vec![CompressedChunk {
+            chunk: "1".to_string(),
+            title: "块一".to_string(),
+            summary: vec!["摘要".to_string()],
+            keywords: vec!["关键词".to_string()],
+            ..Default::default()
+        }];
+        data.super_compressed = Some(SuperChunk {
+            chunk: "merged_1_2".to_string(),
+            title: "阶段".to_string(),
+            overview: vec!["阶段综述".to_string()],
+            keywords: vec!["阶段词".to_string()],
+            ..Default::default()
+        });
+        let block = render_memory_block(&data, 5);
+        assert!(block.contains("[阶段记忆]"));
+        assert!(block.contains("[近期摘要]"));
+        assert!(block.contains("- 块 1"));
+        // 空字段不出现
+        assert!(!block.contains("工具结果"));
+        assert!(!block.contains("未完成："));
+    }
+
+    #[test]
+    fn super_brief_stays_within_budget() {
+        let mut stage = SuperChunk {
+            chunk: "merged_1_9".to_string(),
+            title: "阶段".to_string(),
+            overview: vec!["综述".repeat(200); 4],
+            durable_facts: vec!["事实".repeat(40); 10],
+            threads: (0..6)
+                .map(|i| MemoryThread {
+                    topic: format!("线索{i}"),
+                    state: "进行中".repeat(15),
+                })
+                .collect(),
+            keywords: (0..20).map(|i| format!("关键词{i}")).collect(),
+            ..Default::default()
+        };
+        stage.normalize();
+        let brief = stage.brief_text(crate::session::context::SUPER_BRIEF_TOKENS);
+        assert!(estimate_text_tokens(&brief) <= crate::session::context::SUPER_BRIEF_TOKENS);
+    }
 }

@@ -48,7 +48,7 @@ pub fn snapshot(root: &Path) -> Result<Vec<Item>> {
         {
             continue;
         }
-        for c in data.compressed.iter().chain(&data.super_compressed) {
+        for c in &data.compressed {
             let text = c.index_text();
             let raw: Vec<u64> = c
                 .merged_from_chunks
@@ -81,7 +81,7 @@ impl Item {
             .and_then(|b| serde_json::from_slice::<SessionData>(&b).ok())
             .is_some_and(|d| {
                 d.id == self.session
-                    && d.compressed.iter().chain(&d.super_compressed).any(|c| {
+                    && d.compressed.iter().any(|c| {
                         self.doc == format!("{}_chunk_{}", d.id, c.chunk)
                             && digest(&c.index_text()) == self.version
                     })

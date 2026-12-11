@@ -98,6 +98,15 @@ export function SessionPanel({ config, update }: Props) {
             update('session_memory', { ...config.session_memory, context_chunks: n }),
           )}
         />
+        <Input
+          label="保留最近轮数 preserve_recent_rounds"
+          type="number"
+          step="1"
+          value={config.session_memory.preserve_recent_rounds}
+          onChange={onNumber((n) =>
+            update('session_memory', { ...config.session_memory, preserve_recent_rounds: n }),
+          )}
+        />
         <Dropdown
           label="检索模式 search_mode"
           options={SEARCH_MODES}

@@ -52,10 +52,24 @@ impl Index {
     }
 }
 
+/// 文档索引词项：description bigram + keywords bigram（重复一次做字段加权）。
+///
+/// keywords 是模型给出的检索锚点，只出现在 embed_text 里，description 不包含；
+/// 若只索引 description，关键词检索会始终漏掉这些锚点。
+fn doc_terms(doc: &MemoryDoc) -> Vec<String> {
+    let mut terms = search::bigrams(&doc.description);
+    for keyword in &doc.keywords {
+        let kw_terms = search::bigrams(keyword);
+        terms.extend(kw_terms.iter().cloned());
+        terms.extend(kw_terms);
+    }
+    terms
+}
+
 /// 从索引中移除某 doc（清理其倒排贡献 + 文档长度），返回是否真的移除过
 fn remove_from_index(index: &mut Index, doc_id: &str) {
     if let Some(doc) = index.docs.remove(doc_id) {
-        for term in search::bigrams(&doc.description) {
+        for term in doc_terms(&doc) {
             if let Some(posting) = index.inverted.get_mut(&term) {
                 posting.remove(doc_id);
                 if posting.is_empty() {
@@ -128,7 +142,7 @@ impl InMemoryStore {
         index.doc_len.clear();
         // 遍历反序列化得到的 docs（独立局部变量），同时可变借用 index 的倒排/长度字段，无借用冲突
         for (id, doc) in &docs {
-            let terms = search::bigrams(&doc.description);
+            let terms = doc_terms(doc);
             index.doc_len.insert(id.clone(), terms.len());
             for term in terms {
                 let posting = index.inverted.entry(term).or_default();
@@ -163,7 +177,7 @@ impl InMemoryStore {
 
     /// 写入文档（insert / upsert 共用，覆盖写语义）
     fn write_doc(&self, doc: MemoryDoc) -> Result<()> {
-        let terms = search::bigrams(&doc.description);
+        let terms = doc_terms(&doc);
         let doc_len = terms.len();
         let id = doc.id.clone();
         {
@@ -260,6 +274,16 @@ impl MemoryIndex for InMemoryStore {
         self.search_impl(query, mode, topk, time_range)
     }
 
+    fn get(&self, doc_id: &str) -> Result<Option<MemoryDoc>> {
+        Ok(self
+            .index
+            .read()
+            .unwrap()
+            .docs
+            .get(doc_id)
+            .cloned())
+    }
+
     fn rebuild(&self) -> Result<RebuildStats> {
         // 清空内存索引 + 删除持久化文件，回到空集合（扫描 session 文件的重建编排在 session 层）
         self.index.write().unwrap().clear();
@@ -283,6 +307,29 @@ impl VectorStore for InMemoryStore {
         self.write_doc(MemoryDoc {
             id: doc_id.to_string(),
             description: text.to_string(),
+            keywords: keywords.to_vec(),
+            timestamp: timestamp.to_string(),
+            vector,
+        })
+    }
+
+    fn insert_indexed(
+        &self,
+        doc_id: &str,
+        embed_text: &str,
+        index_text: &str,
+        keywords: &[String],
+        timestamp: &str,
+    ) -> Result<()> {
+        let vector = self.handle.get_sync()?.doc_embedding(embed_text)?;
+        let description = if index_text.trim().is_empty() {
+            embed_text.to_string()
+        } else {
+            index_text.to_string()
+        };
+        self.write_doc(MemoryDoc {
+            id: doc_id.to_string(),
+            description,
             keywords: keywords.to_vec(),
             timestamp: timestamp.to_string(),
             vector,

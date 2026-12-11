@@ -176,6 +176,8 @@ export interface AppConfig {
     compress_threshold: number;
     max_chunks: number;
     context_chunks: number;
+    /** 压缩时保留最近 N 轮原文（0 = 全部压缩） */
+    preserve_recent_rounds: number;
     search_mode: SearchMode;
     context_window: number;
     max_output_tokens: number;

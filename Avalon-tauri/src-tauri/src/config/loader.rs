@@ -69,14 +69,15 @@ api_base_url = ""
 # ============================================================
 [session_memory]
 compress_threshold = 0                    # 旧版绝对阈值；0 = 仅按下面的预算比例触发
-max_chunks = 10                           # 压缩块超此数量触发渐进式总结
+max_chunks = 5                            # 压缩块超此数量触发阶段记忆合并
 context_chunks = 5                        # 系统提示加载最近 N 个压缩块
+preserve_recent_rounds = 2                # 压缩时保留最近 N 轮原文（0 = 全部压缩）
 search_mode = "hybrid"                    # semantic | keyword | hybrid
 context_window = 128000                   # 模型未单独配置时的上下文窗口兜底
 max_output_tokens = 8192                  # 模型未单独配置时的输出预留兜底
 safety_margin_ratio = 0.05                # 安全余量（最低 2048 token）
 compress_trigger_ratio = 0.85             # 预估输入达到输入预算的 85% 时压缩
-memory_budget_ratio = 0.20                # 长期记忆最多占输入预算的 20%
+memory_budget_ratio = 0.08                # 长期记忆渲染的安全上限（不作为动态填充依据）
 artifact_threshold_bytes = 2048           # 工具结果超过该字节数时落 artifact，只把预览放回上下文
 
 # ============================================================

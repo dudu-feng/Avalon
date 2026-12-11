@@ -32,6 +32,8 @@ pub trait MemoryIndex: Send + Sync {
         topk: usize,
         time_range: &str,
     ) -> Result<Vec<MemoryHit>>;
+    /// 按 doc_id 读取完整文档（详情工具用）
+    fn get(&self, doc_id: &str) -> Result<Option<MemoryDoc>>;
     /// 清空索引（扫描 session 文件的重建编排在 session 层）
     fn rebuild(&self) -> Result<RebuildStats>;
 }
@@ -42,6 +44,17 @@ pub trait VectorStore: MemoryIndex {
         &self,
         doc_id: &str,
         text: &str,
+        keywords: &[String],
+        timestamp: &str,
+    ) -> Result<()>;
+    /// 显式分离语义向量文本与检索/详情文本：
+    /// - `embed_text` 控制嵌入模型输入（≤450 字，避免 512 token 截断）；
+    /// - `index_text` 作为 description 落库，供 BM25 与详情读取。
+    fn insert_indexed(
+        &self,
+        doc_id: &str,
+        embed_text: &str,
+        index_text: &str,
         keywords: &[String],
         timestamp: &str,
     ) -> Result<()>;

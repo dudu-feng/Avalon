@@ -10,6 +10,8 @@
 #![allow(dead_code)] // tool 模块供未来 engine 引用，当前无调用方，接入后移除
 
 use std::io::Read;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,6 +30,13 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const OUT_LIMIT: usize = 64 * 1024;
 /// 单条命令的参数个数上限，纯粹防跑飞
 const MAX_ARGS: usize = 64;
+
+/// 创建子进程时不新建控制台窗口。
+///
+/// 本程序是 GUI 子系统，自身没有控制台；子进程若是控制台程序，
+/// 系统会为它新开一个窗口 —— 输出已由管道截走，用户只会看到黑框一闪而过。
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 取出字符串参数并过一遍沙箱。
 ///
@@ -177,6 +186,9 @@ pub async fn run_shell_command(args: &Value, sb: &Sandbox) -> Result<String, Str
         // 否则会一直等一个永远不会来的输入，白白耗满 30 秒超时
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    // 不建控制台窗口，否则每次调用终端工具都会闪一个黑框
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     // cwd 落在工作区，让命令里的相对路径有个确定的落点。
     // 这不构成安全边界 —— 边界是白名单本身，cwd 只影响子进程自己怎么解释相对路径
     if let Some(dir) = sb.work_dir() {
@@ -291,11 +303,12 @@ fn kill_tree(pid: Option<u32>) {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        let mut kill = std::process::Command::new("taskkill");
+        kill.args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stderr(std::process::Stdio::null());
+        kill.creation_flags(CREATE_NO_WINDOW);
+        let _ = kill.status();
     }
     #[cfg(not(target_os = "windows"))]
     {

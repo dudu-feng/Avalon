@@ -30,8 +30,8 @@ use super::sandbox::Sandbox;
 use super::scheduler_tools;
 use super::schema::{
     contact_tool_defs, feishu_tool_defs, history_tool_defs, memory_tool_def, ocr_tool_def,
-    qq_tool_defs, read_tool_result_def, scheduler_tool_defs, skill_tool_defs, soul_tool_defs,
-    tool_defs, vision_tool_def, web_tool_defs, ToolDef,
+    qq_tool_defs, read_memory_chunk_def, read_tool_result_def, scheduler_tool_defs,
+    skill_tool_defs, soul_tool_defs, tool_defs, vision_tool_def, web_tool_defs, ToolDef,
 };
 use super::skill_tools;
 use super::soul_tools;
@@ -198,6 +198,7 @@ impl ToolSet {
         let mut defs = tool_defs(&self.sandbox());
         if self.memory.is_some() {
             defs.push(memory_tool_def());
+            defs.push(read_memory_chunk_def());
         }
         if self.session.is_some() {
             // 先构建完整集合，再按调用方身份过滤：非主人白名单可能放行只读历史工具
@@ -358,6 +359,14 @@ impl ToolRegistry for ToolSet {
                     self.config.as_ref().map(|c| c.get().session_path()).as_deref(),
                 ),
                 None => "记忆检索未配置".to_string(),
+            },
+            "read_memory_chunk" => match &self.memory {
+                Some(m) => memory_tools::read_memory_chunk(
+                    args,
+                    m.as_ref(),
+                    self.config.as_ref().map(|c| c.get().session_path()).as_deref(),
+                ),
+                None => "记忆详情未配置".to_string(),
             },
             "list_session_history" => match &self.session {
                 Some(s) => history_tools::list_session_history(args, s.as_ref(), ctx),

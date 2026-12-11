@@ -418,16 +418,36 @@ impl SessionStore for FileSessionStore {
             return Err(anyhow::anyhow!("会话 '{id}' 非归档状态，无法删除"));
         }
 
-        // ① 清理向量库该会话 chunk
+        // ① 清理向量库该会话全部 chunk：当前 compressed + 归档 chunks。
+        //    阶段记忆不向量化，无需处理。
         if let Ok(data) = self.read_session_file(&index) {
             let mut ids: Vec<String> = data
                 .compressed
                 .iter()
                 .map(|c| format!("{id}_chunk_{}", c.chunk))
                 .collect();
-            if let Some(sc) = &data.super_compressed {
-                ids.push(format!("{id}_chunk_{}", sc.chunk));
+            let chunk_dir = dir.join("chunks");
+            if chunk_dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&chunk_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                            continue;
+                        }
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            if let Ok(chunk) =
+                                serde_json::from_str::<crate::session::types::CompressedChunk>(
+                                    &content,
+                                )
+                            {
+                                ids.push(format!("{id}_chunk_{}", chunk.chunk));
+                            }
+                        }
+                    }
+                }
             }
+            ids.sort();
+            ids.dedup();
             let _ = self.vector.batch_delete(&ids);
         }
 

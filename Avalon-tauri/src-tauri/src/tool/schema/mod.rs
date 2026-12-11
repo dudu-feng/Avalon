@@ -14,7 +14,7 @@ mod channel;
 mod vision;
 
 pub(crate) use fs::{tool_defs};
-pub(crate) use memory::{memory_tool_def};
+pub(crate) use memory::{memory_tool_def, read_memory_chunk_def};
 pub(crate) use history::{history_tool_defs, read_tool_result_def};
 pub(crate) use contact::{contact_tool_defs};
 pub(crate) use scheduler::{scheduler_tool_defs};

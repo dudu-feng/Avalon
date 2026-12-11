@@ -65,7 +65,7 @@ export function StoragePanel({
       <Card
         eyebrow="维护"
         title="重建向量库"
-        description="清空现有索引，重新扫描全部归档与活跃会话并入库。"
+        description="清空现有索引，重新扫描全部归档与活跃会话并入库。升级到记忆压缩 v2 后建议重建一次，让旧块按新的 embed_text / index_text 重新生成。"
       >
         <div className={styles.maintain}>
           <Button variant="secondary" size="sm" onClick={onRebuild} disabled={rebuilding}>

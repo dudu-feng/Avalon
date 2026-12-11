@@ -8,7 +8,7 @@ use super::ToolDef;
 pub(crate) fn memory_tool_def() -> ToolDef {
     ToolDef {
         name: "search_session_memory",
-        description: "查询历史会话的压缩记忆摘要（不是原文）".to_string(),
+        description: "查询历史会话的压缩记忆卡片（不是原文）。需要细节时再用 read_memory_chunk 读取。".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -25,6 +25,29 @@ pub(crate) fn memory_tool_def() -> ToolDef {
                 }
             },
             "required": ["query"]
+        }),
+    }
+}
+
+/// 记忆详情工具定义：按 doc_id 读取完整块描述或原始会话转录
+pub(crate) fn read_memory_chunk_def() -> ToolDef {
+    ToolDef {
+        name: "read_memory_chunk",
+        description: "按 doc_id 读取一条记忆的完整内容；mode=raw 可读取该块对应的原始会话转录。".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "doc_id": {
+                    "type": "string",
+                    "description": "search_session_memory 返回的 doc_id"
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["chunk", "raw"],
+                    "description": "chunk=完整压缩块（默认），raw=原始会话转录"
+                }
+            },
+            "required": ["doc_id"]
         }),
     }
 }
