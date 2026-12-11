@@ -4,11 +4,13 @@
 // 与项目现有配置类型一致。内部扫描结果（CheckResult / SessionScan）不落盘。
 
 use std::cell::{OnceCell, RefCell};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
 use super::backup::BackupWriter;
 use crate::config::ConfigStore;
+use crate::file::FileStore;
 use crate::session::FileSessionStore;
 use crate::vector::VectorStore;
 
@@ -156,8 +158,12 @@ pub struct MaintenanceCtx<'a> {
     pub config: &'a ConfigStore,
     pub sessions: &'a FileSessionStore,
     pub vector: &'a dyn VectorStore,
+    /// 文件域的维护操作（旧目录复制、缓存清理）直接复用 FileStore
+    pub files: &'a FileStore,
     /// 本次运行启用了备份时，步骤通过它把待改写文件写入备份目录
     pub backup: Option<&'a RefCell<BackupWriter>>,
+    /// 运行期取消标志；步骤在批量循环中定期检查
+    pub cancel: Option<&'a AtomicBool>,
     pub session_scan: OnceCell<SessionScan>,
 }
 
@@ -166,18 +172,26 @@ impl<'a> MaintenanceCtx<'a> {
         config: &'a ConfigStore,
         sessions: &'a FileSessionStore,
         vector: &'a dyn VectorStore,
+        files: &'a FileStore,
     ) -> Self {
         Self {
             config,
             sessions,
             vector,
+            files,
             backup: None,
+            cancel: None,
             session_scan: OnceCell::new(),
         }
     }
 
     pub fn with_backup(mut self, backup: &'a RefCell<BackupWriter>) -> Self {
         self.backup = Some(backup);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 }
@@ -308,6 +322,8 @@ pub struct StepApply {
     pub changed: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
+    /// 步骤因收到取消请求而提前结束
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,6 +344,26 @@ pub struct MaintenanceReport {
     pub backup_path: Option<String>,
     pub started_at: String,
     pub finished_at: String,
+}
+
+/// 可恢复的历史备份。
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupInfo {
+    pub run_id: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub created_at: String,
+}
+
+/// 从备份恢复的结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreReport {
+    pub run_id: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// 恢复前自动保存当前版本的安全备份目录（仅包含被覆盖的已有文件）
+    pub safety_backup: Option<String>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

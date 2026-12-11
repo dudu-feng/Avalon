@@ -1,6 +1,7 @@
 // 向量索引重建：清空后扫描 current/history 会话文件并重新入库。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -21,6 +22,30 @@ impl FileSessionStore {
         &self,
         on_progress: &(dyn Fn(RebuildProgress) + Send + Sync),
     ) -> Result<RebuildStats> {
+        self.rebuild_index_inner(on_progress, None)
+    }
+
+    /// 维护台使用：清空前检查取消；清空后必须完整重建，避免留下半套索引。
+    pub(crate) fn rebuild_index_cancellable(
+        &self,
+        on_progress: &(dyn Fn(RebuildProgress) + Send + Sync),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RebuildStats> {
+        self.rebuild_index_inner(on_progress, cancel)
+    }
+
+    fn rebuild_index_inner(
+        &self,
+        on_progress: &(dyn Fn(RebuildProgress) + Send + Sync),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RebuildStats> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok(RebuildStats {
+                cleared: false,
+                cancelled: true,
+                ..Default::default()
+            });
+        }
         let mut stats = self.vector.rebuild()?;
 
         // ① 收集待处理 session 文件（归档 history/*/index.json + 活跃 current/*.json）

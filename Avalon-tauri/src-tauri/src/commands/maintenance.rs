@@ -9,8 +9,8 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::maintenance::types::{
-    MaintenanceOverview, MaintenancePlan, MaintenanceProgress, MaintenanceReport,
-    RunMaintenanceRequest, RunRecord,
+    BackupInfo, MaintenanceOverview, MaintenancePlan, MaintenanceProgress, MaintenanceReport,
+    RestoreReport, RunMaintenanceRequest, RunRecord,
 };
 use crate::maintenance::MaintenanceService;
 
@@ -59,4 +59,31 @@ pub fn maintenance_history(
     limit: Option<usize>,
 ) -> Vec<RunRecord> {
     service.history(limit.unwrap_or(20))
+}
+
+/// 请求取消当前维护运行。返回 false 表示当前没有可取消的任务。
+#[tauri::command]
+pub fn cancel_maintenance(service: State<'_, Arc<MaintenanceService>>) -> bool {
+    service.cancel_current()
+}
+
+/// 列出可恢复的备份。
+#[tauri::command]
+pub async fn maintenance_backups(
+    service: State<'_, Arc<MaintenanceService>>,
+) -> Result<Vec<BackupInfo>, String> {
+    let service = service.inner().clone();
+    tokio::task::spawn_blocking(move || service.backups())
+        .await
+        .map_err(|e| format!("读取备份目录失败: {e}"))
+}
+
+/// 从备份恢复；经 Engine 队列获得独占许可。
+#[tauri::command]
+pub async fn restore_maintenance_backup(
+    service: State<'_, Arc<MaintenanceService>>,
+    run_id: String,
+) -> Result<RestoreReport, String> {
+    let service = service.inner().clone();
+    service.restore(&run_id).await.map_err(|e| format!("{e:#}"))
 }

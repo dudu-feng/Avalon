@@ -105,3 +105,18 @@ export interface MaintenanceReport {
   started_at: string;
   finished_at: string;
 }
+
+export interface MaintenanceBackup {
+  run_id: string;
+  files: number;
+  bytes: number;
+  created_at: string;
+}
+
+export interface MaintenanceRestoreReport {
+  run_id: string;
+  files: number;
+  bytes: number;
+  safety_backup: string | null;
+  errors: string[];
+}

@@ -11,4 +11,4 @@ pub mod scan;
 pub mod steps;
 pub mod types;
 
-pub use runner::MaintenanceService;
+pub use runner::{run_auto_steps, MaintenanceService};

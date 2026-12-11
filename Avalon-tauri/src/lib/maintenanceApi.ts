@@ -4,10 +4,12 @@
 
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type {
+  MaintenanceBackup,
   MaintenanceOverview,
   MaintenancePlan,
   MaintenanceProgress,
   MaintenanceReport,
+  MaintenanceRestoreReport,
   MaintenanceRunRecord,
 } from '../types/maintenance';
 
@@ -41,4 +43,21 @@ export async function runMaintenance(
 /** 读取运行记录（新的在前） */
 export async function getMaintenanceHistory(limit?: number): Promise<MaintenanceRunRecord[]> {
   return invoke<MaintenanceRunRecord[]>('maintenance_history', { limit });
+}
+
+/** 请求取消当前维护运行；返回 false 表示当前没有运行中的任务 */
+export async function cancelMaintenance(): Promise<boolean> {
+  return invoke<boolean>('cancel_maintenance');
+}
+
+/** 列出可恢复的备份 */
+export async function getMaintenanceBackups(): Promise<MaintenanceBackup[]> {
+  return invoke<MaintenanceBackup[]>('maintenance_backups');
+}
+
+/** 从指定运行备份恢复（覆盖前会生成安全备份） */
+export async function restoreMaintenanceBackup(
+  runId: string,
+): Promise<MaintenanceRestoreReport> {
+  return invoke<MaintenanceRestoreReport>('restore_maintenance_backup', { runId });
 }

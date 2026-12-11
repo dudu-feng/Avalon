@@ -2,11 +2,15 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import {
+  cancelMaintenance,
+  getMaintenanceBackups,
   getMaintenanceOverview,
   planMaintenance,
+  restoreMaintenanceBackup,
   runMaintenance,
 } from '../../../lib/maintenanceApi';
 import type {
+  MaintenanceBackup,
   MaintenanceOverview,
   MaintenancePlan,
   MaintenanceProgress,
@@ -24,8 +28,12 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
   const [error, setError] = useState<string | null>(null);
   const [planning, setPlanning] = useState(false);
   const [running, setRunning] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [progress, setProgress] = useState<MaintenanceProgress | null>(null);
   const [report, setReport] = useState<MaintenanceReport | null>(null);
+  const [backups, setBackups] = useState<MaintenanceBackup[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -40,9 +48,18 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     }
   }, []);
 
+  const refreshBackups = useCallback(async () => {
+    try {
+      setBackups(await getMaintenanceBackups());
+    } catch (e) {
+      setError(`读取备份目录失败: ${errorText(e)}`);
+    }
+  }, []);
+
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+    void refreshBackups();
+  }, [refresh, refreshBackups]);
 
   /** 先取计划，再把数据量、空闲要求放进确认框 */
   async function previewAndRun(
@@ -74,18 +91,67 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
 
   async function execute(actionIds: string[], backup: boolean | null) {
     setRunning(true);
+    setCancelling(false);
     setProgress(null);
     setReport(null);
     setError(null);
     try {
       const result = await runMaintenance(actionIds, backup, setProgress);
       setReport(result);
-      await refresh();
+      await Promise.all([refresh(), refreshBackups()]);
     } catch (e) {
       setError(`执行失败: ${errorText(e)}`);
     } finally {
       setRunning(false);
       setProgress(null);
+    }
+  }
+
+  async function cancelRun() {
+    if (!running || cancelling) return;
+    setCancelling(true);
+    try {
+      if (!(await cancelMaintenance())) {
+        setError('当前没有可取消的维护任务');
+      }
+    } catch (e) {
+      setError(`取消失败: ${errorText(e)}`);
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  function restoreBackup(runId: string) {
+    if (running || planning || restoring) return;
+    requestConfirm({
+      title: `从备份 ${runId} 恢复`,
+      description:
+        '恢复会用备份中的文件覆盖当前数据目录里的同名文件。恢复前会自动把将被覆盖的当前文件另存为安全备份；执行期间不能有对话运行。',
+      confirmText: '确认恢复',
+      danger: true,
+      action: () => {
+        void executeRestore(runId);
+      },
+    });
+  }
+
+  async function executeRestore(runId: string) {
+    setRestoring(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const result = await restoreMaintenanceBackup(runId);
+      const failed =
+        result.errors.length > 0 ? `，${result.errors.length} 个文件失败` : '';
+      const safety = result.safety_backup
+        ? `；恢复前版本已保存到 ${result.safety_backup}`
+        : '';
+      setNotice(`已从 ${runId} 恢复 ${result.files} 个文件${failed}${safety}`);
+      await Promise.all([refresh(), refreshBackups()]);
+    } catch (e) {
+      setError(`恢复失败: ${errorText(e)}`);
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -95,11 +161,18 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     error,
     planning,
     running,
+    cancelling,
+    restoring,
     progress,
     report,
+    backups,
+    notice,
     refresh,
     previewAndRun,
+    cancelRun,
+    restoreBackup,
     clearError: () => setError(null),
+    clearNotice: () => setNotice(null),
   };
 }
 

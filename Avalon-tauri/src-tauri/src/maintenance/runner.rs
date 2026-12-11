@@ -4,6 +4,7 @@
 // 避免重建向量库与正在进行的会话写入互相踩踏。实际执行体在 spawn_blocking 中。
 
 use std::cell::RefCell;
+use std::path::Component;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -11,27 +12,36 @@ use anyhow::{bail, Result};
 
 use crate::config::ConfigStore;
 use crate::engine::Engine;
+use crate::file::FileStore;
 use crate::session::FileSessionStore;
 use crate::vector::VectorStore;
 
-use super::backup::BackupWriter;
+use super::backup::{self, BackupWriter};
 use super::journal::{self, MaintenanceState};
 use super::registry::{self, BundleDef, StepDef};
 use super::types::{
-    BundleStatus, CheckResult, Domain, DomainStatus, ItemState, ItemStatus, MaintenanceCtx,
-    MaintenanceOverview, MaintenancePlan, MaintenanceProgress, MaintenanceReport, ProgressPhase,
-    ProgressSink, RunMaintenanceRequest, RunRecord, RunStatus, StepReport,
+    BackupInfo, BundleStatus, CheckResult, Domain, DomainStatus, ItemState, ItemStatus,
+    MaintenanceCtx, MaintenanceOverview, MaintenancePlan, MaintenanceProgress, MaintenanceReport,
+    ProgressPhase, ProgressSink, RestoreReport, RunMaintenanceRequest, RunRecord, RunStatus,
+    StepApply, StepReport,
 };
 
 /// 维护台单次最多保留的历史记录条数
 const HISTORY_LIMIT: usize = 20;
+/// 备份保留数量（与天数同时满足才删除）
+const BACKUP_KEEP: usize = 10;
+/// 备份保留天数
+const BACKUP_MAX_AGE_DAYS: i64 = 30;
 
 pub struct MaintenanceService {
     config: ConfigStore,
     sessions: Arc<FileSessionStore>,
     vector: Arc<dyn VectorStore>,
+    files: Arc<FileStore>,
     engine: Arc<Engine>,
     running: AtomicBool,
+    /// 当前运行的协作式取消标志；每次 run 开始时复位
+    cancel: AtomicBool,
     run_seq: AtomicU64,
 }
 
@@ -40,16 +50,28 @@ impl MaintenanceService {
         config: ConfigStore,
         sessions: Arc<FileSessionStore>,
         vector: Arc<dyn VectorStore>,
+        files: Arc<FileStore>,
         engine: Arc<Engine>,
     ) -> Self {
         Self {
             config,
             sessions,
             vector,
+            files,
             engine,
             running: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
             run_seq: AtomicU64::new(0),
         }
+    }
+
+    /// 请求取消当前运行。没有运行中的任务时返回 false。
+    pub fn cancel_current(&self) -> bool {
+        if !self.running.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        true
     }
 
     // ============ 体检 ============
@@ -277,6 +299,7 @@ impl MaintenanceService {
         F: Fn(MaintenanceProgress) + Send + Sync + 'static,
     {
         let _guard = self.begin_run()?;
+        self.cancel.store(false, Ordering::SeqCst);
         // 先校验一次，避免抢占队列后才发现参数不可执行
         let steps = registry::resolve(&request.action_ids)?;
         for step in &steps {
@@ -315,14 +338,19 @@ impl MaintenanceService {
                 cfg.data_root(),
             ))
         });
-        let mut ctx = self.ctx();
+        let mut ctx = self.ctx().with_cancel(&self.cancel);
         if let Some(cell) = backup_cell.as_ref() {
             ctx = ctx.with_backup(cell);
         }
 
         let mut reports = Vec::new();
+        let mut cancelled = false;
 
         for step in steps {
+            if self.cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
             let sink = ProgressSink::new(&run_id, step.id, on_progress);
             sink.emit(ProgressPhase::Prepare, 0, 0, format!("准备{}", step.label));
 
@@ -340,7 +368,9 @@ impl MaintenanceService {
 
             match apply(&ctx, &sink) {
                 Ok(outcome) => {
-                    let status = if outcome.errors.is_empty() {
+                    let status = if outcome.cancelled {
+                        RunStatus::Cancelled
+                    } else if outcome.errors.is_empty() {
                         RunStatus::Ok
                     } else {
                         RunStatus::Partial
@@ -353,6 +383,10 @@ impl MaintenanceService {
                         skipped: outcome.skipped,
                         errors: outcome.errors,
                     });
+                    if outcome.cancelled {
+                        cancelled = true;
+                        break;
+                    }
                 }
                 Err(e) => {
                     reports.push(StepReport {
@@ -378,7 +412,11 @@ impl MaintenanceService {
         }
 
         let finished_at = chrono::Local::now().to_rfc3339();
-        let status = overall_status(&reports);
+        let status = if cancelled {
+            RunStatus::Cancelled
+        } else {
+            overall_status(&reports)
+        };
         let changed = reports.iter().map(|r| r.changed).sum();
         let errors: Vec<String> = reports
             .iter()
@@ -398,6 +436,20 @@ impl MaintenanceService {
                     writer.bytes(),
                     writer.path().display()
                 );
+            }
+        }
+        if will_backup {
+            let backup_root = journal::root(&cfg).join("backups");
+            let prune = backup::prune(&backup_root, BACKUP_KEEP, BACKUP_MAX_AGE_DAYS, &run_id);
+            if prune.removed > 0 {
+                log::info!(
+                    target: "maintenance",
+                    "按保留策略清理 {} 个旧备份（保留最近 {BACKUP_KEEP} 个且 {BACKUP_MAX_AGE_DAYS} 天内）",
+                    prune.removed
+                );
+            }
+            for error in prune.errors {
+                log::warn!(target: "maintenance", "{error}");
             }
         }
 
@@ -451,10 +503,153 @@ impl MaintenanceService {
         journal::recent_runs(&root, limit.clamp(1, 200))
     }
 
+    /// 启动体检提醒：每天最多扫描一次，有待处理项时返回数量。
+    pub fn startup_reminder(&self) -> Result<Option<usize>> {
+        let root = journal::root(&self.config.get());
+        if !journal::reminder_due(&root) {
+            return Ok(None);
+        }
+        let overview = self.overview()?;
+        let attention = overview
+            .domains
+            .iter()
+            .flat_map(|domain| domain.items.iter())
+            .filter(|item| !item.advanced && item.state != ItemState::Ok)
+            .count();
+        journal::mark_reminded(&root)?;
+        Ok((attention > 0).then_some(attention))
+    }
+
+    // ============ 备份与恢复 ============
+
+    /// 列出备份目录，新的在前。
+    pub fn backups(&self) -> Vec<BackupInfo> {
+        let root = journal::root(&self.config.get()).join("backups");
+        backup::list(&root)
+            .into_iter()
+            .map(|entry| BackupInfo {
+                run_id: entry.run_id,
+                files: entry.files,
+                bytes: entry.bytes,
+                created_at: entry
+                    .modified
+                    .map(|time| chrono::DateTime::<chrono::Local>::from(time).to_rfc3339())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// 从某次备份恢复。恢复前先把将被覆盖的当前文件复制到安全备份目录。
+    pub async fn restore(self: &Arc<Self>, run_id: &str) -> Result<RestoreReport> {
+        if !valid_backup_id(run_id) {
+            bail!("非法的备份标识: {run_id}");
+        }
+        let _guard = self.begin_run()?;
+        self.cancel.store(false, Ordering::SeqCst);
+        let this = self.clone();
+        let run_id = run_id.to_string();
+        self.engine
+            .run_maintenance(move || this.restore_sync(&run_id))
+            .await
+    }
+
+    fn restore_sync(&self, run_id: &str) -> Result<RestoreReport> {
+        let cfg = self.config.get();
+        let data_root = cfg.data_root();
+        let backup_root = journal::root(&cfg).join("backups");
+        let source = backup_root.join(run_id);
+        if !source.is_dir() {
+            bail!("备份不存在或已被清理: {run_id}");
+        }
+
+        let files = backup::relative_files(&source)?;
+        for relative in &files {
+            if !relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+            {
+                bail!("备份包含非法路径: {}", relative.display());
+            }
+        }
+
+        // ① 安全备份：只有当前已存在的目标文件才需要保护
+        let safety_name = format!(
+            "pre-restore-{run_id}-{}",
+            self.run_seq.fetch_add(1, Ordering::Relaxed)
+        );
+        let safety_root = backup_root.join(&safety_name);
+        let mut safety = BackupWriter::new(safety_root.clone(), data_root.clone());
+        for relative in &files {
+            let target = data_root.join(relative);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_file() => safety.backup(&target)?,
+                Ok(meta) if meta.is_dir() => {
+                    bail!("恢复目标已是目录，无法覆盖: {}", target.display())
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!("检查恢复目标失败 {}: {e}", target.display()),
+            }
+        }
+        let safety_backup = (safety.files() > 0).then(|| safety_root.display().to_string());
+
+        // ② 覆盖恢复：逐个文件复制并校验长度，单个失败不中断其余文件
+        let mut report = RestoreReport {
+            run_id: run_id.to_string(),
+            files: 0,
+            bytes: 0,
+            safety_backup: safety_backup.clone(),
+            errors: Vec::new(),
+        };
+        for relative in &files {
+            let from = source.join(relative);
+            let target = data_root.join(relative);
+            match backup::copy_verified(&from, &target) {
+                Ok(bytes) => {
+                    report.files += 1;
+                    report.bytes += bytes;
+                }
+                Err(e) => report
+                    .errors
+                    .push(format!("恢复失败 {}: {e:#}", target.display())),
+            }
+        }
+
+        let status = if report.errors.is_empty() {
+            RunStatus::Ok
+        } else if report.files > 0 {
+            RunStatus::Partial
+        } else {
+            RunStatus::Failed
+        };
+        let now = chrono::Local::now().to_rfc3339();
+        let record = RunRecord {
+            run_id: self.new_run_id("restore"),
+            bundle: None,
+            steps: vec!["maintenance.restore".to_string()],
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at: now.clone(),
+            finished_at: now,
+            status,
+            changed: report.files,
+            errors: report.errors.clone(),
+            backup: safety_backup,
+        };
+        if let Err(e) = journal::append_run(&journal::root(&cfg), &record) {
+            log::warn!(target: "maintenance", "写入恢复记录失败: {e:#}");
+        }
+        Ok(report)
+    }
+
     // ============ 内部 ============
 
     fn ctx(&self) -> MaintenanceCtx<'_> {
-        MaintenanceCtx::new(&self.config, &self.sessions, self.vector.as_ref())
+        MaintenanceCtx::new(
+            &self.config,
+            &self.sessions,
+            self.vector.as_ref(),
+            self.files.as_ref(),
+        )
     }
 
     fn new_run_id(&self, step_id: &str) -> String {
@@ -511,6 +706,48 @@ fn mark_stale_vector(checks: &mut [(&'static StepDef, CheckResult)], state: &Mai
             check.detail = format!("{}；上次重建早于 v2 回填，建议重建", check.detail);
         }
     }
+}
+
+fn valid_backup_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id != "."
+        && run_id != ".."
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 启动自动步骤的执行结果。调用方负责记录日志并决定是否提示。
+pub struct AutoStepOutcome {
+    pub step: &'static StepDef,
+    pub result: Result<StepApply>,
+}
+
+/// 按注册表顺序执行 `auto_at_startup` 步骤。
+///
+/// 启动阶段 Engine 尚未构造，因此直接使用只读上下文调用 apply；这些步骤
+/// 自身是幂等的，并通过 marker 短路。任何失败都返回给调用方，不在这里
+/// 中止启动。
+pub fn run_auto_steps(
+    config: &ConfigStore,
+    sessions: &FileSessionStore,
+    vector: &dyn VectorStore,
+    files: &FileStore,
+) -> Vec<AutoStepOutcome> {
+    let ctx = MaintenanceCtx::new(config, sessions, vector, files);
+    let noop = |_: MaintenanceProgress| {};
+    registry::STEPS
+        .iter()
+        .filter(|step| step.auto_at_startup)
+        .filter_map(|step| step.apply.map(|apply| (step, apply)))
+        .map(|(step, apply)| {
+            let sink = ProgressSink::new("startup", step.id, &noop);
+            AutoStepOutcome {
+                step,
+                result: apply(&ctx, &sink),
+            }
+        })
+        .collect()
 }
 
 fn overall_status(reports: &[StepReport]) -> RunStatus {

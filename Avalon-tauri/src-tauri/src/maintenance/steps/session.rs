@@ -1,7 +1,7 @@
 // 会话域：启动迁移状态与压缩块结构检测。
 //
-// 启动迁移本身仍在 session/store/migration.rs；维护台读取同一个 marker，
-// 避免出现「启动已完成、UI 仍显示待处理」的分裂状态。
+// 启动迁移本身仍在 session/store/migration.rs；启动流程与维护台都经注册表
+// 调用同一组 apply，读取同一个 marker，避免「启动已完成、UI 仍显示待处理」。
 
 use std::fs;
 use std::path::Path;
@@ -61,6 +61,40 @@ pub fn toolchain_cleanup_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
         ),
         Err(e) => CheckResult::new(ItemState::Unknown, format!("读取清洗标记失败: {e}")),
     }
+}
+
+/// 统一主会话迁移：复用启动时的幂等实现，成功后才写 marker。
+pub fn unified_main_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
+    sink.emit(ProgressPhase::Prepare, 0, 0, "统一主会话迁移");
+    let report = ctx.sessions.migrate_to_main_session()?;
+    sink.emit(ProgressPhase::Apply, 0, 0, "迁移完成");
+    Ok(StepApply {
+        processed: report.archived,
+        changed: report.merged_messages,
+        skipped: report.skipped_turns,
+        errors: (report.failures > 0)
+            .then(|| format!("{} 个文件失败", report.failures))
+            .into_iter()
+            .collect(),
+        cancelled: false,
+    })
+}
+
+/// 旧工具链清洗：删除缺少配对结果的半条工具链，保留其余消息。
+pub fn toolchain_cleanup_apply(
+    ctx: &MaintenanceCtx<'_>,
+    sink: &ProgressSink<'_>,
+) -> Result<StepApply> {
+    sink.emit(ProgressPhase::Prepare, 0, 0, "扫描旧工具链");
+    let removed = ctx.sessions.cleanup_legacy_tool_chains()?;
+    sink.emit(ProgressPhase::Apply, 0, 0, "清洗完成");
+    Ok(StepApply {
+        processed: removed,
+        changed: removed,
+        skipped: 0,
+        errors: Vec::new(),
+        cancelled: false,
+    })
 }
 
 /// 压缩块 v2 结构检测（无损回填与紧凑化共用）。
@@ -132,6 +166,7 @@ fn migrate_chunks(
     };
     let stats = ctx.sessions.migrate_chunks(
         mode,
+        ctx.cancel,
         &|progress: ChunkMigrationProgress| {
             sink.emit(
                 ProgressPhase::Apply,
@@ -148,5 +183,6 @@ fn migrate_chunks(
         changed: stats.changed,
         skipped: 0,
         errors: stats.errors,
+        cancelled: stats.cancelled,
     })
 }

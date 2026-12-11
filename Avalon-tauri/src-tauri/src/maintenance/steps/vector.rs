@@ -49,9 +49,12 @@ pub fn check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
 }
 
 pub fn apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
-    let stats = ctx.sessions.rebuild_index(&|p: RebuildProgress| {
-        sink.emit(ProgressPhase::Apply, p.processed, p.total, p.current);
-    })?;
+    let stats = ctx.sessions.rebuild_index_cancellable(
+        &|p: RebuildProgress| {
+            sink.emit(ProgressPhase::Apply, p.processed, p.total, p.current);
+        },
+        ctx.cancel,
+    )?;
 
     let processed = stats.archived_sessions + stats.active_sessions;
     Ok(StepApply {
@@ -59,5 +62,6 @@ pub fn apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepAp
         changed: stats.total_chunks,
         skipped: 0,
         errors: stats.errors,
+        cancelled: stats.cancelled,
     })
 }

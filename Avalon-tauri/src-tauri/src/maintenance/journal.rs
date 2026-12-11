@@ -94,6 +94,27 @@ pub fn journal_path(root: &Path) -> PathBuf {
     root.join("journal.jsonl")
 }
 
+/// 启动体检提醒的日期标记：同一天最多提示一次，避免每次启动都弹通知。
+pub fn reminder_path(root: &Path) -> PathBuf {
+    root.join("reminder.date")
+}
+
+pub fn reminder_due(root: &Path) -> bool {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    match fs::read_to_string(reminder_path(root)) {
+        Ok(last) => last.trim() != today,
+        Err(_) => true,
+    }
+}
+
+pub fn mark_reminded(root: &Path) -> Result<()> {
+    fs::create_dir_all(root).with_context(|| format!("创建维护目录失败: {}", root.display()))?;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    fs::write(reminder_path(root), today)
+        .with_context(|| format!("写入维护提醒标记失败: {}", root.display()))?;
+    Ok(())
+}
+
 /// 读取状态文件。缺失或损坏时返回默认值 —— 扫描与 marker 才是真相来源。
 pub fn load_state(root: &Path) -> MaintenanceState {
     let path = state_path(root);
@@ -180,6 +201,15 @@ mod tests {
         loaded.record("vector.rebuild", 1, RunStatus::Partial, 3, 2);
         assert_eq!(loaded.applied.len(), 1);
         assert_eq!(loaded.applied[0].changed, 3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reminder_is_once_per_day() {
+        let root = temp_root("reminder");
+        assert!(reminder_due(&root));
+        mark_reminded(&root).unwrap();
+        assert!(!reminder_due(&root));
         let _ = fs::remove_dir_all(root);
     }
 

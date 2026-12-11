@@ -35,6 +35,8 @@ pub struct RebuildStats {
     pub archived_sessions: usize,
     pub active_sessions: usize,
     pub total_chunks: usize,
+    /// 收到取消请求而提前结束
+    pub cancelled: bool,
     pub errors: Vec<String>,
 }
 
@@ -56,6 +58,7 @@ impl Default for RebuildStats {
             archived_sessions: 0,
             active_sessions: 0,
             total_chunks: 0,
+            cancelled: false,
             errors: Vec::new(),
         }
     }

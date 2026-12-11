@@ -114,17 +114,25 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
     error,
     planning,
     running,
+    cancelling,
+    restoring,
     progress,
     report,
+    backups,
+    notice,
     refresh,
     previewAndRun,
+    cancelRun,
+    restoreBackup,
     clearError,
+    clearNotice,
   } = maintenance;
-  const busy = running || planning;
+  const busy = running || planning || restoring;
   const allItems = overview?.domains.flatMap((domain) => domain.items) ?? [];
   const advancedItems = allItems.filter((item) => item.advanced);
 
   function labelOf(actionId: string): string {
+    if (actionId === 'maintenance.restore') return '从备份恢复';
     const item = allItems.find((entry) => entry.id === actionId);
     return item?.label ?? actionId;
   }
@@ -201,9 +209,37 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
                 : '正在获取独占许可…'}
             </p>
           </div>
+          <div className={styles.maintain}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={cancelling}
+              onClick={() => void cancelRun()}
+            >
+              {cancelling ? '正在取消…' : '取消执行'}
+            </Button>
+            <span className={styles.maintenanceMeta}>
+              取消会在当前批次/步骤边界生效；已完成的文件不会回滚
+            </span>
+          </div>
           <p className={styles.maintenanceHint}>
             执行期间请勿进行对话；有消息运行或排队时后端会拒绝执行。
           </p>
+        </Card>
+      )}
+
+      {notice && (
+        <Card
+          variant="sunken"
+          eyebrow="恢复结果"
+          title="备份恢复完成"
+          description={notice}
+        >
+          <div className={styles.maintain}>
+            <Button variant="ghost" size="sm" onClick={clearNotice}>
+              关闭
+            </Button>
+          </div>
         </Card>
       )}
 
@@ -350,10 +386,53 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
           </div>
         </Card>
       )}
+
+      {backups.length > 0 && (
+        <Card
+          eyebrow="恢复"
+          title="可恢复备份"
+          description="备份只包含维护操作会改写的文件。恢复会覆盖当前同名文件，执行前自动另存一份安全备份。"
+        >
+          <div className={styles.itemList}>
+            {backups.map((backup) => (
+              <div key={backup.run_id} className={styles.itemRow}>
+                <div className={styles.itemMain}>
+                  <span className={styles.itemTitle}>{backup.run_id}</span>
+                  <span className={styles.itemDetail}>
+                    {backup.files} 个文件 · {formatBytes(backup.bytes)}
+                    {backup.created_at
+                      ? ` · ${formatTime(backup.created_at)}`
+                      : ''}
+                  </span>
+                </div>
+                <div className={styles.itemActions}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => restoreBackup(backup.run_id)}
+                  >
+                    {restoring ? '恢复中…' : '恢复'}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
     </div>
   );
 }
 
 function formatTime(value: string): string {
   return value.replace('T', ' ').slice(0, 19);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }

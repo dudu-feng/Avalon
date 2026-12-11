@@ -60,37 +60,38 @@ pub const STEPS: &[StepDef] = &[
         check: steps::config::check,
         apply: None,
     },
-    StepDef {
-        id: "session.unified_main",
-        version: 1,
-        label: "统一主会话迁移",
-        description: "把旧的分渠道 current 会话迁移到统一 main；启动时自动执行，维护台读取迁移标记。",
-        domain: Domain::Session,
-        risk: Risk::Rewrite,
-        action_label: None,
-        auto_at_startup: true,
-        needs_idle: true,
-        needs_backup: true,
-        advanced: false,
-        requires: &[],
-        check: steps::session::unified_main_check,
-        apply: None,
-    },
+    // 顺序与历史启动流程一致：先清洗半条工具链，再合并各渠道 current。
     StepDef {
         id: "session.toolchain_cleanup",
         version: 1,
         label: "旧工具链清洗",
-        description: "清洗旧版本取消时留下的不完整工具链；启动时自动执行，维护台读取清洗标记。",
+        description: "删除旧版本取消时留下的不完整工具链消息；启动自动执行，标记缺失时可在此重试。",
         domain: Domain::Session,
         risk: Risk::Rewrite,
-        action_label: None,
+        action_label: Some("重新清洗"),
         auto_at_startup: true,
         needs_idle: true,
-        needs_backup: true,
+        needs_backup: false,
         advanced: false,
         requires: &[],
         check: steps::session::toolchain_cleanup_check,
-        apply: None,
+        apply: Some(steps::session::toolchain_cleanup_apply),
+    },
+    StepDef {
+        id: "session.unified_main",
+        version: 1,
+        label: "统一主会话迁移",
+        description: "把旧的分渠道 current 会话归档并合并到统一 main；启动自动执行，标记缺失时可在此重试。",
+        domain: Domain::Session,
+        risk: Risk::Rewrite,
+        action_label: Some("重试迁移"),
+        auto_at_startup: true,
+        needs_idle: true,
+        needs_backup: false,
+        advanced: false,
+        requires: &[],
+        check: steps::session::unified_main_check,
+        apply: Some(steps::session::unified_main_apply),
     },
     StepDef {
         id: "session.chunks_v2_backfill",
@@ -144,7 +145,7 @@ pub const STEPS: &[StepDef] = &[
         id: "files.legacy_root_copy",
         version: 1,
         label: "旧文件目录",
-        description: "检测 v0.6 及更早版本的 project_root/file；维护台只提示，复制迁移在 P3 提供且不删除源目录。",
+        description: "把 v0.6 及更早版本的 project_root/file 复制到当前文件目录；跳过目标已存在的文件，不删除源目录。",
         domain: Domain::Files,
         risk: Risk::Rewrite,
         action_label: Some("复制到新目录"),
@@ -154,13 +155,13 @@ pub const STEPS: &[StepDef] = &[
         advanced: false,
         requires: &[],
         check: steps::files::legacy_root_check,
-        apply: None,
+        apply: Some(steps::files::legacy_root_copy_apply),
     },
     StepDef {
         id: "files.cache_cleanup",
         version: 1,
         label: "临时与缓存清理",
-        description: "统计 temp/cache/quarantine 的可清理占用；执行入口在 P3 接入现有清理逻辑。",
+        description: "按 TTL 清理 temp / quarantine / 视觉缓存；普通文件、聊天附件与隔离记录不会被删除。",
         domain: Domain::Files,
         risk: Risk::Safe,
         action_label: Some("清理"),
@@ -170,7 +171,7 @@ pub const STEPS: &[StepDef] = &[
         advanced: false,
         requires: &[],
         check: steps::files::cache_cleanup_check,
-        apply: None,
+        apply: Some(steps::files::cache_cleanup_apply),
     },
     StepDef {
         id: "dream.ledger_info",
@@ -276,5 +277,22 @@ mod tests {
                 assert!(self::step(dep).is_some(), "{} -> {dep}", step.id);
             }
         }
+    }
+
+    #[test]
+    fn startup_steps_are_executable_in_order() {
+        let ids: Vec<&str> = STEPS
+            .iter()
+            .filter(|step| step.auto_at_startup)
+            .map(|step| {
+                assert!(
+                    step.apply.is_some(),
+                    "{} 需要 apply 才能由 run_auto_steps 执行",
+                    step.id
+                );
+                step.id
+            })
+            .collect();
+        assert_eq!(ids, ["session.toolchain_cleanup", "session.unified_main"]);
     }
 }

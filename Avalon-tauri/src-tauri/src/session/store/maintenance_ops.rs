@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -40,6 +41,8 @@ pub struct ChunkMigrationStats {
     pub old_stage: usize,
     /// 实际发生变化的块 + 阶段记忆数量
     pub changed: usize,
+    /// 收到取消请求而提前结束（已完成的文件已写入）
+    pub cancelled: bool,
     pub errors: Vec<String>,
 }
 
@@ -81,9 +84,11 @@ impl FileSessionStore {
     pub(crate) fn migrate_chunks(
         &self,
         mode: ChunkMigrationMode,
+        cancel: Option<&AtomicBool>,
         on_progress: &(dyn Fn(ChunkMigrationProgress) + Send + Sync),
         backup_file: &mut dyn FnMut(&Path) -> Result<()>,
     ) -> Result<ChunkMigrationStats> {
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let files = self.memory_files();
         let mut stats = ChunkMigrationStats {
             files: files.len(),
@@ -93,6 +98,10 @@ impl FileSessionStore {
 
         // ① 检查：统计旧块数量，收集真正需要改写的文件
         for file in &files {
+            if cancelled() {
+                stats.cancelled = true;
+                return Ok(stats);
+            }
             match self.inspect_memory_file(file, mode) {
                 Ok(info) => {
                     stats.chunks += info.chunks;
@@ -108,12 +117,20 @@ impl FileSessionStore {
 
         // ② 备份：先全部备份，再开始写入
         for file in &targets {
+            if cancelled() {
+                stats.cancelled = true;
+                return Ok(stats);
+            }
             backup_file(&file.path)?;
         }
 
         // ③ 改写
         let total = targets.len();
         for (index, file) in targets.iter().enumerate() {
+            if cancelled() {
+                stats.cancelled = true;
+                break;
+            }
             on_progress(ChunkMigrationProgress {
                 processed: index + 1,
                 total,
@@ -510,6 +527,7 @@ mod tests {
         let stats = store
             .migrate_chunks(
                 ChunkMigrationMode::Backfill,
+                None,
                 &|_| {},
                 &mut |path: &Path| -> Result<()> {
                     backups.push(path.to_path_buf());
@@ -536,6 +554,7 @@ mod tests {
         let again = store
             .migrate_chunks(
                 ChunkMigrationMode::Backfill,
+                None,
                 &|_| {},
                 &mut |path: &Path| -> Result<()> {
                     second_backups.push(path.to_path_buf());
