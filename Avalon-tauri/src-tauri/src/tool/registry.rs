@@ -355,6 +355,7 @@ impl ToolRegistry for ToolSet {
                     args,
                     m.as_ref(),
                     self.default_search_mode(),
+                    self.config.as_ref().map(|c| c.get().session_path()).as_deref(),
                 ),
                 None => "记忆检索未配置".to_string(),
             },

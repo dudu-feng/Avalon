@@ -1,4 +1,4 @@
-// 左侧抽屉（drawer）容器：从左侧滑入的面板，用于承载「会话历史」这类默认隐藏的侧边内容。
+// 侧边抽屉（drawer）容器：默认从左侧滑入，可通过 side 改为右侧，用于承载「会话历史」这类默认隐藏的侧边内容。
 // 遮罩 + 面板均 Portal 挂载；支持入场/退场过渡、遮罩点击关闭、Escape 关闭、内置右上角 × 关闭。
 // z-index 900：低于浮层（Tooltip/Dropdown/Menu 1000）与 Modal（1100），保证抽屉内的二级菜单与确认框正常浮在其上。
 
@@ -15,12 +15,22 @@ export interface DrawerProps {
   actions?: ReactNode;
   /** 面板宽度（px），默认 300 */
   width?: number;
+  /** 滑入方向，默认 left（从左侧滑入） */
+  side?: 'left' | 'right';
   children: ReactNode;
 }
 
 const TRANSITION_MS = 260;
 
-export function Drawer({ open, onClose, title, actions, width = 300, children }: DrawerProps) {
+export function Drawer({
+  open,
+  onClose,
+  title,
+  actions,
+  width = 300,
+  side = 'left',
+  children,
+}: DrawerProps) {
   // 两态驱动过渡：mounted 控制挂载，visible 控制滑入/滑出
   const [mounted, setMounted] = useState(open);
   const [visible, setVisible] = useState(false);
@@ -59,7 +69,9 @@ export function Drawer({ open, onClose, title, actions, width = 300, children }:
         aria-hidden
       />
       <aside
-        className={[styles.panel, visible ? styles.visible : ''].filter(Boolean).join(' ')}
+        className={[styles.panel, styles[side], visible ? styles.visible : '']
+          .filter(Boolean)
+          .join(' ')}
         style={panelStyle}
         role="dialog"
         aria-modal="true"

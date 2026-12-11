@@ -35,6 +35,19 @@
   transform: translateX(0);
 }
 
+/* 从右侧滑入：镜像基础面板的定位与边框 */
+.panel.right {
+  left: auto;
+  right: 0;
+  border-right: none;
+  border-left: 1px solid var(--border);
+  transform: translateX(100%);
+}
+
+.panel.right.visible {
+  transform: translateX(0);
+}
+
 .header {
   flex-shrink: 0;
   display: flex;

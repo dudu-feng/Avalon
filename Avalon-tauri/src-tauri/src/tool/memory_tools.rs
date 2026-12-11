@@ -19,6 +19,7 @@ pub fn search_session_memory(
     args: &Value,
     memory: &dyn MemoryIndex,
     default_mode: SearchMode,
+    session_root: Option<&std::path::Path>,
 ) -> String {
     let Some(query) = args.get("query").and_then(Value::as_str) else {
         return "参数错误: 缺少 query 或类型应为字符串".to_string();
@@ -28,7 +29,8 @@ pub fn search_session_memory(
         return "参数错误: query 不能为空".to_string();
     }
 
-    let Some(mode) = parse_search_mode(args.get("mode").and_then(Value::as_str), default_mode) else {
+    let Some(mode) = parse_search_mode(args.get("mode").and_then(Value::as_str), default_mode)
+    else {
         return "参数错误: mode 应为 semantic / keyword / hybrid".to_string();
     };
 
@@ -38,9 +40,22 @@ pub fn search_session_memory(
         .unwrap_or(DEFAULT_TOPK) as usize;
     let time_range = args.get("time_range").and_then(Value::as_str).unwrap_or("");
 
-    match memory.search(query, mode, topk, time_range) {
+    let rows = session_root
+        .and_then(|root| crate::dream::store::load(root).ok())
+        .unwrap_or_default();
+    let limit = topk.clamp(1, 20);
+    let count = if rows.iter().any(|r| !r.revoked && r.summary.is_some()) {
+        20
+    } else {
+        limit
+    };
+    match memory.search(query, mode, count, time_range) {
         Ok(hits) if hits.is_empty() => "未检索到相关记忆".to_string(),
-        Ok(hits) => format_hits(&hits),
+        Ok(mut hits) => {
+            crate::dream::store::fold(&mut hits, &rows);
+            hits.truncate(limit);
+            format_hits(&hits)
+        }
         Err(e) => format!("记忆检索失败: {e}"),
     }
 }

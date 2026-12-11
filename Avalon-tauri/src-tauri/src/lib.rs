@@ -5,6 +5,7 @@
 mod channel;
 mod commands;
 mod config;
+mod dream;
 mod embedding;
 mod engine;
 mod file;
@@ -214,7 +215,7 @@ pub fn run() {
     let feishu_handle = Arc::new(channel::FeishuHandle::new());
     let qq_handle = Arc::new(channel::QqHandle::new());
     let mut tool_set = tool::ToolSet::new()
-        .with_memory(memory_index)
+        .with_memory(memory_index.clone())
         .with_session(session_store.clone())
         .with_config(store.clone())
         .with_contacts(contact_store.clone())
@@ -285,6 +286,8 @@ pub fn run() {
         // manage 传克隆，原句柄留给 setup 闭包
         .manage(store.clone())
         .manage(file_store)
+        .manage(memory_index)
+        .manage(dream::WorkerState::default())
         .manage(llm)
         .manage(engine)
         .manage(usage_store.clone())
@@ -297,6 +300,7 @@ pub fn run() {
         .manage(channels)
         .manage(heart)
         .invoke_handler(tauri::generate_handler![
+            dream::dream_start, dream::dream_stop, dream::dream_status, dream::dream_logs, dream::dream_log_details, dream::dream_undo,
             commands::heart::get_heart_state,
             commands::config::get_config,
             commands::config::save_config,

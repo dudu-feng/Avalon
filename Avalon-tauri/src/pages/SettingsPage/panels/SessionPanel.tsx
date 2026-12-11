@@ -14,6 +14,7 @@ interface Props {
 
 export function SessionPanel({ config, update }: Props) {
   return (
+    
     <Card eyebrow="会话记忆" title="压缩与检索" description="上下文预算、自动压缩、渐进式总结与检索模式。">
       <div className={styles.grid}>
         <Input
