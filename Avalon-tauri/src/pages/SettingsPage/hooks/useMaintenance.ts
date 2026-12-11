@@ -113,9 +113,26 @@ function describePlan(
   if (plan.notes.length > 0) lines.push(plan.notes.join('；'));
   if (plan.requirements.length > 0) lines.push(plan.requirements.join('；'));
   if (plan.will_backup) {
+    if (plan.backup_bytes > 0) {
+      lines.push(`备份空间上限约 ${formatBytes(plan.backup_bytes)}`);
+    }
     lines.push('执行前会备份将被改写的文件，失败时可按备份人工恢复');
   }
+  if (hasDestructive(actionIds, overview)) {
+    lines.push(
+      '紧凑化会按 v2 字段上限裁剪旧块摘要，可能丢失部分细节；原始转录不受影响，可通过 read_memory_chunk 找回',
+    );
+  }
   return `${lines.join('；')}。`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function findItemLabel(overview: MaintenanceOverview | null, id: string): string | null {
@@ -131,5 +148,14 @@ function hasRewrite(actionIds: string[], overview: MaintenanceOverview | null): 
   return actionIds.some((id) => {
     const item = items.find((entry) => entry.id === id);
     return item != null && item.risk !== 'safe';
+  });
+}
+
+function hasDestructive(actionIds: string[], overview: MaintenanceOverview | null): boolean {
+  if (!overview) return false;
+  const items = overview.domains.flatMap((domain) => domain.items);
+  return actionIds.some((id) => {
+    const item = items.find((entry) => entry.id === id);
+    return item?.risk === 'destructive';
   });
 }

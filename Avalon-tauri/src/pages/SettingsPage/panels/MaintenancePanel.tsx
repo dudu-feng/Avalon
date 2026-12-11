@@ -6,6 +6,7 @@
 import { Badge, Button, Card, ProgressBar } from '../../../components/ui';
 import type { BadgeVariant } from '../../../types';
 import type {
+  MaintenanceItem,
   MaintenanceItemState,
   MaintenanceProgressPhase,
   MaintenanceRunStatus,
@@ -62,6 +63,50 @@ function RunBadge({ status }: { status: MaintenanceRunStatus }) {
   return <Badge variant={meta.variant}>{meta.label}</Badge>;
 }
 
+function ItemRow({
+  item,
+  busy,
+  onRun,
+}: {
+  item: MaintenanceItem;
+  busy: boolean;
+  onRun: (item: MaintenanceItem) => void;
+}) {
+  return (
+    <div className={styles.itemRow}>
+      <div className={styles.itemMain}>
+        <span className={styles.itemTitle}>
+          {item.label}
+          <StateBadge state={item.state} />
+          {item.risk !== 'safe' && (
+            <Badge variant="outline">{RISK_LABEL[item.risk]}</Badge>
+          )}
+          {item.auto_at_startup && <Badge variant="muted">启动自动</Badge>}
+        </span>
+        <span className={styles.itemDetail}>{item.description}</span>
+        <span className={styles.itemDetail}>{item.detail}</span>
+        {!item.available && item.blocked_reason && (
+          <span className={styles.itemBlocked}>{item.blocked_reason}</span>
+        )}
+      </div>
+      <div className={styles.itemActions}>
+        {item.available ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy}
+            onClick={() => onRun(item)}
+          >
+            {item.action_label ?? '执行'}
+          </Button>
+        ) : (
+          <span className={styles.maintenanceMeta}>仅展示</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function MaintenancePanel({ maintenance, dirty }: Props) {
   const {
     overview,
@@ -76,12 +121,16 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
     clearError,
   } = maintenance;
   const busy = running || planning;
+  const allItems = overview?.domains.flatMap((domain) => domain.items) ?? [];
+  const advancedItems = allItems.filter((item) => item.advanced);
 
   function labelOf(actionId: string): string {
-    const item = overview?.domains
-      .flatMap((domain) => domain.items)
-      .find((entry) => entry.id === actionId);
+    const item = allItems.find((entry) => entry.id === actionId);
     return item?.label ?? actionId;
+  }
+
+  function runItem(item: MaintenanceItem) {
+    void previewAndRun([item.id], item.action_label ?? item.label);
   }
 
   return (
@@ -231,59 +280,43 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
       )}
 
       {overview &&
-        overview.domains.map((domain) => (
-          <Card
-            key={domain.domain}
-            eyebrow={domain.label}
-            title={domain.summary}
-            description={`共 ${domain.items.length} 个检查项`}
-          >
-            <div className={styles.itemList}>
-              {domain.items.map((item) => (
-                <div key={item.id} className={styles.itemRow}>
-                  <div className={styles.itemMain}>
-                    <span className={styles.itemTitle}>
-                      {item.label}
-                      <StateBadge state={item.state} />
-                      {item.risk !== 'safe' && (
-                        <Badge variant="outline">{RISK_LABEL[item.risk]}</Badge>
-                      )}
-                      {item.auto_at_startup && (
-                        <Badge variant="muted">启动自动</Badge>
-                      )}
-                    </span>
-                    <span className={styles.itemDetail}>{item.description}</span>
-                    <span className={styles.itemDetail}>{item.detail}</span>
-                    {!item.available && item.blocked_reason && (
-                      <span className={styles.itemBlocked}>
-                        {item.blocked_reason}
-                      </span>
-                    )}
-                  </div>
-                  <div className={styles.itemActions}>
-                    {item.available ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() =>
-                          void previewAndRun(
-                            [item.id],
-                            item.action_label ?? item.label,
-                          )
-                        }
-                      >
-                        {item.action_label ?? '执行'}
-                      </Button>
-                    ) : (
-                      <span className={styles.maintenanceMeta}>仅展示</span>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </Card>
-        ))}
+        overview.domains.map((domain) => {
+          const visibleItems = domain.items.filter((item) => !item.advanced);
+          return (
+            <Card
+              key={domain.domain}
+              eyebrow={domain.label}
+              title={domain.summary}
+              description={`共 ${visibleItems.length} 个检查项`}
+            >
+              <div className={styles.itemList}>
+                {visibleItems.map((item) => (
+                  <ItemRow
+                    key={item.id}
+                    item={item}
+                    busy={busy}
+                    onRun={runItem}
+                  />
+                ))}
+              </div>
+            </Card>
+          );
+        })}
+
+      {advancedItems.length > 0 && (
+        <details className={styles.advancedBox}>
+          <summary className={styles.advancedSummary}>高级操作</summary>
+          <p className={styles.maintenanceHint}>
+            破坏性维护默认折叠，不进入推荐组合。执行前会备份将被改写的文件；
+            失败时可按备份人工恢复，或直接重跑无损回填。
+          </p>
+          <div className={styles.itemList}>
+            {advancedItems.map((item) => (
+              <ItemRow key={item.id} item={item} busy={busy} onRun={runItem} />
+            ))}
+          </div>
+        </details>
+      )}
 
       {overview && overview.recent_runs.length > 0 && (
         <Card
@@ -305,6 +338,9 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
                       ? ` · ${run.errors.length} 个错误`
                       : ''}
                   </span>
+                  {run.backup && (
+                    <span className={styles.itemDetail}>备份：{run.backup}</span>
+                  )}
                 </div>
                 <span className={styles.maintenanceMeta}>
                   {formatTime(run.started_at)}

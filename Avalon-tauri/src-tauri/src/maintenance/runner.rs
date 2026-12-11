@@ -3,6 +3,7 @@
 // 执行通过 Engine 的全局单写者队列获得独占许可：有对话运行或排队时直接拒绝，
 // 避免重建向量库与正在进行的会话写入互相踩踏。实际执行体在 spawn_blocking 中。
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use crate::engine::Engine;
 use crate::session::FileSessionStore;
 use crate::vector::VectorStore;
 
+use super::backup::BackupWriter;
 use super::journal::{self, MaintenanceState};
 use super::registry::{self, BundleDef, StepDef};
 use super::types::{
@@ -58,10 +60,11 @@ impl MaintenanceService {
         let state = journal::load_state(&root);
         let ctx = self.ctx();
 
-        let checks: Vec<(&'static StepDef, CheckResult)> = registry::STEPS
+        let mut checks: Vec<(&'static StepDef, CheckResult)> = registry::STEPS
             .iter()
             .map(|step| (step, (step.check)(&ctx)))
             .collect();
+        mark_stale_vector(&mut checks, &state);
 
         let domains = Domain::ALL
             .iter()
@@ -72,11 +75,22 @@ impl MaintenanceService {
             .iter()
             .map(|bundle| self.bundle_status(bundle, &checks))
             .collect();
-        let recommended = bundles
+        let mut recommended: Vec<BundleStatus> = bundles
             .iter()
             .filter(|b| b.available && b.state != ItemState::Ok)
             .cloned()
             .collect();
+        // 有旧块时优先推荐 memory_v2（回填 + 重建）；否则只推荐独立的向量刷新
+        if recommended.iter().any(|b| b.id == "bundle.memory_v2") {
+            let backfill_pending = checks.iter().any(|(step, check)| {
+                step.id == "session.chunks_v2_backfill" && check.state != ItemState::Ok
+            });
+            if backfill_pending {
+                recommended.retain(|b| b.id != "bundle.vector_refresh");
+            } else {
+                recommended.retain(|b| b.id != "bundle.memory_v2");
+            }
+        }
 
         Ok(MaintenanceOverview {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -127,14 +141,15 @@ impl MaintenanceService {
                     available,
                     blocked_reason,
                     auto_at_startup: step.auto_at_startup,
+                    advanced: step.advanced,
                 }
             })
             .collect();
 
-        let state = items
-            .iter()
-            .fold(ItemState::Ok, |acc, item| acc.worst(item.state));
-        let attention = items.iter().filter(|i| i.state != ItemState::Ok).count();
+        // 高级/破坏性入口默认折叠，不参与域级标题与待处理计数
+        let primary = || items.iter().filter(|item| !item.advanced);
+        let state = primary().fold(ItemState::Ok, |acc, item| acc.worst(item.state));
+        let attention = primary().filter(|item| item.state != ItemState::Ok).count();
         let summary = if attention == 0 {
             "全部正常".to_string()
         } else {
@@ -237,6 +252,9 @@ impl MaintenanceService {
         if plan.will_backup {
             plan.requirements
                 .push("执行前会备份本次会改写的文件".to_string());
+        } else if any_backup {
+            plan.requirements
+                .push("本次未启用备份；执行失败时只能依赖重跑收敛".to_string());
         }
         plan.notes.push(format!(
             "预计检查 {} 个文件、{} 项数据，共 {}",
@@ -259,8 +277,6 @@ impl MaintenanceService {
         F: Fn(MaintenanceProgress) + Send + Sync + 'static,
     {
         let _guard = self.begin_run()?;
-        // P1 的可执行步骤都不改写数据（向量重建不备份）；保留字段供 P2 备份流程读取
-        let _backup = request.backup;
         // 先校验一次，避免抢占队列后才发现参数不可执行
         let steps = registry::resolve(&request.action_ids)?;
         for step in &steps {
@@ -281,9 +297,29 @@ impl MaintenanceService {
         on_progress: &(dyn Fn(MaintenanceProgress) + Send + Sync),
     ) -> Result<MaintenanceReport> {
         let steps = registry::resolve(&request.action_ids)?;
-        let ctx = self.ctx();
+        let resolved_ids: Vec<&str> = steps.iter().map(|step| step.id).collect();
+        let bundle = registry::BUNDLES
+            .iter()
+            .find(|bundle| bundle.action_ids == resolved_ids.as_slice())
+            .map(|bundle| bundle.id.to_string());
         let run_id = self.new_run_id(steps[0].id);
         let started_at = chrono::Local::now().to_rfc3339();
+
+        // 备份只覆盖需要备份的步骤；未启用时 ctx.backup 为 None，步骤直接改写。
+        let cfg = self.config.get();
+        let any_backup = steps.iter().any(|step| step.needs_backup);
+        let will_backup = request.backup.unwrap_or(any_backup) && any_backup;
+        let backup_cell = will_backup.then(|| {
+            RefCell::new(BackupWriter::new(
+                journal::root(&cfg).join("backups").join(&run_id),
+                cfg.data_root(),
+            ))
+        });
+        let mut ctx = self.ctx();
+        if let Some(cell) = backup_cell.as_ref() {
+            ctx = ctx.with_backup(cell);
+        }
+
         let mut reports = Vec::new();
 
         for step in steps {
@@ -318,14 +354,26 @@ impl MaintenanceService {
                         errors: outcome.errors,
                     });
                 }
-                Err(e) => reports.push(StepReport {
-                    action_id: step.id.to_string(),
-                    status: RunStatus::Failed,
-                    processed: 0,
-                    changed: 0,
-                    skipped: 0,
-                    errors: vec![format!("{e:#}")],
-                }),
+                Err(e) => {
+                    reports.push(StepReport {
+                        action_id: step.id.to_string(),
+                        status: RunStatus::Failed,
+                        processed: 0,
+                        changed: 0,
+                        skipped: 0,
+                        errors: vec![format!("{e:#}")],
+                    });
+                    // 需要备份的步骤只在备份失败时返回 Err；此时必须中止，
+                    // 不能再执行后续依赖步骤（例如回填失败后重建向量）。
+                    if step.needs_backup {
+                        log::warn!(
+                            target: "maintenance",
+                            "步骤 {} 中止执行: {e:#}",
+                            step.id
+                        );
+                        break;
+                    }
+                }
             }
         }
 
@@ -336,18 +384,34 @@ impl MaintenanceService {
             .iter()
             .flat_map(|r| r.errors.iter().cloned())
             .collect();
+        let backup_path = backup_cell.as_ref().and_then(|cell| {
+            let writer = cell.borrow();
+            (writer.files() > 0).then(|| writer.path().display().to_string())
+        });
+        if let Some(cell) = backup_cell.as_ref() {
+            let writer = cell.borrow();
+            if writer.files() > 0 {
+                log::info!(
+                    target: "maintenance",
+                    "已备份 {} 个文件（{} 字节）到 {}",
+                    writer.files(),
+                    writer.bytes(),
+                    writer.path().display()
+                );
+            }
+        }
 
         let record = RunRecord {
             run_id: run_id.clone(),
-            bundle: None,
-            steps: request.action_ids.clone(),
+            bundle,
+            steps: resolved_ids.iter().map(|id| id.to_string()).collect(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: started_at.clone(),
             finished_at: finished_at.clone(),
             status,
             changed,
             errors: errors.clone(),
-            backup: None,
+            backup: backup_path.clone(),
         };
         let root = journal::root(&self.config.get());
         if let Err(e) = journal::append_run(&root, &record) {
@@ -376,7 +440,7 @@ impl MaintenanceService {
             run_id,
             status,
             steps: reports,
-            backup_path: None,
+            backup_path,
             started_at,
             finished_at,
         })
@@ -419,6 +483,33 @@ struct RunGuard<'a>(&'a AtomicBool);
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 回填成功但之后没有重建过向量时，即使块数一致也提示重建：
+/// v2 元信息会改变 embed_text，旧索引不再对应当前内容。
+fn mark_stale_vector(checks: &mut [(&'static StepDef, CheckResult)], state: &MaintenanceState) {
+    let Some(backfill) = state.applied("session.chunks_v2_backfill", 1) else {
+        return;
+    };
+    if backfill.changed == 0 {
+        return;
+    }
+    let stale = state
+        .applied("vector.rebuild", 1)
+        .map(|vector| vector.applied_at <= backfill.applied_at)
+        .unwrap_or(true);
+    if !stale {
+        return;
+    }
+    if let Some((_, check)) = checks
+        .iter_mut()
+        .find(|(step, _)| step.id == "vector.rebuild")
+    {
+        if check.state != ItemState::Unknown {
+            check.state = check.state.worst(ItemState::Pending);
+            check.detail = format!("{}；上次重建早于 v2 回填，建议重建", check.detail);
+        }
     }
 }
 

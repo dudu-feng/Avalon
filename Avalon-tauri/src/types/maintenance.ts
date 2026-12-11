@@ -21,6 +21,8 @@ export interface MaintenanceItem {
   available: boolean;
   blocked_reason: string | null;
   auto_at_startup: boolean;
+  /** 高级/破坏性入口：折叠展示，不进入推荐组合 */
+  advanced: boolean;
 }
 
 export interface MaintenanceDomainStatus {

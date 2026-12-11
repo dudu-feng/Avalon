@@ -472,6 +472,29 @@ impl CompressedChunk {
         }
     }
 
+    /// 无损补齐 v2 元信息：只写 schema_version/title/keywords，不调用 normalize，
+    /// 不裁剪 summary/facts/decisions 等既有内容。返回是否有字段变化。
+    pub fn backfill_v2(&mut self) -> bool {
+        let mut changed = false;
+        if self.schema_version < 2 {
+            self.schema_version = 2;
+            changed = true;
+        }
+        if self.title.trim().is_empty() {
+            let title = self.effective_title();
+            if !title.is_empty() {
+                self.title = title;
+                changed = true;
+            }
+        }
+        // 与 normalize 的关键词兜底一致：空关键词用标题补齐，便于检索。
+        if self.keywords.is_empty() && !self.title.trim().is_empty() {
+            self.keywords.push(clip_chars(self.title.trim(), 20));
+            changed = true;
+        }
+        changed
+    }
+
     /// 所有存储字段的字符总量（不含 title/chunk 元信息）。
     fn body_chars(&self) -> usize {
         let lists: [&Vec<String>; 6] = [
@@ -674,6 +697,34 @@ impl SuperChunk {
         self.overview.is_empty() && self.durable_facts.is_empty() && self.threads.is_empty()
     }
 
+    /// 无损补齐 v2 元信息：不调用 normalize，不裁剪既有叙事与长期事实。
+    pub fn backfill_v2(&mut self) -> bool {
+        let mut changed = false;
+        if self.schema_version < 2 {
+            self.schema_version = 2;
+            changed = true;
+        }
+        if self.title.trim().is_empty() {
+            let title = self
+                .overview
+                .iter()
+                .chain(self.durable_facts.iter())
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+                .map(|s| clip_chars(s, 40))
+                .unwrap_or_default();
+            if !title.is_empty() {
+                self.title = title;
+                changed = true;
+            }
+        }
+        if self.keywords.is_empty() && !self.title.trim().is_empty() {
+            self.keywords.push(clip_chars(self.title.trim(), 20));
+            changed = true;
+        }
+        changed
+    }
+
     /// 旧普通块结构 → 阶段记忆。tool_outcomes 丢弃，细节由归档块与 raw 承担。
     pub fn from_legacy(chunk: CompressedChunk) -> Self {
         let title = chunk.effective_title();
@@ -864,6 +915,38 @@ where
     }
 }
 
+/// 判断磁盘上的阶段记忆是否为旧形状（需要转换后写回）：
+/// - 非空数组（旧 Python 端把合并块列表放在这里）；
+/// - 非空对象但既无 `overview`，`schema_version` 也小于 2。
+///
+/// null / 空数组 / 空对象视为“无阶段记忆”，不算旧数据。
+pub fn stage_value_is_legacy(stage: &Value) -> bool {
+    match stage {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return false;
+            }
+            let has_new_shape = map.contains_key("overview")
+                || map
+                    .get("schema_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    >= 2;
+            !has_new_shape
+        }
+        _ => false,
+    }
+}
+
+/// 判断整个会话 JSON 的 `super_compressed` 是否为旧形状。
+pub fn super_value_is_legacy(session: &Value) -> bool {
+    session
+        .get("super_compressed")
+        .is_some_and(stage_value_is_legacy)
+}
+
 /// super_compressed 反序列化：
 /// null / 空数组 []（Python 旧数据）→ None；
 /// 含 overview/schema_version≥2 的对象 → SuperChunk；
@@ -883,13 +966,8 @@ where
             };
             Ok(non_empty_stage(legacy_to_super(last).map_err(serde::de::Error::custom)?))
         }
-        serde_json::Value::Object(ref obj) => {
-            let is_v2 = obj.contains_key("overview")
-                || obj
-                    .get("schema_version")
-                    .and_then(|v| v.as_u64())
-                    .is_some_and(|v| v >= 2);
-            let stage = if is_v2 {
+        serde_json::Value::Object(_) => {
+            let stage = if !stage_value_is_legacy(&value) {
                 serde_json::from_value::<SuperChunk>(value).map_err(serde::de::Error::custom)?
             } else {
                 legacy_to_super(value).map_err(serde::de::Error::custom)?

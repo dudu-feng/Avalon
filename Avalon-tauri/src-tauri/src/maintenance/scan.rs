@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::types::{MaintenanceCtx, SessionScan};
-use crate::session::types::{CompressedChunk, SessionData, SessionStatus};
+use crate::session::types::{super_value_is_legacy, CompressedChunk, SessionData, SessionStatus};
 
 /// 归档块目录默认最多扫描的文件数；超过后只做抽样并提示。
 pub const DEFAULT_CHUNK_SCAN_CAP: usize = 2000;
@@ -39,32 +39,6 @@ pub fn config_legacy(content: &str) -> bool {
             .and_then(toml::Value::as_str)
             .is_some_and(|v| !v.trim().is_empty())
     })
-}
-
-/// 旧超级压缩块形状：
-/// - 非空数组（旧 Python 端 `super_compressed` 存合并块列表）；
-/// - 对象但不含 `overview`，且 `schema_version < 2`。
-pub fn super_is_legacy(value: &Value) -> bool {
-    let Some(stage) = value.get("super_compressed") else {
-        return false;
-    };
-    match stage {
-        Value::Null => false,
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => {
-            if map.is_empty() {
-                return false;
-            }
-            let has_new_shape = map.contains_key("overview")
-                || map
-                    .get("schema_version")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    >= 2;
-            !has_new_shape
-        }
-        _ => false,
-    }
 }
 
 /// 扫描会话目录（只读）。`ctx` 版本用 OnceCell 复用同一次 overview 的结果。
@@ -171,7 +145,7 @@ fn scan_session_file(path: &Path, scan: &mut SessionScan) -> Option<SessionData>
             return None;
         }
     };
-    if super_is_legacy(&value) {
+    if super_value_is_legacy(&value) {
         scan.old_stage += 1;
     }
     match serde_json::from_value(value) {
@@ -250,22 +224,22 @@ mod tests {
 
     #[test]
     fn recognizes_super_shapes() {
-        assert!(super_is_legacy(&serde_json::json!({
+        assert!(super_value_is_legacy(&serde_json::json!({
             "super_compressed": [{"summary": ["旧"]}]
         })));
-        assert!(super_is_legacy(&serde_json::json!({
+        assert!(super_value_is_legacy(&serde_json::json!({
             "super_compressed": {"summary": ["旧"]}
         })));
-        assert!(!super_is_legacy(&serde_json::json!({
+        assert!(!super_value_is_legacy(&serde_json::json!({
             "super_compressed": {"overview": ["新"]}
         })));
-        assert!(!super_is_legacy(&serde_json::json!({
+        assert!(!super_value_is_legacy(&serde_json::json!({
             "super_compressed": {"schema_version": 2}
         })));
-        assert!(!super_is_legacy(&serde_json::json!({
+        assert!(!super_value_is_legacy(&serde_json::json!({
             "super_compressed": []
         })));
-        assert!(!super_is_legacy(&serde_json::json!({})));
+        assert!(!super_value_is_legacy(&serde_json::json!({})));
     }
 
     #[test]

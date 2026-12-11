@@ -204,6 +204,24 @@
   padding-top: 2px;
 }
 
+.advancedBox {
+  padding: 14px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--muted);
+}
+
+.advancedSummary {
+  cursor: pointer;
+  font: 600 13px/1.4 var(--font-sans);
+  color: var(--foreground);
+  user-select: none;
+}
+
+.advancedBox .maintenanceHint {
+  margin-top: 8px;
+}
+
 @media (max-width: 640px) {
   .itemRow {
     flex-direction: column;

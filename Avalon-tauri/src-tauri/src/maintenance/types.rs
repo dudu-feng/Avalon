@@ -3,10 +3,11 @@
 // 这些类型直接作为 Tauri 命令的返回值序列化给前端；字段保持 snake_case，
 // 与项目现有配置类型一致。内部扫描结果（CheckResult / SessionScan）不落盘。
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 use serde::{Deserialize, Serialize};
 
+use super::backup::BackupWriter;
 use crate::config::ConfigStore;
 use crate::session::FileSessionStore;
 use crate::vector::VectorStore;
@@ -155,6 +156,8 @@ pub struct MaintenanceCtx<'a> {
     pub config: &'a ConfigStore,
     pub sessions: &'a FileSessionStore,
     pub vector: &'a dyn VectorStore,
+    /// 本次运行启用了备份时，步骤通过它把待改写文件写入备份目录
+    pub backup: Option<&'a RefCell<BackupWriter>>,
     pub session_scan: OnceCell<SessionScan>,
 }
 
@@ -168,8 +171,14 @@ impl<'a> MaintenanceCtx<'a> {
             config,
             sessions,
             vector,
+            backup: None,
             session_scan: OnceCell::new(),
         }
+    }
+
+    pub fn with_backup(mut self, backup: &'a RefCell<BackupWriter>) -> Self {
+        self.backup = Some(backup);
+        self
     }
 }
 
@@ -246,6 +255,8 @@ pub struct ItemStatus {
     pub available: bool,
     pub blocked_reason: Option<String>,
     pub auto_at_startup: bool,
+    /// 高级/破坏性入口：前端折叠展示，不进入推荐组合
+    pub advanced: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

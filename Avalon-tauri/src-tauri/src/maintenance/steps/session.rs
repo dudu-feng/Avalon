@@ -4,10 +4,17 @@
 // 避免出现「启动已完成、UI 仍显示待处理」的分裂状态。
 
 use std::fs;
+use std::path::Path;
+
+use anyhow::Result;
 
 use crate::maintenance::scan::scan_sessions;
-use crate::maintenance::types::{CheckResult, ItemState, MaintenanceCtx};
-use crate::session::store::{TOOLCHAIN_CLEANUP_MARKER, UNIFIED_SESSION_MARKER};
+use crate::maintenance::types::{
+    CheckResult, ItemState, MaintenanceCtx, ProgressPhase, ProgressSink, StepApply,
+};
+use crate::session::store::{
+    ChunkMigrationMode, ChunkMigrationProgress, TOOLCHAIN_CLEANUP_MARKER, UNIFIED_SESSION_MARKER,
+};
 
 fn marker_detail(content: &str) -> String {
     let pairs: Vec<String> = content
@@ -56,7 +63,7 @@ pub fn toolchain_cleanup_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
     }
 }
 
-/// 压缩块 v2 结构检测。P1 只报告数量，无损回填入口在 P2 实现。
+/// 压缩块 v2 结构检测（无损回填与紧凑化共用）。
 pub fn chunks_v2_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
     let scan = scan_sessions(ctx);
     let mut notes = Vec::new();
@@ -97,4 +104,49 @@ pub fn chunks_v2_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
         )
     };
     CheckResult::new(state, detail).with_counts(scan.session_files, scan.total_chunks, scan.bytes)
+}
+
+/// 无损回填：只补 v2 元信息，不裁剪既有内容。
+pub fn backfill_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
+    migrate_chunks(ctx, sink, ChunkMigrationMode::Backfill)
+}
+
+/// 紧凑化（高级）：对旧块执行完整 normalize，可能裁掉旧摘要细节。
+pub fn compact_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
+    migrate_chunks(ctx, sink, ChunkMigrationMode::Compact)
+}
+
+fn migrate_chunks(
+    ctx: &MaintenanceCtx<'_>,
+    sink: &ProgressSink<'_>,
+    mode: ChunkMigrationMode,
+) -> Result<StepApply> {
+    if ctx.backup.is_some() {
+        sink.emit(ProgressPhase::Backup, 0, 0, "备份待改写文件");
+    }
+    let mut backup_file = |path: &Path| -> Result<()> {
+        match ctx.backup {
+            Some(cell) => cell.borrow_mut().backup(path),
+            None => Ok(()),
+        }
+    };
+    let stats = ctx.sessions.migrate_chunks(
+        mode,
+        &|progress: ChunkMigrationProgress| {
+            sink.emit(
+                ProgressPhase::Apply,
+                progress.processed,
+                progress.total,
+                progress.current,
+            );
+        },
+        &mut backup_file,
+    )?;
+
+    Ok(StepApply {
+        processed: stats.files,
+        changed: stats.changed,
+        skipped: 0,
+        errors: stats.errors,
+    })
 }

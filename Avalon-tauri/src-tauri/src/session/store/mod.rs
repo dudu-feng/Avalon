@@ -9,7 +9,12 @@ mod compress_ops;
 mod files;
 mod history;
 mod index;
+pub(crate) mod maintenance_ops;
 mod migration;
+
+pub(crate) use maintenance_ops::{
+    ChunkMigrationMode, ChunkMigrationProgress, ChunkMigrationStats,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
