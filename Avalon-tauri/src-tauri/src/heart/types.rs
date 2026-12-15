@@ -98,6 +98,8 @@ pub enum HeartEventKind {
     },
     ToolInvoked {
         run_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tool_call_id: String,
         tool: String,
         ok: bool,
         duration_ms: u64,

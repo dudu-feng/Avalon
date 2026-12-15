@@ -37,7 +37,10 @@ use super::skill_tools;
 use super::soul_tools;
 use super::vision_tools;
 use super::web_tools::SearchClient;
-use super::{tool_scope, ToolContext, ToolRegistry, ToolScope};
+use super::{
+    invoke_when_running, tool_execution_stopped, tool_scope, TimedToolResult, ToolContext,
+    ToolRegistry, ToolScope,
+};
 use crate::vision::VisionService;
 
 /// 工具注册表实现：基础文件/终端工具 + 可选记忆检索（注入 MemoryIndex 后启用）
@@ -187,10 +190,7 @@ impl ToolSet {
     /// 没有配置句柄时返回空沙箱（拒绝一切）。这是刻意的失败方向：
     /// 拿不到边界定义时应当什么都不许，而不是什么都放行
     fn sandbox(&self) -> Sandbox {
-        match &self.config {
-            Some(c) => Sandbox::from_config(&c.get()),
-            None => Sandbox::deny_all(),
-        }
+        sandbox_from_config(self.config.as_ref())
     }
 
     /// 当前暴露的全部工具定义（基础工具 + 可选记忆检索 + 通讯录）
@@ -274,6 +274,27 @@ impl ToolSet {
     }
 }
 
+fn sandbox_from_config(config: Option<&ConfigStore>) -> Sandbox {
+    config.map_or_else(Sandbox::deny_all, |config| Sandbox::from_config(&config.get()))
+}
+
+fn check_tool_permission(
+    config: Option<&ConfigStore>,
+    ctx: &ToolContext,
+    name: &str,
+) -> Result<(), String> {
+    // 实际执行时复核，非主人白名单只能放行 NonOwnerSafe 工具。
+    if ctx.is_owner
+        || (tool_scope(name) == ToolScope::NonOwnerSafe
+            && config.is_some_and(|config| {
+                config.get().tools.non_owner_allowlist.iter().any(|allowed| allowed == name)
+            }))
+    {
+        return Ok(());
+    }
+    Err("权限不足: 该工具未对非主人开放".to_string())
+}
+
 #[async_trait]
 impl ToolRegistry for ToolSet {
     fn get_tools_schema(&self, ctx: &ToolContext) -> Vec<Value> {
@@ -292,26 +313,56 @@ impl ToolRegistry for ToolSet {
             .collect()
     }
 
+    async fn invoke_scheduled(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: &Value,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Option<TimedToolResult> {
+        if name != "read_file" {
+            return invoke_when_running(self, ctx, name, args, cancel).await;
+        }
+        if tool_execution_stopped(cancel) {
+            return None;
+        }
+        let config = self.config.clone();
+        let ctx = ctx.clone();
+        let args = args.clone();
+        let cancel = cancel.clone();
+        let submitted = std::time::Instant::now();
+        // 闭包真实退出前，协调器继续占用该执行许可。
+        match tokio::task::spawn_blocking(move || {
+            if tool_execution_stopped(&cancel) {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let result = check_tool_permission(config.as_ref(), &ctx, "read_file")
+                .and_then(|()| fs_tools::read_file(&args, &sandbox_from_config(config.as_ref())));
+            Some(TimedToolResult {
+                result,
+                started,
+                elapsed: started.elapsed(),
+            })
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => Some(TimedToolResult {
+                result: Err(format!("读取文件失败: {error}")),
+                started: submitted,
+                elapsed: submitted.elapsed(),
+            }),
+        }
+    }
+
     async fn invoke_tool_result(
         &self,
         ctx: &ToolContext,
         name: &str,
         args: &Value,
     ) -> Result<String, String> {
-        // schema 已经按上下文隐藏，这里再兜一层：模型可能凭历史记忆硬调工具名。
-        // 非主人默认一个都不放行；白名单也只对 NonOwnerSafe 生效。
-        if !ctx.is_owner {
-            let allow = self
-                .config
-                .as_ref()
-                .map(|c| c.get().tools.non_owner_allowlist.clone())
-                .unwrap_or_default();
-            let permitted = tool_scope(name) == ToolScope::NonOwnerSafe
-                && allow.iter().any(|allowed| allowed == name);
-            if !permitted {
-                return Err("权限不足: 该工具未对非主人开放".to_string());
-            }
-        }
+        check_tool_permission(self.config.as_ref(), ctx, name)?;
 
         let output = match name {
             "record_user" => match &self.contacts {
@@ -473,6 +524,36 @@ impl ToolRegistry for ToolSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_file_read_waiting_for_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, gate) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                gate.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            let set = ToolSet::new();
+            let ctx = ToolContext::owner_desktop();
+            let args = json!({"file_path": "queued.txt"});
+            let (stop, cancel) = tokio::sync::watch::channel(false);
+            let invocation = set.invoke_scheduled(&ctx, "read_file", &args, &cancel);
+            tokio::pin!(invocation);
+            assert!(futures_util::poll!(&mut invocation).is_pending());
+            stop.send(true).unwrap();
+            release.send(()).unwrap();
+            assert!(invocation.await.is_none());
+            occupied.await.unwrap();
+        });
+    }
 
     fn tool_names(set: &ToolSet, ctx: &ToolContext) -> Vec<String> {
         set.get_tools_schema(ctx)

@@ -21,10 +21,10 @@ use crate::session::types::{
 };
 
 impl FileSessionStore {
-    /// 会话压缩：把最近 N 轮之前的完整轮次压成普通块，保留最近 N 轮原文。
+    /// 会话压缩：在受保护的末尾消息之前，按最近 N 轮保留规则压缩旧轮次。
     ///
     /// 返回是否实际写入压缩块；空会话、没有可压缩的旧轮次或摘要为空时返回 false。
-    pub(super) async fn compress(&self) -> Result<bool> {
+    pub(super) async fn compress(&self, protected_tail: usize) -> Result<bool> {
         let mut data = self.read_current()?;
         if data.messages.is_empty() {
             log::debug!(target: "session", "当前会话为空，无需压缩。");
@@ -33,13 +33,14 @@ impl FileSessionStore {
 
         let cfg = self.config.get();
         let keep_rounds = cfg.session_memory.preserve_recent_rounds;
-        let split = split_for_compression(&data.messages, keep_rounds);
+        let split = split_for_compression(&data.messages, keep_rounds, protected_tail);
         if split == 0 {
             log::warn!(
                 target: "session",
-                "会话超过压缩阈值，但当前只有 {} 轮，保留最近 {} 轮后没有可压缩内容。",
+                "会话超过压缩阈值：当前 {} 轮，保留最近 {} 轮并保护末尾 {} 条消息后没有可压缩内容。",
                 count_rounds(&data.messages),
-                keep_rounds
+                keep_rounds,
+                protected_tail
             );
             return Ok(false);
         }
@@ -89,7 +90,7 @@ impl FileSessionStore {
         // 4. 写 raw（全部被压缩消息，带元信息）
         self.write_raw_chunk(&data.id, round, &to_compress)?;
 
-        // 5. 只保留最近 N 轮；锚点失效，等待 provider 重新锚定
+        // 5. 保留未压缩的最近轮次和受保护的末尾；锚点失效，等待 provider 重新锚定
         data.messages = retained;
         data.stats.last_input_tokens = 0;
         data.stats.last_output_tokens = 0;
@@ -249,11 +250,12 @@ impl FileSessionStore {
     }
 }
 
-/// 保留最近 `keep_rounds` 轮的原文，返回可压缩前缀的长度。
+/// 保留末尾 `protected_tail` 条消息，并按 `keep_rounds` 处理其前面的轮次。
 ///
 /// 一轮从 User 消息开始，到下一个 User 之前的全部 Assistant/Tool 结束。
 /// 当旧轮次不足 keep_rounds 时，预算兜底至少压缩最旧的一轮（至少 2 轮时）。
-fn split_for_compression(messages: &[Message], keep_rounds: usize) -> usize {
+fn split_for_compression(messages: &[Message], keep_rounds: usize, protected_tail: usize) -> usize {
+    let messages = &messages[..messages.len().saturating_sub(protected_tail)];
     if keep_rounds == 0 {
         return messages.len();
     }
@@ -336,25 +338,43 @@ mod tests {
             assistant("a3"),
         ];
         // 保留最近 2 轮 → 压缩 u1/a1
-        assert_eq!(split_for_compression(&messages, 2), 2);
+        assert_eq!(split_for_compression(&messages, 2, 0), 2);
         // 保留最近 1 轮 → 压缩 u1/a1/u2/a2
-        assert_eq!(split_for_compression(&messages, 1), 4);
+        assert_eq!(split_for_compression(&messages, 1, 0), 4);
         // 0 表示全部压缩
-        assert_eq!(split_for_compression(&messages, 0), 6);
+        assert_eq!(split_for_compression(&messages, 0, 0), 6);
+    }
+
+    #[test]
+    fn split_applies_round_retention_before_protected_tail() {
+        let messages = vec![
+            user("u1"),
+            assistant("a1"),
+            user("u2"),
+            assistant("a2"),
+            user("active"),
+            assistant("active"),
+        ];
+        assert_eq!(split_for_compression(&messages, 0, 2), 4);
+        assert_eq!(split_for_compression(&messages, 1, 2), 2);
+        assert_eq!(split_for_compression(&messages, 1, 4), 0);
+        assert_eq!(split_for_compression(&messages, 0, messages.len()), 0);
+        assert_eq!(split_for_compression(&messages, 0, usize::MAX), 0);
     }
 
     #[test]
     fn split_falls_back_to_oldest_round_when_not_enough_rounds() {
         let messages = vec![user("u1"), assistant("a1"), user("u2"), assistant("a2")];
-        assert_eq!(split_for_compression(&messages, 2), 2);
+        assert_eq!(split_for_compression(&messages, 2, 0), 2);
         let single = vec![user("u1"), assistant("a1")];
-        assert_eq!(split_for_compression(&single, 2), 0);
+        assert_eq!(split_for_compression(&single, 2, 0), 0);
     }
 
     #[test]
     fn split_handles_messages_without_user_boundary() {
         let messages = vec![assistant("a1"), assistant("a2")];
-        assert_eq!(split_for_compression(&messages, 2), 2);
+        assert_eq!(split_for_compression(&messages, 2, 0), 2);
+        assert_eq!(split_for_compression(&messages, 2, 1), 1);
     }
 
     #[test]

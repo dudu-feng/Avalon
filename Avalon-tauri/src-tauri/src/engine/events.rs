@@ -5,10 +5,21 @@
 
 #![allow(dead_code)]
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::ChatResult;
+
+/// 工具调用的最终状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionStatus {
+    Success,
+    Failed,
+    Blocked,
+    Cancelled,
+    Uncertain,
+}
 
 /// 引擎事件（序列化为 {"type": "...", ...} 推给前端）
 #[derive(Debug, Clone, Serialize)]
@@ -23,7 +34,16 @@ pub enum EngineEvent {
     /// 工具调用（发起，携带 id + 参数供前端展示）
     ToolCall { id: String, tool_name: String, arguments: Value },
     /// 工具执行结果（精简摘要）
-    ToolResult { tool_name: String, success: bool, result: String },
+    ToolResult {
+        id: String,
+        tool_name: String,
+        success: bool,
+        result: String,
+        /// 实际执行耗时，未开始执行时为 None。
+        duration_ms: Option<u64>,
+        queue_ms: u64,
+        status: ToolExecutionStatus,
+    },
     /// 整体结束（结果驱动前端落库展示）
     Done { result: ChatResult },
     /// 用户停止了本轮，已产生的内容保留在历史中。
@@ -34,4 +54,36 @@ pub enum EngineEvent {
     CompressDone { success: bool, error: Option<String> },
     /// 非致命异常（致命错误走 Result 由 command 层转错误）
     Error { code: i32, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn serializes_tool_result_with_call_id_and_optional_execution_duration() {
+        let event = EngineEvent::ToolResult {
+            id: "call-1".into(),
+            tool_name: "search".into(),
+            success: false,
+            result: "blocked".into(),
+            duration_ms: None,
+            queue_ms: 7,
+            status: ToolExecutionStatus::Blocked,
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({
+                "type": "tool_result",
+                "id": "call-1",
+                "tool_name": "search",
+                "success": false,
+                "result": "blocked",
+                "duration_ms": null,
+                "queue_ms": 7,
+                "status": "blocked"
+            })
+        );
+    }
 }

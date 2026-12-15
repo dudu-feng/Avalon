@@ -131,7 +131,7 @@ export type HeartEventKind =
   | { kind: 'run_queued'; run_id: string; source: string }
   | { kind: 'run_started'; run_id: string; source: string }
   | { kind: 'run_finished'; run_id: string; source: string; ok: boolean; duration_ms: number }
-  | { kind: 'tool_invoked'; run_id: string; tool: string; ok: boolean; duration_ms: number }
+  | { kind: 'tool_invoked'; run_id: string; tool_call_id?: string; tool: string; ok: boolean; duration_ms: number }
   // —— 渠道 ——
   | { kind: 'channel_state'; channel: string; state: string }
   // —— 定时任务 ——

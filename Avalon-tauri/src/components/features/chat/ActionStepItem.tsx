@@ -12,6 +12,15 @@ function formatArgs(args: unknown): string {
   return JSON.stringify(args);
 }
 
+const STATUS_LABELS: Record<ToolCallRecord['status'], string> = {
+  running: '执行中',
+  success: '成功',
+  failed: '失败',
+  blocked: '已阻止',
+  cancelled: '已取消',
+  uncertain: '结果不确定',
+};
+
 /** 单个工具调用步骤卡片：默认折叠只显「状态 + 工具名」，点击展开「参数 + 结果」 */
 export function ActionStepItem({ tool }: ActionStepItemProps) {
   // 执行中默认展开（便于观察进行中的调用），完成/失败后可由用户手动折叠
@@ -28,7 +37,13 @@ export function ActionStepItem({ tool }: ActionStepItemProps) {
         onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
       >
-        <span className={styles.icon} data-status={tool.status}>
+        <span
+          className={styles.icon}
+          data-status={tool.status}
+          role="img"
+          aria-label={STATUS_LABELS[tool.status]}
+          title={STATUS_LABELS[tool.status]}
+        >
           {icon}
         </span>
         <span className={styles.toolName}>{tool.toolName}</span>
@@ -38,7 +53,7 @@ export function ActionStepItem({ tool }: ActionStepItemProps) {
         <div className={styles.cardBody}>
           {argsText && <p className={styles.args}>{argsText}</p>}
           {tool.result != null && (
-            <p className={tool.status === 'error' ? styles.resultErr : styles.resultOk}>
+            <p className={tool.status === 'success' ? styles.resultOk : styles.resultErr}>
               {tool.result}
             </p>
           )}

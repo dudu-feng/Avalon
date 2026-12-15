@@ -107,6 +107,8 @@ let bgPerfToken = 0;
 /** 后台来源的流式事件：以 run_id 归组追加到同一时间线；结束时从后端回填权威历史 */
 function applyBackgroundEvent(payload: SessionEventPayload) {
   const { run_id: runId, event } = payload;
+  // 工具结果只能回填当前 run，晚到的结果不能重新占用流式槽位。
+  if (event.type === 'tool_result' && runId !== bgRunId) return;
   // 新 run 先占一个流式槽位，避免事件串进桌面轮次的气泡
   if (runId !== bgRunId) {
     flushStreams(); // 上一轮（若有）残余增量先落进时间线
@@ -129,7 +131,7 @@ function applyBackgroundEvent(payload: SessionEventPayload) {
   }
 
   flushStreams();
-  applyEvent(store, event, payload.origin.source);
+  applyEvent(store, event, payload.origin.source, runId);
 
   if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
     bgRunId = '';

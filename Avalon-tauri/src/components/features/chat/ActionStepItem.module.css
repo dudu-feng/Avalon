@@ -35,7 +35,10 @@
   color: var(--success-700);
 }
 
-.icon[data-status='error'] {
+.icon[data-status='failed'],
+.icon[data-status='blocked'],
+.icon[data-status='cancelled'],
+.icon[data-status='uncertain'] {
   color: var(--error-700);
 }
 

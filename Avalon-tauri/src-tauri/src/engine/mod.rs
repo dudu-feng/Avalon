@@ -35,7 +35,7 @@ use crate::usage::UsageStore;
 use crate::vector::{RebuildProgress, RebuildStats};
 use crate::vision::{ChatAttachment, VisionService};
 
-pub use events::EngineEvent;
+pub use events::{EngineEvent, ToolExecutionStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -432,8 +432,12 @@ impl Engine {
             if let Some(heart) = &heart {
                 match &event {
                     EngineEvent::ToolResult {
-                        tool_name, success, ..
-                    } => {
+                        id,
+                        tool_name,
+                        success,
+                        duration_ms: Some(duration_ms),
+                        ..
+                    } if !id.is_empty() => {
                         heart.publish(
                             if *success {
                                 EventLevel::Info
@@ -443,10 +447,10 @@ impl Engine {
                             Some(run_id.clone()),
                             HeartEventKind::ToolInvoked {
                                 run_id: run_id.clone(),
+                                tool_call_id: id.clone(),
                                 tool: tool_name.clone(),
                                 ok: *success,
-                                // 首版不测工具耗时；改为 0 而不是臆造
-                                duration_ms: 0,
+                                duration_ms: *duration_ms,
                             },
                         );
                     }

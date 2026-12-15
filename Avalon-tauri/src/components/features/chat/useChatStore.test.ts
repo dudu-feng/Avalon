@@ -1,8 +1,29 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { listen } from "@tauri-apps/api/event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { EngineEvent, TokenUsage } from "../../../types/chat";
-import { applyEvent, createStore, type ChatStore } from "./useChatStore";
+import * as chatApi from "../../../lib/chatApi";
+import type { EngineEvent, MessageSource, SessionEventPayload, TokenUsage } from "../../../types/chat";
+import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, send, type ChatStore } from "./useChatStore";
 import { mapHistoryMessages } from "./store/reducer";
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
+vi.mock("../../../lib/chatApi");
+vi.mock("../../../lib/streamPerf", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../../lib/streamPerf")>(),
+  streamPerfEnabled: false,
+}));
+
+function applyEvent(store: ChatStore, event: EngineEvent, source: MessageSource, runId = "run-1") {
+  reduceEvent(store, event, source, runId);
+}
+
+function toolCall(id: string, name = "read_file"): EngineEvent {
+  return { type: "tool_call", id, tool_name: name };
+}
+
+function toolResult(result: string, id?: string): Extract<EngineEvent, { type: "tool_result" }> {
+  return { type: "tool_result", id, tool_name: "read_file", success: true, result };
+}
 
 const USAGE: TokenUsage = {
   input_tokens: 1,
@@ -92,6 +113,78 @@ describe("applyEvent 事件归约", () => {
     }
   });
 
+  it("同名工具结果乱序到达时按 run 和 ID 回填，重复结果不覆盖", () => {
+    applyEvent(store, toolCall("shared"), "desktop", "older");
+    applyEvent(store, toolCall("shared"), "desktop", "active");
+    applyEvent(store, toolCall("second"), "desktop", "active");
+
+    applyEvent(store, {
+      ...toolResult("first", "shared"),
+      status: "blocked",
+      duration_ms: null,
+      queue_ms: 12,
+    }, "desktop", "active");
+    expect(store.state.messages).toMatchObject([
+      { tool: { runId: "older", status: "running" } },
+      { tool: { runId: "active", status: "blocked", result: "first", durationMs: undefined, queueMs: 12 } },
+      { tool: { runId: "active", status: "running" } },
+    ]);
+
+    const before = store.state;
+    applyEvent(store, toolResult("duplicate", "shared"), "desktop", "active");
+    applyEvent(store, toolResult("unknown ID", "unknown"), "desktop", "active");
+    expect(store.state).toBe(before);
+
+    applyEvent(store, { ...toolResult("second", "second"), duration_ms: 0 }, "desktop", "active");
+    expect(store.state.messages[2]).toMatchObject({ tool: { status: "success", result: "second", durationMs: 0 } });
+  });
+
+  it("旧结果仅回填当前 run 中唯一的同名待处理工具", () => {
+    applyEvent(store, toolCall("older"), "task", "older");
+    applyEvent(store, toolCall("first"), "task");
+    applyEvent(store, toolCall("second"), "task");
+    applyEvent(store, toolCall("other", "write_file"), "task");
+
+    const before = store.state;
+    applyEvent(store, toolResult("ambiguous"), "task");
+    expect(store.state).toBe(before);
+
+    applyEvent(store, toolResult("first", "first"), "task");
+    applyEvent(store, { ...toolResult("legacy failure"), success: false }, "task");
+    expect(store.state.messages).toMatchObject([
+      { tool: { status: "running" } },
+      { tool: { status: "success", result: "first" } },
+      { tool: { status: "failed", result: "legacy failure" } },
+      { tool: { status: "running" } },
+    ]);
+
+    const after = store.state;
+    applyEvent(store, toolResult("legacy duplicate"), "task");
+    expect(store.state).toBe(after);
+  });
+
+  it("历史工具优先使用持久化状态，旧消息根据 success 恢复状态", () => {
+    const legacy = {
+      role: "tool" as const,
+      time: "2026-12-08-10:00:00",
+      tool_call_id: "call_1",
+      name: "read_file",
+      success: false,
+      content: "结果",
+    };
+    expect(mapHistoryMessages([
+      legacy,
+      { ...legacy, success: true },
+      { ...legacy, status: "cancelled" },
+      { ...legacy, status: "uncertain" },
+    ], "cur")).toMatchObject([
+      { tool: { status: "failed" } },
+      { tool: { status: "success" } },
+      { tool: { status: "cancelled" } },
+      { tool: { status: "uncertain" } },
+    ]);
+  });
+
   it("空气泡的 tool_call 不生成空 assistant 消息", () => {
     applyEvent(store, { type: "round_start" }, "desktop");
     applyEvent(
@@ -178,5 +271,70 @@ describe("applyEvent 事件归约", () => {
       expect(msg.status).toBe("error");
       expect(msg.error).toBe("模型不可用");
     }
+  });
+});
+
+describe("工具事件流", () => {
+  it("桌面命令流按 run 和 ID 回填，终止后忽略工具结果并保留压缩事件", async () => {
+    const store = createStore();
+    vi.mocked(chatApi.chat).mockImplementationOnce(async (_text, runId, _attachments, emit) => {
+      emit(toolCall("first"));
+      emit(toolCall("second"));
+      emit(toolResult("first result", "first"));
+      expect(store.state.messages.slice(1)).toMatchObject([
+        { tool: { runId, id: "first", status: "success", result: "first result" } },
+        { tool: { runId, id: "second", status: "running" } },
+      ]);
+
+      emit(done(""));
+      const before = store.state;
+      emit(toolResult("late result", "second"));
+      expect(store.state).toBe(before);
+      emit({ type: "compress_start" });
+      emit({ type: "compress_done", success: true });
+    });
+
+    await send(store, "hello");
+    expect(store.state.messages.slice(1)).toMatchObject([
+      { tool: { id: "first", status: "success", result: "first result" } },
+      { tool: { id: "second", status: "running" } },
+      { role: "compress", status: "done" },
+    ]);
+  });
+
+  it("后台广播拒绝旧 run 的结果，终止后的结果不会重新开启流式槽位", async () => {
+    const store = getChatStore();
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValue({
+      id: "session", status: "active", messages: [], compress_round: 0,
+    });
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    initSessionEvents();
+    const listener = vi.mocked(listen<SessionEventPayload>).mock.calls.find(([name]) => name === "session-event");
+    if (!listener) throw new Error("Missing session-event listener");
+    const [event, receive] = listener;
+    const emit = (runId: string, engineEvent: EngineEvent) => receive({
+      event, id: 0, payload: { run_id: runId, origin: { source: "qq" }, event: engineEvent },
+    });
+
+    emit("older", toolCall("shared"));
+    emit("active", toolCall("shared"));
+    emit("active", toolCall("second"));
+    const before = store.state;
+    emit("older", toolResult("late old run result", "shared"));
+    expect(store.state).toBe(before);
+
+    emit("active", toolResult("active result", "shared"));
+    expect(store.state.messages.filter((message) => message.role === "tool")).toMatchObject([
+      { tool: { runId: "older", id: "shared", status: "running" } },
+      { tool: { runId: "active", id: "shared", status: "success", result: "active result" } },
+      { tool: { runId: "active", id: "second", status: "running" } },
+    ]);
+
+    emit("active", { type: "stopped" });
+    const stopped = store.state;
+    emit("active", toolResult("late terminal result", "second"));
+    expect(store.state).toBe(stopped);
+    expect(store.state.activeSource).toBeNull();
+    await vi.waitFor(() => expect(store.state.initialLoading).toBe(false));
   });
 });

@@ -51,7 +51,7 @@ export function mapHistoryMessages(msgs: HistoryMessage[], key: string): ChatMes
           id: m.tool_call_id,
           toolName: m.name,
           arguments: m.arguments,
-          status: m.success ? 'success' : 'error',
+          status: m.status ?? (m.success ? 'success' : 'failed'),
           result: m.content,
         },
         origin: m.origin ?? null,
@@ -60,14 +60,6 @@ export function mapHistoryMessages(msgs: HistoryMessage[], key: string): ChatMes
     }
   }
   return out;
-}
-
-/** 定位最后一条指定 role 的消息（assistant 事件更新末 assistant；tool_result 更新末 tool） */
-function lastIndexByRole(messages: ChatMessage[], role: ChatMessage['role']): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === role) return i;
-  }
-  return -1;
 }
 
 /** 新建一个空的流式气泡（首轮由 send 预创建，后续轮由 round_start 触发） */
@@ -94,7 +86,7 @@ export function streamToMessage(
 }
 
 /** 事件路由：增量只改 streaming；轮次边界 / 工具 / 压缩事件才写 messages。 */
-export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSource) {
+export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSource, runId: string) {
   const st = store.state;
 
   // 增量：只替换流式对象，messages / ui 引用保持不变
@@ -140,7 +132,7 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
         {
           id: nextId(store),
           role: 'tool',
-          tool: { id: ev.id, toolName: ev.tool_name, arguments: ev.arguments, status: 'running' },
+          tool: { id: ev.id, runId, toolName: ev.tool_name, arguments: ev.arguments, status: 'running' },
         },
       ],
       streaming: null,
@@ -148,15 +140,36 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
     return;
   }
 
-  // 工具结果：更新最后一条 tool 消息的状态与结果
+  // 优先按 run 和调用 ID 定位。旧事件缺少 ID 时，同一 run 内只能有一张同名待处理卡片。
   if (ev.type === 'tool_result') {
-    const idx = lastIndexByRole(st.messages, 'tool');
+    let idx = -1;
+    for (let i = st.messages.length - 1; i >= 0; i--) {
+      const message = st.messages[i];
+      if (message.role !== 'tool' || message.tool.runId !== runId) continue;
+      const { tool } = message;
+      if (ev.id != null) {
+        if (tool.id !== ev.id) continue;
+        if (tool.status !== 'running') return;
+        idx = i;
+        break;
+      }
+      if (tool.status === 'running' && tool.toolName === ev.tool_name) {
+        if (idx >= 0) return;
+        idx = i;
+      }
+    }
     if (idx < 0) return;
     const copy = [...st.messages];
     const current = copy[idx] as ToolMessage;
     copy[idx] = {
       ...current,
-      tool: { ...current.tool, result: ev.result, status: ev.success ? 'success' : 'error' },
+      tool: {
+        ...current.tool,
+        result: ev.result,
+        status: ev.status ?? (ev.success ? 'success' : 'failed'),
+        durationMs: ev.duration_ms ?? undefined,
+        queueMs: ev.queue_ms,
+      },
     };
     setState(store, { messages: copy });
     return;
@@ -172,7 +185,8 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
 
   // 压缩结束：更新最后一条 compress 气泡的状态与错误信息
   if (ev.type === 'compress_done') {
-    const idx = lastIndexByRole(st.messages, 'compress');
+    let idx = st.messages.length - 1;
+    while (idx >= 0 && st.messages[idx].role !== 'compress') idx--;
     if (idx < 0) return;
     const copy = [...st.messages];
     const current = copy[idx] as CompressMessage;

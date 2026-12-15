@@ -152,6 +152,10 @@ extract_limit = 8000                      # 网页正文截断字符数（接口
 #  Agent 基础工具沙箱（文件 / 终端）
 #  限制对所有来源统一生效 —— 桌面端与飞书渠道同一套边界。
 # ============================================================
+[tool_execution]
+parallel_enabled = false              # 试运行开关，仅允许独立文件读取并行
+max_parallel = 4                      # 文件读取并发上限（1–4，1 为串行）
+
 [tools]
 # 文件工具（read_file / write_file / delete_file / get_directory_contents）
 # 允许访问的根目录，读写同边界。三种写法含义不同：

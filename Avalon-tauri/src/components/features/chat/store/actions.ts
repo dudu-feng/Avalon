@@ -216,6 +216,7 @@ export async function send(
   // 本轮是否已收尾：invoke 回复与 Channel 事件没有严格先后保证，
   // 收尾后晚到的 done / error 不能再落一次，否则同一条回复会出现两遍。
   let finalized = false;
+  let receivedTerminal = false;
   let saved = false;
 
   try {
@@ -224,9 +225,12 @@ export async function send(
       runId,
       attachments.map((a) => ({ path: a.path })),
       (ev) => {
-        // 停止请求发出后仍接收已启动工具的结果，直到后端收尾。
-        if (finalized) return;
-        enqueueDesktopEvent(store, runEpoch, ev);
+        // 停止请求发出后仍接收已启动工具的结果，直到收到终止事件。
+        if (finalized || (receivedTerminal && ev.type === 'tool_result')) return;
+        if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+          receivedTerminal = true;
+        }
+        enqueueDesktopEvent(store, runEpoch, runId, ev);
       },
     );
     saved = true;
@@ -242,7 +246,7 @@ export async function send(
         streaming: null,
       });
     } else if (store.stopRequested) {
-      applyEvent(store, { type: 'error', code: 1, message: String(error) }, 'desktop');
+      applyEvent(store, { type: 'error', code: 1, message: String(error) }, 'desktop', runId);
     }
   } finally {
     // 收尾前把缓冲里的增量落进状态，包括停止时已收到的部分回复。

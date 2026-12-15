@@ -168,6 +168,10 @@ extract_limit = 8000                      # 网页正文截断字符数（接口
 #  Agent 基础工具沙箱（文件 / 终端）
 #  限制对所有来源统一生效 —— 桌面端与飞书渠道同一套边界。
 # ============================================================
+[tool_execution]
+parallel_enabled = false              # 试运行开关，仅允许独立文件读取并行
+max_parallel = 4                      # 文件读取并发上限（1–4，1 为串行）
+
 [tools]
 # 文件工具（read_file / write_file / delete_file / get_directory_contents）
 # 允许访问的根目录，读写同边界。三种写法含义不同：
@@ -334,6 +338,12 @@ pub fn validate(config: &AppConfig) -> Vec<String> {
 
     // 0.5 工具沙箱：两条都只是提醒，不阻断启动 —— 用户可能就是想临时关掉某项。
     //     显式配成空（禁用）不告警，那是明确的意图；配了但不生效才需要说
+    if !(1..=ToolExecutionConfig::MAX_FILE_READS).contains(&config.tool_execution.max_parallel) {
+        warnings.push(format!(
+            "tool_execution.max_parallel 超出范围，将限制在 1–{}",
+            ToolExecutionConfig::MAX_FILE_READS
+        ));
+    }
     for root in config.workspace_roots() {
         if !root.is_dir() {
             warnings.push(format!(
@@ -574,5 +584,28 @@ fn apply_env_overrides(config: &mut AppConfig) {
         if !v.is_empty() {
             config.search.api_key = v;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_execution_config_loads_legacy_defaults_and_round_trips() {
+        let mut legacy = DEFAULT_TEMPLATE.parse::<toml::Table>().unwrap();
+        legacy.remove("tool_execution");
+        let mut cfg: AppConfig = toml::from_str(&toml::to_string(&legacy).unwrap()).unwrap();
+        assert!(!cfg.tool_execution.parallel_enabled);
+        assert_eq!(cfg.tool_execution.max_parallel, 4);
+        assert_eq!(cfg.tool_execution.parallel_limit(), 1);
+        cfg.tool_execution.parallel_enabled = true;
+        cfg.tool_execution.max_parallel = 2;
+        let copy: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(copy.tool_execution.parallel_limit(), 2);
+        cfg.tool_execution.max_parallel = 100;
+        assert_eq!(cfg.tool_execution.parallel_limit(), 4);
+        cfg.tool_execution.max_parallel = 0;
+        assert_eq!(cfg.tool_execution.parallel_limit(), 1);
     }
 }

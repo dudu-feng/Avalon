@@ -105,6 +105,36 @@ pub fn tool_scope(name: &str) -> ToolScope {
     }
 }
 
+/// 已开始执行的工具及其实际执行时间。
+pub struct TimedToolResult {
+    pub result: Result<String, String>,
+    pub started: std::time::Instant,
+    pub elapsed: std::time::Duration,
+}
+
+pub(crate) fn tool_execution_stopped(cancel: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *cancel.borrow() || cancel.has_changed().is_err()
+}
+
+pub(crate) async fn invoke_when_running(
+    tools: &(impl ToolRegistry + ?Sized),
+    ctx: &ToolContext,
+    name: &str,
+    arguments: &Value,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Option<TimedToolResult> {
+    if tool_execution_stopped(cancel) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let result = tools.invoke_tool_result(ctx, name, arguments).await;
+    Some(TimedToolResult {
+        result,
+        started,
+        elapsed: started.elapsed(),
+    })
+}
+
 /// 工具注册表契约：engine 通过此 trait 调用工具（不依赖具体实现）
 #[async_trait]
 pub trait ToolRegistry: Send + Sync {
@@ -118,6 +148,17 @@ pub trait ToolRegistry: Send + Sync {
         name: &str,
         arguments: &Value,
     ) -> Result<String, String>;
+
+    /// 返回 None 表示工具在实际开始前已收到停止信号。
+    async fn invoke_scheduled(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Option<TimedToolResult> {
+        invoke_when_running(self, ctx, name, arguments, cancel).await
+    }
 
     #[allow(dead_code)]
     async fn invoke_tool(&self, ctx: &ToolContext, name: &str, arguments: &Value) -> String {

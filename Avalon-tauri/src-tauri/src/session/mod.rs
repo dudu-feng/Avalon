@@ -52,6 +52,14 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<bool>;
     /// 主动压缩当前会话（不归档，仅压缩未压缩消息并入库），返回是否实际压缩（空会话返回 false）
     async fn compress_session(&self) -> Result<bool>;
+    /// 主动压缩，同时保留末尾 `protected_tail` 条消息。默认实现仅支持无保护的压缩。
+    async fn compress_session_protecting(&self, protected_tail: usize) -> Result<bool> {
+        if protected_tail == 0 {
+            self.compress_session().await
+        } else {
+            Ok(false)
+        }
+    }
     /// 归档当前会话（先压缩，写 history/{id}/index.json，重置 current）
     async fn save_current_session(&self) -> Result<()>;
     /// 重建向量索引：清空 + 重扫 history/current + 重新入库（维护操作，设置页触发）

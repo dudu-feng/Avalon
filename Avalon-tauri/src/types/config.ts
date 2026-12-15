@@ -171,6 +171,10 @@ export interface AppConfig {
     api_model: string;
     api_base_url: string;
   };
+  tool_execution?: {
+    parallel_enabled: boolean;
+    max_parallel: number;
+  };
   session_memory: {
     /** 旧版绝对阈值；0 = 仅按预算比例触发 */
     compress_threshold: number;

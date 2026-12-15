@@ -206,6 +206,7 @@ mod tests {
                 name: "read_file".to_string(),
                 arguments: serde_json::json!({"path": "a.txt"}),
                 success: true,
+                status: None,
                 content: "文件内容".to_string(),
                 artifact: Some(crate::session::ArtifactRef {
                     id: "call_1".to_string(),
@@ -236,6 +237,7 @@ mod tests {
             name: "read_file".to_string(),
             arguments: serde_json::Value::Null,
             success: false,
+            status: None,
             content: "字".repeat(COMPRESS_TOOL_PREVIEW_CHARS + 10),
             artifact: None,
             origin: None,

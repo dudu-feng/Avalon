@@ -252,15 +252,18 @@ impl SessionStore for FileSessionStore {
                 "输入锚点({anchor_tokens}) >= 触发线({})（force={force}），触发自动压缩...",
                 budget.trigger_tokens
             );
-            self.compress().await
+            self.compress_session().await
         } else {
             Ok(false)
         }
     }
 
     async fn compress_session(&self) -> Result<bool> {
-        // 空会话无需压缩（compress 内部也会短路）
-        self.compress().await
+        self.compress_session_protecting(0).await
+    }
+
+    async fn compress_session_protecting(&self, protected_tail: usize) -> Result<bool> {
+        self.compress(protected_tail).await
     }
 
     async fn save_current_session(&self) -> Result<()> {
@@ -285,7 +288,7 @@ impl SessionStore for FileSessionStore {
         self.ensure_title()?;
         // 归档时把全部未压缩消息压成摘要；压缩失败时保留原文随 index 一起存档。
         // 压缩失败不能阻断归档：否则模型没配好时连新建 / 切换会话都做不了。
-        if let Err(e) = self.compress().await {
+        if let Err(e) = self.compress_session().await {
             log::warn!(target: "session", "归档压缩失败，保留未压缩原文: {e:#}");
         }
         data = self.read_current()?;

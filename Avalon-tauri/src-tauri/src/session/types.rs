@@ -8,6 +8,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::engine::ToolExecutionStatus;
 use crate::llm::{TokenUsage, ToolCall};
 
 /// 消息来源。渠道只作为消息属性存在，不再参与会话文件分区。
@@ -1138,6 +1139,9 @@ pub enum Message {
         #[serde(default)]
         arguments: serde_json::Value,
         success: bool,
+        /// 细分执行状态；旧消息仅记录 success。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolExecutionStatus>,
         content: String,
         /// 大体积结果落盘后的引用；短结果或旧数据为 None
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1161,6 +1165,45 @@ pub struct ContextUsage {
 mod tests {
     use super::*;
     use crate::session::context::{estimate_text_tokens, render_memory_block};
+
+    #[test]
+    fn tool_message_status_round_trips_and_is_optional_for_legacy_data() {
+        let legacy = serde_json::json!({
+            "role": "tool",
+            "time": "2026-12-15-10:00:00",
+            "tool_call_id": "call_1",
+            "name": "test_tool",
+            "success": false,
+            "content": "result"
+        });
+        let mut message: Message = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            &message,
+            Message::Tool {
+                status: None,
+                success: false,
+                ..
+            }
+        ));
+        assert!(serde_json::to_value(&message)
+            .unwrap()
+            .get("status")
+            .is_none());
+
+        if let Message::Tool { status, .. } = &mut message {
+            *status = Some(ToolExecutionStatus::Uncertain);
+        }
+        let encoded = serde_json::to_value(&message).unwrap();
+        let decoded: Message = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Message::Tool {
+                status: Some(ToolExecutionStatus::Uncertain),
+                success: false,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn normalize_cleans_and_derives_title() {

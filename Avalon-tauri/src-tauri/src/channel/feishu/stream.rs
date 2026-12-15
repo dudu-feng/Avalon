@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use super::api::FeishuApi;
-use crate::engine::EngineEvent;
+use crate::engine::{EngineEvent, ToolExecutionStatus};
 
 /// 过程卡片里那个 markdown 元素的 id，流式更新都打在它身上。
 /// 由我们自己指定 —— CardKit 不会自动生成，不写就没法定位元素
@@ -40,11 +40,11 @@ const MAX_FAILURES: u32 = 3;
 enum Step {
     /// 思考。ThoughtDelta 是流式增量，累积进同一段
     Thought(String),
-    ToolCall { name: String, arguments: Value },
-    ToolResult {
+    ToolCall {
+        id: String,
         name: String,
-        success: bool,
-        result: String,
+        arguments: Value,
+        outcome: Option<(ToolExecutionStatus, String)>,
     },
     Error(String),
 }
@@ -67,16 +67,34 @@ impl ProcessRenderer {
         }
     }
 
-    pub fn push_tool_call(&mut self, name: String, arguments: Value) {
-        self.steps.push(Step::ToolCall { name, arguments });
+    pub fn push_tool_call(&mut self, id: String, name: String, arguments: Value) {
+        self.steps.push(Step::ToolCall {
+            id,
+            name,
+            arguments,
+            outcome: None,
+        });
     }
 
-    pub fn push_tool_result(&mut self, name: String, success: bool, result: String) {
-        self.steps.push(Step::ToolResult {
-            name,
-            success,
-            result,
+    pub fn push_tool_result(
+        &mut self,
+        id: &str,
+        status: ToolExecutionStatus,
+        result: String,
+    ) -> bool {
+        let outcome = self.steps.iter_mut().rev().find_map(|step| match step {
+            Step::ToolCall {
+                id: call_id,
+                outcome,
+                ..
+            } if call_id == id && outcome.is_none() => Some(outcome),
+            _ => None,
         });
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        *outcome = Some((status, result));
+        true
     }
 
     pub fn push_error(&mut self, message: &str) {
@@ -117,7 +135,12 @@ fn render_step(step: &Step) -> String {
                 format!("💭 思考\n\n{t}")
             }
         }
-        Step::ToolCall { name, arguments } => {
+        Step::ToolCall {
+            name,
+            arguments,
+            outcome,
+            ..
+        } => {
             let mut s = format!("🛠️ 调用工具：**{name}**");
             // 无参工具（比如 get_time）就别挂一个空的 {} 代码块了
             let has_args = match arguments {
@@ -131,19 +154,27 @@ fn render_step(step: &Step) -> String {
                 s.push('\n');
                 s.push_str(&code_block(&pretty));
             }
-            s
-        }
-        Step::ToolResult {
-            name,
-            success,
-            result,
-        } => {
-            let status = if *success { "✅" } else { "❌" };
-            if result.chars().count() <= INLINE_RESULT_LIMIT {
-                format!("{status} **{name}**：{result}")
-            } else {
-                format!("{status} **{name}** 结果：\n{}", code_block(result))
+            if let Some((status, result)) = outcome {
+                let label = match status {
+                    ToolExecutionStatus::Success => "✅ 成功",
+                    ToolExecutionStatus::Failed => "❌ 失败",
+                    ToolExecutionStatus::Blocked => "🚫 已阻止",
+                    ToolExecutionStatus::Cancelled => "⏹️ 已取消",
+                    ToolExecutionStatus::Uncertain => "⚠️ 结果不确定",
+                };
+                s.push('\n');
+                s.push_str(label);
+                if !result.is_empty() {
+                    s.push('：');
+                    if result.chars().count() <= INLINE_RESULT_LIMIT {
+                        s.push_str(result);
+                    } else {
+                        s.push('\n');
+                        s.push_str(&code_block(result));
+                    }
+                }
             }
+            s
         }
         Step::Error(m) => format!("⚠️ {m}"),
     }
@@ -363,13 +394,12 @@ pub async fn pump(
                             renderer.push_thought(&delta);
                             dirty = true;
                         }
-                        EngineEvent::ToolCall { tool_name, arguments, .. } => {
-                            renderer.push_tool_call(tool_name, arguments);
+                        EngineEvent::ToolCall { id, tool_name, arguments } => {
+                            renderer.push_tool_call(id, tool_name, arguments);
                             dirty = true;
                         }
-                        EngineEvent::ToolResult { tool_name, success, result } => {
-                            renderer.push_tool_result(tool_name, success, result);
-                            dirty = true;
+                        EngineEvent::ToolResult { id, status, result, .. } => {
+                            dirty |= renderer.push_tool_result(&id, status, result);
                         }
                         EngineEvent::Error { message: m, .. } => {
                             renderer.push_error(&m);
@@ -428,4 +458,44 @@ async fn flush(api: &FeishuApi, chat_id: &str, buf: &mut String) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairs_out_of_order_results_with_same_name_calls_by_id() {
+        let mut renderer = ProcessRenderer::new();
+        renderer.push_tool_call("first".into(), "search".into(), json!({"query": "alpha"}));
+        renderer.push_tool_call("second".into(), "search".into(), json!({"query": "beta"}));
+
+        assert!(!renderer.push_tool_result("unknown", ToolExecutionStatus::Failed, "orphan".into()));
+        assert!(renderer.push_tool_result("second", ToolExecutionStatus::Blocked, "limited".into()));
+        assert!(renderer.push_tool_result("first", ToolExecutionStatus::Success, "found".into()));
+
+        let rendered = renderer.render();
+        let rows: Vec<_> = rendered.split("\n\n").collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("alpha"));
+        assert!(rows[0].contains("成功：found"));
+        assert!(rows[1].contains("beta"));
+        assert!(rows[1].contains("已阻止：limited"));
+    }
+
+    #[test]
+    fn renders_each_terminal_status_without_result_text() {
+        for (status, label) in [
+            (ToolExecutionStatus::Success, "成功"),
+            (ToolExecutionStatus::Failed, "失败"),
+            (ToolExecutionStatus::Blocked, "已阻止"),
+            (ToolExecutionStatus::Cancelled, "已取消"),
+            (ToolExecutionStatus::Uncertain, "结果不确定"),
+        ] {
+            let mut renderer = ProcessRenderer::new();
+            renderer.push_tool_call("call".into(), "search".into(), Value::Null);
+            assert!(renderer.push_tool_result("call", status, String::new()));
+            assert!(renderer.render().ends_with(label));
+        }
+    }
 }

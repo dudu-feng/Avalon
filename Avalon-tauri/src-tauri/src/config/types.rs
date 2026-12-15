@@ -40,6 +40,9 @@ pub struct AppConfig {
     /// Agent 基础工具的沙箱配置（新增段，老配置文件缺失时取默认值）
     #[serde(default)]
     pub tools: ToolsConfig,
+    /// 工具批次调度配置。
+    #[serde(default)]
+    pub tool_execution: ToolExecutionConfig,
     /// 视觉输入配置（新增段，老配置文件缺失时取默认值）
     #[serde(default)]
     pub vision: VisionConfig,
@@ -61,6 +64,34 @@ impl AppConfig {
             .iter()
             .find(|m| m.name == self.active_model)
             .or_else(|| self.models.first())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolExecutionConfig {
+    pub parallel_enabled: bool,
+    pub max_parallel: usize,
+}
+
+impl ToolExecutionConfig {
+    pub const MAX_FILE_READS: usize = 4;
+
+    pub(crate) fn parallel_limit(&self) -> usize {
+        if self.parallel_enabled {
+            self.max_parallel.clamp(1, Self::MAX_FILE_READS)
+        } else {
+            1
+        }
+    }
+}
+
+impl Default for ToolExecutionConfig {
+    fn default() -> Self {
+        Self {
+            parallel_enabled: false,
+            max_parallel: Self::MAX_FILE_READS,
+        }
     }
 }
 

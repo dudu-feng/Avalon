@@ -106,6 +106,7 @@ pub fn tool_entry(
         name: name.to_string(),
         arguments,
         success,
+        status: None,
         content: content.to_string(),
         artifact,
         origin: Some(origin.clone()),

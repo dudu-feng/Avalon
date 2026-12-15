@@ -18,7 +18,7 @@ import type { ChatStore } from './types';
 
 const STREAM_FLUSH_MS = 60;
 
-let desktopStream: { epoch: number; events: EngineEvent[] } | null = null;
+let desktopStream: { epoch: number; runId: string; events: EngineEvent[] } | null = null;
 let bgStream: { runId: string; source: MessageSource; events: EngineEvent[] } | null = null;
 let streamTimer: number | undefined;
 
@@ -54,7 +54,7 @@ export function flushStreams() {
     const events = coalesceStreamEvents(desktop.events);
     const started = streamPerf.streamPerfEnabled ? performance.now() : 0;
     for (const ev of events) {
-      applyEvent(store, ev, 'desktop');
+      applyEvent(store, ev, 'desktop', desktop.runId);
     }
     if (streamPerf.streamPerfEnabled) {
       streamPerf.noteFlush(performance.now() - started, events.length);
@@ -64,7 +64,7 @@ export function flushStreams() {
     const events = coalesceStreamEvents(background.events);
     const started = streamPerf.streamPerfEnabled ? performance.now() : 0;
     for (const ev of events) {
-      applyEvent(store, ev, background.source);
+      applyEvent(store, ev, background.source, background.runId);
     }
     if (streamPerf.streamPerfEnabled) {
       streamPerf.noteFlush(performance.now() - started, events.length);
@@ -78,19 +78,19 @@ function scheduleStreamFlush() {
 }
 
 /** 桌面命令流：增量进缓冲，其余事件立即冲刷后应用 */
-export function enqueueDesktopEvent(store: ChatStore, epoch: number, ev: EngineEvent) {
+export function enqueueDesktopEvent(store: ChatStore, epoch: number, runId: string, ev: EngineEvent) {
   if (store.epoch !== epoch) return;
   if (ev.type === 'message_delta' || ev.type === 'thought_delta') {
     streamPerf.noteDeltaReceived();
-    if (!desktopStream || desktopStream.epoch !== epoch) {
-      desktopStream = { epoch, events: [] };
+    if (!desktopStream || desktopStream.epoch !== epoch || desktopStream.runId !== runId) {
+      desktopStream = { epoch, runId, events: [] };
     }
     desktopStream.events.push(ev);
     scheduleStreamFlush();
     return;
   }
   flushStreams();
-  applyEvent(store, ev, 'desktop');
+  applyEvent(store, ev, 'desktop', runId);
 }
 
 /** 后台来源增量：与桌面流共用合帧定时器，但按 run_id 单独归组 */

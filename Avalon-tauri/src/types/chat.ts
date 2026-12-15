@@ -99,6 +99,18 @@ export interface ToolCall {
   arguments: unknown;
 }
 
+export type ToolResultStatus = 'success' | 'failed' | 'blocked' | 'cancelled' | 'uncertain';
+
+export interface ToolResult {
+  id?: string;
+  tool_name: string;
+  success: boolean;
+  result: string;
+  duration_ms?: number | null;
+  queue_ms?: number;
+  status?: ToolResultStatus;
+}
+
 /** chat 命令最终返回（done 事件负载，对齐后端 ChatResult） */
 export interface ChatResult {
   thought: string;
@@ -137,6 +149,7 @@ export type HistoryMessage =
       /** 工具调用参数（自包含，历史/旧数据可能缺失） */
       arguments?: unknown;
       success: boolean;
+      status?: ToolResultStatus;
       content: string;
       /** 大结果落盘后的引用（后端 Message::Tool.artifact） */
       artifact?: { id: string; chars: number; bytes: number } | null;
@@ -182,7 +195,7 @@ export type EngineEvent =
   | { type: 'thought_delta'; delta: string }
   | { type: 'message_delta'; delta: string }
   | { type: 'tool_call'; id: string; tool_name: string; arguments?: unknown }
-  | { type: 'tool_result'; tool_name: string; success: boolean; result: string }
+  | ({ type: 'tool_result' } & ToolResult)
   | { type: 'done'; result: ChatResult }
   | { type: 'stopped' }
   | { type: 'compress_start' }
@@ -197,11 +210,14 @@ export type MessageStatus = 'streaming' | 'done' | 'error' | 'stopped';
 export interface ToolCallRecord {
   /** 工具调用唯一 id（对齐后端 tool_call_id） */
   id?: string;
+  /** 实时工具卡片所属的 run */
+  runId?: string;
   toolName: string;
   arguments?: unknown;
-  /** 执行状态：running（执行中）/ success / error */
-  status: 'running' | 'success' | 'error';
+  status: 'running' | ToolResultStatus;
   result?: string;
+  durationMs?: number;
+  queueMs?: number;
 }
 
 /**

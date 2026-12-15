@@ -239,6 +239,7 @@ mod tests {
             name: "read_file".to_string(),
             arguments: json!({"path": "a.txt"}),
             success: true,
+            status: None,
             content: content.to_string(),
             artifact: None,
             origin: None,
