@@ -25,6 +25,7 @@ interface DateAgg {
   output: number;
   total: number;
   cached: number;
+  cacheInput: number;
   requests: number;
 }
 
@@ -64,11 +65,12 @@ export function buildDateRange(range: number, offsetDays: number): string[] {
 export function aggregateByDate(rows: DailyUsageRow[]): Map<string, DateAgg> {
   const map = new Map<string, DateAgg>();
   for (const r of rows) {
-    const a = map.get(r.date) ?? { input: 0, output: 0, total: 0, cached: 0, requests: 0 };
+    const a = map.get(r.date) ?? { input: 0, output: 0, total: 0, cached: 0, cacheInput: 0, requests: 0 };
     a.input += r.input_tokens;
     a.output += r.output_tokens;
     a.total += r.total_tokens;
-    a.cached += r.cached_tokens;
+    a.cached += r.cache_usage?.cached_tokens ?? 0;
+    a.cacheInput += r.cache_usage?.input_tokens ?? 0;
     a.requests += r.requests;
     map.set(r.date, a);
   }
@@ -77,7 +79,7 @@ export function aggregateByDate(rows: DailyUsageRow[]): Map<string, DateAgg> {
 
 /** 沿日期轴求和（轴上没有数据的日期按 0 计） */
 function sumWindow(agg: Map<string, DateAgg>, axis: string[]): DateAgg {
-  const sum: DateAgg = { input: 0, output: 0, total: 0, cached: 0, requests: 0 };
+  const sum: DateAgg = { input: 0, output: 0, total: 0, cached: 0, cacheInput: 0, requests: 0 };
   for (const date of axis) {
     const a = agg.get(date);
     if (!a) continue;
@@ -85,6 +87,7 @@ function sumWindow(agg: Map<string, DateAgg>, axis: string[]): DateAgg {
     sum.output += a.output;
     sum.total += a.total;
     sum.cached += a.cached;
+    sum.cacheInput += a.cacheInput;
     sum.requests += a.requests;
   }
   return sum;
@@ -155,9 +158,10 @@ export function computeDashboard(input: ComputeInput): DashboardSnapshot {
     totalTokens: makeKpi(cur.total, prev.total),
     requests: makeKpi(cur.requests, prev.requests),
     cacheHitRate: makeKpi(
-      cur.input > 0 ? cur.cached / cur.input : null,
-      prev.input > 0 ? prev.cached / prev.input : null,
+      cur.cacheInput > 0 ? cur.cached / cur.cacheInput : null,
+      prev.cacheInput > 0 ? prev.cached / prev.cacheInput : null,
     ),
+    cacheCoverage: cur.input > 0 ? cur.cacheInput / cur.input : null,
     avgTokensPerRequest: makeKpi(
       cur.requests > 0 ? cur.total / cur.requests : null,
       prev.requests > 0 ? prev.total / prev.requests : null,

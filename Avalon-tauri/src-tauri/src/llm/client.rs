@@ -3,7 +3,7 @@
 // 只依赖 config::{ModelConfig, LlmParams}（依赖反转），不 import 工具/会话/提示词模块。
 // 提供两个调用入口：chat_stream（带 tools 的流式，单模型 ReAct）/ compress（非流式 JSON）。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
@@ -52,7 +52,11 @@ pub struct LlmClient {
 
 impl LlmClient {
     pub fn new(http: reqwest::Client, model: ModelConfig, params: LlmParams) -> Self {
-        Self { http, model, params }
+        Self {
+            http,
+            model,
+            params,
+        }
     }
 
     fn endpoint(&self) -> String {
@@ -66,8 +70,20 @@ impl LlmClient {
         &self,
         messages: &[Value],
         tools: &[Value],
+        on_event: impl FnMut(StreamEvent),
+    ) -> Result<ChatResult> {
+        self.chat_stream_observed(messages, tools, None, on_event)
+            .await
+    }
+
+    pub(crate) async fn chat_stream_observed(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        mut json_elapsed: Option<&mut Duration>,
         mut on_event: impl FnMut(StreamEvent),
     ) -> Result<ChatResult> {
+        let started = json_elapsed.as_ref().map(|_| Instant::now());
         let mut body = json!({
             "model": self.model.modelname,
             "messages": messages,
@@ -80,7 +96,10 @@ impl LlmClient {
             body["tool_choice"] = json!("auto");
         }
 
-        let resp = self.post(&body, true).await?;
+        if let (Some(elapsed), Some(started)) = (&mut json_elapsed, started) {
+            **elapsed += started.elapsed();
+        }
+        let resp = self.post(&body, true, json_elapsed).await?;
 
         let mut usage = TokenUsage::default();
         let mut thought = String::new();
@@ -128,7 +147,13 @@ impl LlmClient {
         // 处理无尾随空行的残余事件（通常是最后一个 usage / [DONE]）；
         if !sse_buf.trim().is_empty() {
             if let Some(delta) = sse_delta(&sse_buf) {
-                apply_delta(&delta, &mut thought, &mut message, &mut tool_calls, &mut on_event);
+                apply_delta(
+                    &delta,
+                    &mut thought,
+                    &mut message,
+                    &mut tool_calls,
+                    &mut on_event,
+                );
             }
             if let Some(u) = sse_usage(&sse_buf) {
                 usage = u;
@@ -182,12 +207,18 @@ impl LlmClient {
     /// `streaming` 决定是否套「总超时」：非流式（compress / JSON 动作）要总超时防挂起；
     /// 流式不能套 —— 长思考/长回答会超过 timeout_secs，总超时会在流中间掐断连接。
     /// 流式的空闲检测由客户端级 read_timeout 承担（见 LlmState::new）。
-    async fn post(&self, body: &Value, streaming: bool) -> Result<reqwest::Response> {
-        let mut req = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.model.key)
-            .json(body);
+    async fn post(
+        &self,
+        body: &Value,
+        streaming: bool,
+        json_elapsed: Option<&mut Duration>,
+    ) -> Result<reqwest::Response> {
+        let builder = self.http.post(self.endpoint()).bearer_auth(&self.model.key);
+        let started = json_elapsed.as_ref().map(|_| Instant::now());
+        let mut req = builder.json(body);
+        if let (Some(elapsed), Some(started)) = (json_elapsed, started) {
+            *elapsed += started.elapsed();
+        }
         if !streaming {
             req = req.timeout(Duration::from_secs(self.params.timeout_secs));
         }
@@ -221,11 +252,7 @@ impl LlmClient {
     }
 
     /// 单次非流式调用，返回 (content, usage)
-    async fn invoke(
-        &self,
-        messages: &[Value],
-        json_mode: bool,
-    ) -> Result<(String, TokenUsage)> {
+    async fn invoke(&self, messages: &[Value], json_mode: bool) -> Result<(String, TokenUsage)> {
         let mut body = json!({
             "model": self.model.modelname,
             "messages": messages,
@@ -236,14 +263,14 @@ impl LlmClient {
             body["response_format"] = json!({"type": "json_object"});
         }
 
-        let resp = self.post(&body, false).await?;
+        let resp = self.post(&body, false, None).await?;
         let v: Value = resp.json().await.context("解析响应 JSON 失败")?;
 
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("")
             .to_string();
-        let usage = parse_usage(&v);
+        let usage = parse_usage(v.get("usage").filter(|u| u.is_object()).unwrap_or(&v));
         Ok((content, usage))
     }
 }
@@ -304,7 +331,9 @@ pub(crate) fn apply_delta(
     if let Some(c) = delta.get("content").and_then(Value::as_str) {
         if !c.is_empty() {
             message.push_str(c);
-            on_event(StreamEvent::MessageDelta { delta: c.to_string() });
+            on_event(StreamEvent::MessageDelta {
+                delta: c.to_string(),
+            });
         }
     }
 
@@ -312,7 +341,9 @@ pub(crate) fn apply_delta(
     if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
         if !r.is_empty() {
             thought.push_str(r);
-            on_event(StreamEvent::ThoughtDelta { delta: r.to_string() });
+            on_event(StreamEvent::ThoughtDelta {
+                delta: r.to_string(),
+            });
         }
     }
 
@@ -367,7 +398,11 @@ pub(crate) fn sse_usage(event: &str) -> Option<TokenUsage> {
                 continue;
             }
             let v: Value = serde_json::from_str(data).ok()?;
-            if let Some(u) = v.get("usage") {
+            if let Some(u) = v.get("usage").filter(|u| {
+                ["prompt_tokens", "completion_tokens", "total_tokens"]
+                    .into_iter()
+                    .any(|key| u[key].as_u64().is_some_and(|n| u32::try_from(n).is_ok()))
+            }) {
                 return Some(parse_usage(u));
             }
         }
@@ -377,15 +412,110 @@ pub(crate) fn sse_usage(event: &str) -> Option<TokenUsage> {
 
 /// 从 usage 对象提取 token 用量（OpenAI 字段名）。
 pub(crate) fn parse_usage(u: &Value) -> TokenUsage {
+    let input = u["prompt_tokens"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok());
+    let cached = u["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok());
+    let cache_usage = input
+        .zip(cached)
+        .filter(|(input, cached)| cached <= input)
+        .map(|(input, cached)| CacheUsage {
+            input_tokens: input.into(),
+            cached_tokens: cached.into(),
+            samples: 1,
+        });
     TokenUsage {
-        input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0) as u32,
+        input_tokens: input.unwrap_or_default(),
         output_tokens: u["completion_tokens"].as_u64().unwrap_or(0) as u32,
         total_tokens: u["total_tokens"].as_u64().unwrap_or(0) as u32,
         reasoning_tokens: u["completion_tokens_details"]["reasoning_tokens"]
             .as_u64()
             .unwrap_or(0) as u32,
-        cached_tokens: u["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0) as u32,
+        cached_tokens: cache_usage.map_or(0, |sample| sample.cached_tokens as u32),
+        cache_usage,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interleaved_tool_deltas_keep_ids_and_arguments_paired() {
+        let mut calls = Vec::new();
+        let mut thought = String::new();
+        let mut message = String::new();
+        let deltas = [
+            json!({"tool_calls": [{"index": 0, "id": "a", "function": {
+                "name": "read_file", "arguments": "{\"file_path\":\""
+            }}]}),
+            json!({"tool_calls": [
+                {"index": 1, "id": "b", "function": {
+                    "name": "read_file", "arguments": "{\"file_path\":\""
+                }},
+                {"index": 0, "function": {"arguments": "a.txt\"}"}}
+            ]}),
+            json!({"tool_calls": [
+                {"index": 1, "function": {"arguments": "b.txt\"}"}}
+            ]}),
+        ];
+        apply_delta(
+            &deltas[0],
+            &mut thought,
+            &mut message,
+            &mut calls,
+            &mut |_| {},
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "a");
+        for delta in &deltas[1..] {
+            apply_delta(delta, &mut thought, &mut message, &mut calls, &mut |_| {});
+        }
+        assert_eq!(calls.len(), 2);
+        for (call, (id, path)) in calls.iter().zip([("a", "a.txt"), ("b", "b.txt")]) {
+            assert_eq!(call.id, id);
+            assert_eq!(call.name, "read_file");
+            let args: Value = serde_json::from_str(call.arguments.as_str().unwrap()).unwrap();
+            assert_eq!(args, json!({"file_path": path}));
+        }
+    }
+
+    #[test]
+    fn cache_usage_distinguishes_missing_zero_and_invalid() {
+        let missing = parse_usage(&json!({"prompt_tokens": 10}));
+        assert!(missing.cache_usage.is_none());
+        let zero = parse_usage(
+            &json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}),
+        );
+        assert_eq!(zero.cache_usage.unwrap().cached_tokens, 0);
+        let partial = parse_usage(
+            &json!({"prompt_tokens": 20, "prompt_tokens_details": {"cached_tokens": 4}}),
+        );
+        let mut aggregate = missing;
+        aggregate += &zero;
+        aggregate += &partial;
+        let cache = aggregate.cache_usage.unwrap();
+        assert_eq!(
+            (cache.input_tokens, cache.cached_tokens, cache.samples),
+            (30, 4, 2)
+        );
+        for invalid in [
+            json!(-1),
+            json!(11),
+            json!(4_294_967_296_u64),
+            json!(null),
+            json!("0"),
+        ] {
+            let usage = parse_usage(
+                &json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": invalid}}),
+            );
+            assert!(usage.cache_usage.is_none());
+        }
+        for empty in ["null", "{}", "[]"] {
+            assert!(sse_usage(&format!("data: {{\"usage\":{empty}}}")).is_none());
+        }
     }
 }

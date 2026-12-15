@@ -144,6 +144,14 @@ pub enum SearchMode {
     Hybrid,
 }
 
+/// P1 仅旁路观测，不改变发给模型的消息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolContextMode {
+    Off,
+    Observe,
+}
+
 /// 会话记忆配置
 ///
 /// 新增字段全部有默认值：老配置文件缺失时按预算模型自动补齐，
@@ -173,6 +181,11 @@ pub struct SessionMemoryConfig {
     pub memory_budget_ratio: f32,
     /// 工具结果超过该字节数时写入 artifact，会话里只保留预览
     pub artifact_threshold_bytes: usize,
+    pub tool_context_mode: ToolContextMode,
+    pub tool_context_budget_ratio: f64,
+    pub tool_context_max_tokens: usize,
+    pub tool_context_low_water_ratio: f64,
+    pub tool_context_emergency_ratio: f64,
 }
 
 impl Default for SessionMemoryConfig {
@@ -189,6 +202,11 @@ impl Default for SessionMemoryConfig {
             compress_trigger_ratio: 0.85,
             memory_budget_ratio: 0.08,
             artifact_threshold_bytes: 2_048,
+            tool_context_mode: ToolContextMode::Observe,
+            tool_context_budget_ratio: 0.15,
+            tool_context_max_tokens: 24_000,
+            tool_context_low_water_ratio: 0.70,
+            tool_context_emergency_ratio: 0.30,
         }
     }
 }

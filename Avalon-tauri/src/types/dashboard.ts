@@ -47,6 +47,8 @@ export interface DashboardKpis {
   requests: DashboardKpi;
   /** 缓存命中率，比值 0..1（UI 侧乘 100 展示） */
   cacheHitRate: DashboardKpi;
+  /** 已知缓存数据覆盖的输入 token 比例 */
+  cacheCoverage: number | null;
   /** 平均每请求消耗 token */
   avgTokensPerRequest: DashboardKpi;
 }

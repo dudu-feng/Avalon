@@ -11,6 +11,7 @@ export interface DailyUsageRow {
   total_tokens: number;
   reasoning_tokens: number;
   cached_tokens: number;
+  cache_usage?: { input_tokens: number; cached_tokens: number; samples: number } | null;
   /** 请求次数 */
   requests: number;
 }

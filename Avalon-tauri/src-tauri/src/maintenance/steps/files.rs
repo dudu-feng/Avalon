@@ -226,6 +226,46 @@ pub fn cache_cleanup_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) ->
     })
 }
 
+/// 递归统计目录下的文件数与字节数；读取失败的条目按 0 计。
+fn dir_usage(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                let (n, b) = dir_usage(&path);
+                files += n;
+                bytes += b;
+            }
+            Ok(t) if t.is_file() => {
+                files += 1;
+                bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    (files, bytes)
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -270,45 +310,5 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "b");
         assert!(source.join("a.txt").is_file());
         let _ = fs::remove_dir_all(root);
-    }
-}
-
-/// 递归统计目录下的文件数与字节数；读取失败的条目按 0 计。
-fn dir_usage(dir: &Path) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => {
-                let (n, b) = dir_usage(&path);
-                files += n;
-                bytes += b;
-            }
-            Ok(t) if t.is_file() => {
-                files += 1;
-                bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            }
-            _ => {}
-        }
-    }
-    (files, bytes)
-}
-
-pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
     }
 }

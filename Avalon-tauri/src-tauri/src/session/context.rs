@@ -122,14 +122,104 @@ fn is_image_part(value: &Value) -> bool {
         || value.get("type").and_then(Value::as_str) == Some("image_url")
 }
 
+const MESSAGE_OVERHEAD: usize = 8;
+
 /// 单条消息：内容 token + role/分隔符固定开销。
 pub fn estimate_message_tokens(message: &Value) -> usize {
-    const MESSAGE_OVERHEAD: usize = 8;
     MESSAGE_OVERHEAD + estimate_value_tokens(message)
 }
 
 pub fn estimate_messages_tokens(messages: &[Value]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
+}
+
+#[derive(Default, Debug, Clone, Copy, serde::Serialize)]
+pub(crate) struct ToolTokens {
+    pub batches: usize,
+    pub calls: usize,
+    pub arguments: usize,
+    pub results: usize,
+    pub protocol: usize,
+}
+
+impl ToolTokens {
+    pub fn tokens(self) -> usize {
+        self.arguments + self.results + self.protocol
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MessageTokens {
+    pub total: usize,
+    pub tools: ToolTokens,
+}
+
+impl MessageTokens {
+    /// 估算实际发送的 JSON，工具分项复用总量估算中已处理的正文和参数。
+    pub fn append(&mut self, message: &Value, observe: bool) {
+        let role = message["role"].as_str();
+        let Some(fields) = message.as_object().filter(|_| {
+            observe && !is_image_part(message) && matches!(role, Some("assistant" | "tool"))
+        }) else {
+            self.total += estimate_message_tokens(message);
+            return;
+        };
+        let mut count = MESSAGE_OVERHEAD;
+        let mut result = 0;
+        for (key, value) in fields {
+            let key_tokens = estimate_text_tokens(key);
+            let value_tokens = match (role, key.as_str(), value.as_array()) {
+                (Some("assistant"), "tool_calls", Some(calls)) if !calls.is_empty() => {
+                    self.tools.batches += 1;
+                    self.tools.calls += calls.len();
+                    self.tools.protocol += key_tokens;
+                    calls.iter().map(|call| self.count_call(call)).sum()
+                }
+                _ => estimate_value_tokens(value),
+            };
+            if role == Some("tool") && key == "content" {
+                result = value_tokens;
+            }
+            count += key_tokens + value_tokens;
+        }
+        if role == Some("tool") {
+            self.tools.results += result;
+            self.tools.protocol += count - result;
+        }
+        self.total += count;
+    }
+
+    fn count_call(&mut self, call: &Value) -> usize {
+        let mut arguments = 0;
+        let count = match call.as_object().filter(|_| !is_image_part(call)) {
+            Some(fields) => fields
+                .iter()
+                .map(|(key, value)| {
+                    let value_tokens = match value
+                        .as_object()
+                        .filter(|_| key == "function" && !is_image_part(value))
+                    {
+                        Some(function) => function
+                            .iter()
+                            .map(|(key, value)| {
+                                let count = estimate_value_tokens(value);
+                                if key == "arguments" {
+                                    arguments = count;
+                                }
+                                estimate_text_tokens(key) + count
+                            })
+                            .sum(),
+                        None => estimate_value_tokens(value),
+                    };
+                    estimate_text_tokens(key) + value_tokens
+                })
+                .sum(),
+            None => estimate_value_tokens(call),
+        };
+        self.tools.arguments += arguments;
+        self.tools.protocol += count - arguments;
+        count
+    }
 }
 
 /// tools schema 每轮都会发送，必须计入预算。
@@ -426,7 +516,10 @@ fn display_time(time: &str) -> String {
 }
 
 fn render_sender(origin: &MessageOrigin) -> Option<String> {
-    let name = origin.sender_name.as_deref().filter(|s| !s.trim().is_empty());
+    let name = origin
+        .sender_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
     let id = origin
         .sender_id
         .as_deref()

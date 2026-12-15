@@ -79,6 +79,11 @@ safety_margin_ratio = 0.05                # 安全余量（最低 2048 token）
 compress_trigger_ratio = 0.85             # 预估输入达到输入预算的 85% 时压缩
 memory_budget_ratio = 0.08                # 长期记忆渲染的安全上限（不作为动态填充依据）
 artifact_threshold_bytes = 2048           # 工具结果超过该字节数时落 artifact，只把预览放回上下文
+tool_context_mode = "observe"             # observe 仅统计工具上下文，off 关闭
+tool_context_budget_ratio = 0.15          # 高水位占输入预算的比例
+tool_context_max_tokens = 24000           # 高水位上限
+tool_context_low_water_ratio = 0.70       # 回落目标占高水位的比例
+tool_context_emergency_ratio = 0.30       # 紧急水位占输入预算的比例
 
 # ============================================================
 #  Whisper 语音转写配置

@@ -6,6 +6,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// 仅累加供应商同时报告有效输入量和缓存命中量的响应。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CacheUsage {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub samples: u64,
+}
+
+impl CacheUsage {
+    pub fn add_sample_totals(target: &mut Option<Self>, sample: Option<Self>) {
+        if let Some(sample) = sample {
+            let totals = target.get_or_insert_with(Self::default);
+            totals.input_tokens += sample.input_tokens;
+            totals.cached_tokens += sample.cached_tokens;
+            totals.samples += sample.samples;
+        }
+    }
+}
+
 /// 统一 token 用量（对齐 OpenAI usage 字段）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -18,6 +37,9 @@ pub struct TokenUsage {
     /// 缓存命中的输入 token 数（prompt_tokens_details.cached_tokens）
     #[serde(default)]
     pub cached_tokens: u32,
+    /// 缺失表示供应商未报告有效的缓存统计。旧会话同样按未知处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_usage: Option<CacheUsage>,
 }
 
 /// 跨轮累加。
@@ -32,6 +54,7 @@ impl std::ops::AddAssign<&TokenUsage> for TokenUsage {
         self.total_tokens += rhs.total_tokens;
         self.reasoning_tokens += rhs.reasoning_tokens;
         self.cached_tokens += rhs.cached_tokens;
+        CacheUsage::add_sample_totals(&mut self.cache_usage, rhs.cache_usage);
     }
 }
 

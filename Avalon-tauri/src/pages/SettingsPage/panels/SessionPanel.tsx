@@ -108,6 +108,20 @@ export function SessionPanel({ config, update }: Props) {
           )}
         />
         <Dropdown
+          label="工具上下文统计"
+          options={[
+            { value: 'observe', label: '仅统计（不精简消息）' },
+            { value: 'off', label: '关闭' },
+          ]}
+          value={config.session_memory.tool_context_mode}
+          onChange={(v) =>
+            update('session_memory', {
+              ...config.session_memory,
+              tool_context_mode: v === 'observe' ? 'observe' : 'off',
+            })
+          }
+        />
+        <Dropdown
           label="检索模式 search_mode"
           options={SEARCH_MODES}
           value={config.session_memory.search_mode}

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::llm::TokenUsage;
+use crate::llm::{CacheUsage, TokenUsage};
 
 /// 单个模型在某天的累计用量（u64 累计，避免长期溢出）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -28,6 +28,8 @@ pub struct ModelUsage {
     pub reasoning_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_usage: Option<CacheUsage>,
     #[serde(default)]
     pub requests: u64,
 }
@@ -42,6 +44,7 @@ pub struct DailyUsageRow {
     pub total_tokens: u64,
     pub reasoning_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_usage: Option<CacheUsage>,
     pub requests: u64,
 }
 
@@ -78,7 +81,12 @@ impl UsageStore {
     }
 
     /// 按指定日期累加（抽出日期参数，便于单测覆盖跨天分桶）
-    pub(crate) fn record_usage_on(&self, model: &str, usage: &TokenUsage, date: &str) -> Result<()> {
+    pub(crate) fn record_usage_on(
+        &self,
+        model: &str,
+        usage: &TokenUsage,
+        date: &str,
+    ) -> Result<()> {
         let mut file = self.file.lock().unwrap();
         let e = file
             .daily
@@ -91,6 +99,7 @@ impl UsageStore {
         e.total_tokens += usage.total_tokens as u64;
         e.reasoning_tokens += usage.reasoning_tokens as u64;
         e.cached_tokens += usage.cached_tokens as u64;
+        CacheUsage::add_sample_totals(&mut e.cache_usage, usage.cache_usage);
         e.requests += 1;
         self.write_locked(&file)
     }
@@ -117,6 +126,7 @@ impl UsageStore {
                         total_tokens: u.total_tokens,
                         reasoning_tokens: u.reasoning_tokens,
                         cached_tokens: u.cached_tokens,
+                        cache_usage: u.cache_usage,
                         requests: u.requests,
                     });
                 }
@@ -138,5 +148,46 @@ impl UsageStore {
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("原子替换用量统计文件失败: {}", self.path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_coverage_survives_reloading_legacy_daily_totals() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("avalon-usage-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("usage.json");
+        std::fs::write(
+            &path,
+            r#"{"daily":{"2026-08-20":{"m":{"input_tokens":100,"cached_tokens":20}}}}"#,
+        )
+        .unwrap();
+        let store = UsageStore::new(path.clone());
+        assert!(store.query_daily(1)[0].cache_usage.is_none());
+        let usage = TokenUsage {
+            input_tokens: 40,
+            cache_usage: Some(CacheUsage {
+                input_tokens: 40,
+                cached_tokens: 0,
+                samples: 1,
+            }),
+            ..Default::default()
+        };
+        store.record_usage_on("m", &usage, "2026-08-20").unwrap();
+        let rows = UsageStore::new(path).query_daily(1);
+        assert_eq!((rows[0].input_tokens, rows[0].cached_tokens), (140, 20));
+        let cache = rows[0].cache_usage.unwrap();
+        assert_eq!(
+            (cache.input_tokens, cache.cached_tokens, cache.samples),
+            (40, 0, 1)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

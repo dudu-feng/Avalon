@@ -186,6 +186,11 @@ export interface AppConfig {
     memory_budget_ratio: number;
     /** 工具结果超过该字节数时写入 artifact，只把预览放回上下文 */
     artifact_threshold_bytes: number;
+    tool_context_mode: 'observe' | 'off';
+    tool_context_budget_ratio: number;
+    tool_context_max_tokens: number;
+    tool_context_low_water_ratio: number;
+    tool_context_emergency_ratio: number;
   };
   whisper: {
     model_name: string;

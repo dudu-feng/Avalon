@@ -17,7 +17,7 @@ pub(crate) fn web_tool_defs() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "搜索关键词"},
+                    "query": {"type": "string", "description": "聚焦待确认事实的关键词，可包含实体名、版本或时间"},
                     "max_results": {"type": "integer", "description": "返回条数（可选，1-10，缺省取配置值）"}
                 },
                 "required": ["query"]

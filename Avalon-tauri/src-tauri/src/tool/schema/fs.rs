@@ -12,7 +12,7 @@ pub(crate) fn tool_defs(sb: &Sandbox) -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read_file",
-            description: format!("读取指定文件内容。{scope}"),
+            description: format!("按已知路径读取单个文件，有大小上限。{scope}"),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -21,8 +22,9 @@ use crate::session::artifact::{build_preview, safe_artifact_id};
 use crate::session::context::{
     apply_current_user_prefix, build_history_messages, estimate_message_tokens,
     estimate_messages_tokens, estimate_tools_tokens, render_memory_block_with_budget,
-    ContextBudget,
+    ContextBudget, MessageTokens,
 };
+use crate::session::tool_context::ToolContextObserver;
 use crate::session::{
     ArtifactRef, Message, MessageOrigin, MessageSource, SessionData, SessionStore, TrustLevel,
 };
@@ -81,14 +83,15 @@ const NON_OWNER_TOOL_RULE: &str = "[本轮限制: 只能调用本轮提供的工
 /// 请求上下文是追加式的：不做轮组选择、不做预算裁剪。历史超出预算时由
 /// 压缩把全部未压缩消息转成摘要，而不是在每次请求时移动前缀。
 /// 固定部分超过输入预算时直接报错；包含历史的请求由运行循环在发送前预检。
-fn plan_context(
+fn plan_request_context(
     system_prompt: &str,
     session: &SessionData,
     current_user: &Value,
-    tools_schema: &[Value],
+    schema_tokens: usize,
     budget: ContextBudget,
     context_chunks: usize,
-) -> Result<Vec<Value>> {
+    observe: bool,
+) -> Result<(Vec<Value>, MessageTokens, usize)> {
     let memory_block =
         render_memory_block_with_budget(session, context_chunks, budget.memory_tokens);
 
@@ -99,16 +102,60 @@ fn plan_context(
 
     // current_user 是正文，预算按实际发送的 role=user 消息计算。
     let current_user = json!({"role": "user", "content": current_user});
+    let user_tokens = estimate_message_tokens(&current_user);
     let fixed_tokens = estimate_messages_tokens(&messages)
-        .saturating_add(estimate_tools_tokens(tools_schema))
-        .saturating_add(estimate_message_tokens(&current_user));
+        .saturating_add(schema_tokens)
+        .saturating_add(user_tokens);
     if fixed_tokens > budget.input_budget {
         return Err(context_budget_error(fixed_tokens, budget));
     }
 
-    messages.extend(build_history_messages(session));
+    let history = build_history_messages(session);
+    let mut base = MessageTokens {
+        total: fixed_tokens,
+        ..Default::default()
+    };
+    for message in &history {
+        base.append(message, observe);
+    }
+    messages.extend(history);
     messages.push(current_user);
-    Ok(messages)
+    Ok((messages, base, user_tokens))
+}
+
+#[cfg(test)]
+fn plan_context(
+    system_prompt: &str,
+    session: &SessionData,
+    current_user: &Value,
+    tools_schema: &[Value],
+    budget: ContextBudget,
+    context_chunks: usize,
+) -> Result<Vec<Value>> {
+    plan_request_context(
+        system_prompt,
+        session,
+        current_user,
+        estimate_tools_tokens(tools_schema),
+        budget,
+        context_chunks,
+        false,
+    )
+    .map(|(messages, _, _)| messages)
+}
+
+fn append_message(
+    messages: &mut Vec<Value>,
+    current: &mut MessageTokens,
+    observer: Option<&mut ToolContextObserver>,
+    message: Value,
+) {
+    let started = observer.as_ref().map(|_| Instant::now());
+    current.append(&message, observer.is_some());
+    if let (Some(obs), Some(started)) = (observer, started) {
+        obs.appended(1, started);
+    }
+    messages.push(message);
 }
 
 fn context_budget_error(tokens: usize, budget: ContextBudget) -> anyhow::Error {
@@ -234,20 +281,25 @@ where
     }
     // 本轮 messages：稳定 system + 长期记忆 + 全部未压缩历史 + 当前 user，
     // 循环内再累加 assistant(tool_calls)/tool 消息。
-    let mut messages = plan_context(
+    let tool_tokens = estimate_tools_tokens(&tools_schema);
+    let mut observer = ToolContextObserver::new(&cfg.session_memory, budget.input_budget);
+    let started = observer.as_ref().map(|_| Instant::now());
+    let (mut messages, mut base, user_tokens) = plan_request_context(
         &system_prompt,
         &session_data,
         &user_content,
-        &tools_schema,
+        tool_tokens,
         budget,
         cfg.session_memory.context_chunks,
+        observer.is_some(),
     )?;
-    let tool_tokens = estimate_tools_tokens(&tools_schema);
     let mut base_len = messages.len();
-    let mut first_request_anchor = Some(
-        anchor_tokens(&session_data, &model_name)
-            .saturating_add(estimate_message_tokens(&messages[base_len - 1])),
-    );
+    let mut current = MessageTokens::default();
+    if let (Some(obs), Some(started)) = (&mut observer, started) {
+        obs.base_estimated(base_len, started, false);
+    }
+    let mut first_request_anchor =
+        Some(anchor_tokens(&session_data, &model_name).saturating_add(user_tokens));
     let mut tried_history_compression = false;
     let mut budget_error = None;
 
@@ -268,7 +320,7 @@ where
     let mut last_round_usage = TokenUsage::default();
     let mut last_round_model = model_name.clone();
     while !*cancel.borrow() {
-        let mut estimated = estimate_messages_tokens(&messages).saturating_add(tool_tokens);
+        let mut estimated = base.total.saturating_add(current.total);
         if !tried_history_compression
             && !session_data.messages.is_empty()
             && should_compress_history(estimated, first_request_anchor, budget)
@@ -289,24 +341,30 @@ where
                 break;
             }
             if matches!(compressed, Some(Ok(true))) {
+                let started = observer.as_ref().map(|_| Instant::now());
                 let compacted = session.get_current_session().and_then(|data| {
                     session_data = data;
-                    plan_context(
+                    plan_request_context(
                         &system_prompt,
                         &session_data,
                         &user_content,
-                        &tools_schema,
+                        tool_tokens,
                         budget,
                         cfg.session_memory.context_chunks,
+                        observer.is_some(),
                     )
                 });
                 match compacted {
-                    Ok(mut compacted) => {
+                    Ok((mut compacted, new_base, _)) => {
                         let in_flight = messages.drain(base_len..);
                         base_len = compacted.len();
+                        if let (Some(obs), Some(started)) = (&mut observer, started) {
+                            obs.base_estimated(base_len, started, true);
+                        }
+                        base = new_base;
                         compacted.extend(in_flight);
                         messages = compacted;
-                        estimated = estimate_messages_tokens(&messages).saturating_add(tool_tokens);
+                        estimated = base.total.saturating_add(current.total);
                     }
                     Err(error) => {
                         budget_error = Some(error);
@@ -314,6 +372,9 @@ where
                     }
                 }
             }
+        }
+        if let Some(obs) = &mut observer {
+            obs.observe(base.tools, current.tools, estimated);
         }
         if estimated > budget.input_budget {
             budget_error = Some(context_budget_error(estimated, budget));
@@ -324,18 +385,37 @@ where
         on_event(EngineEvent::RoundStart);
         let mut partial_message = String::new();
         let mut partial_thought = String::new();
-        let request = client.chat_stream(&messages, &tools_schema, |ev| match ev {
-            StreamEvent::ThoughtDelta { delta } => {
-                partial_thought.push_str(&delta);
-                on_event(EngineEvent::ThoughtDelta { delta });
-            }
-            StreamEvent::MessageDelta { delta } => {
-                partial_message.push_str(&delta);
-                on_event(EngineEvent::MessageDelta { delta });
-            }
-            StreamEvent::Done { .. } => {}
-        });
-        let Some(response) = until_stopped(cancel, request).await else {
+        let started = observer.as_ref().map(|_| Instant::now());
+        let mut json_elapsed = Duration::ZERO;
+        let mut first_text = None;
+        let request = client.chat_stream_observed(
+            &messages,
+            &tools_schema,
+            started.map(|_| &mut json_elapsed),
+            |ev| match ev {
+                StreamEvent::ThoughtDelta { delta } => {
+                    partial_thought.push_str(&delta);
+                    on_event(EngineEvent::ThoughtDelta { delta });
+                }
+                StreamEvent::MessageDelta { delta } => {
+                    if first_text.is_none() && !delta.is_empty() {
+                        first_text = started.map(|t| t.elapsed());
+                    }
+                    partial_message.push_str(&delta);
+                    on_event(EngineEvent::MessageDelta { delta });
+                }
+                StreamEvent::Done { .. } => {}
+            },
+        );
+        let response = until_stopped(cancel, request).await;
+        if let Some(obs) = &mut observer {
+            let usage = response
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|r| &r.usage);
+            obs.response(json_elapsed, first_text, usage);
+        }
+        let Some(response) = response else {
             if !partial_message.is_empty() || !partial_thought.is_empty() {
                 partial_reply = Some(ChatResult {
                     message: partial_message,
@@ -395,7 +475,12 @@ where
         }
 
         // 追加 assistant 消息（tool_calls 转 OpenAI 格式，arguments 序列化为字符串）
-        messages.push(assistant_tool_calls_msg(&result));
+        append_message(
+            &mut messages,
+            &mut current,
+            observer.as_mut(),
+            assistant_tool_calls_msg(&result),
+        );
 
         // 逐个执行工具，回填 role=tool，推前端事件，记精简记录
         let mut any_tool_attempted = false;
@@ -444,11 +529,16 @@ where
                 artifact,
                 &origin,
             ));
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "content": model_content,
-            }));
+            append_message(
+                &mut messages,
+                &mut current,
+                observer.as_mut(),
+                json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": model_content,
+                }),
+            );
         }
         if !any_tool_attempted {
             blocked_tool_round = true;
@@ -793,6 +883,85 @@ mod tests {
                 .await
                 .unwrap();
             assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn observation_preserves_requests_and_compression_decisions() {
+        use crate::config::{SessionMemoryConfig, ToolContextMode};
+
+        for batches in [10, 40, 100] {
+            let replay = |mode| {
+                let cfg = SessionMemoryConfig {
+                    tool_context_mode: mode,
+                    ..Default::default()
+                };
+                let mut budget = ContextBudget::from_config(None, &cfg);
+                budget.input_budget = 12_000;
+                budget.trigger_tokens = 9_000;
+                let mut observer = ToolContextObserver::new(&cfg, budget.input_budget);
+                let observe = observer.is_some();
+                let mut session = SessionData::empty();
+                session
+                    .messages
+                    .push(history::user_entry("早期历史", None, ""));
+                let input =
+                    json!([{"type":"image_url", "image_url":{"url":"data:image/png;base64,AAAA"}}]);
+                let schema = estimate_tools_tokens(&[json!({"type":"function"})]);
+                let plan = |session: &SessionData| {
+                    plan_request_context("system", session, &input, schema, budget, 0, observe)
+                        .unwrap()
+                };
+                let (mut messages, mut base, user_tokens) = plan(&session);
+                let mut base_len = messages.len();
+                let mut current = MessageTokens::default();
+                let mut trace = Vec::new();
+                for i in 0..batches {
+                    append_message(
+                        &mut messages,
+                        &mut current,
+                        observer.as_mut(),
+                        json!({"role":"assistant","tool_calls":[{
+                        "id":"a", "function":{"name":"read_file","arguments":"{}"}
+                    }, {"id":"b", "function":{"name":"read_file","arguments":"{\"path\":\"文件\"}"}}]}),
+                    );
+                    for (id, content) in [("a", "测".repeat(999)), ("b", "失败".into())] {
+                        append_message(
+                            &mut messages,
+                            &mut current,
+                            observer.as_mut(),
+                            json!({"role":"tool","tool_call_id":id,"content":content}),
+                        );
+                    }
+                    if i == 4 {
+                        // 历史压缩重组。本轮消息接回新基底，增量计数直接保留。
+                        let (mut rebuilt, rebuilt_base, _) = plan(&SessionData::empty());
+                        let tail = messages.drain(base_len..);
+                        base_len = rebuilt.len();
+                        rebuilt.extend(tail);
+                        messages = rebuilt;
+                        base = rebuilt_base;
+                    }
+                    let estimated = base.total + current.total;
+                    let full = estimate_messages_tokens(&messages) + schema;
+                    let anchor = (i == 0).then_some(budget.trigger_tokens + user_tokens);
+                    assert_eq!(estimated, full);
+                    let compress = should_compress_history(estimated, anchor, budget);
+                    assert_eq!(compress, should_compress_history(full, anchor, budget));
+                    if let Some(obs) = &mut observer {
+                        obs.observe(base.tools, current.tools, estimated);
+                    }
+                    trace.push((
+                        serde_json::to_vec(&messages).unwrap(),
+                        compress,
+                        estimated > budget.input_budget,
+                    ));
+                }
+                trace
+            };
+            let baseline = replay(ToolContextMode::Off);
+            assert!(baseline[0].1 && !baseline[1].1);
+            assert!(baseline == replay(ToolContextMode::Observe));
         }
     }
 

@@ -13,6 +13,7 @@ pub mod compress;
 pub mod context;
 pub mod migrate;
 pub mod store;
+pub(crate) mod tool_context;
 pub mod types;
 
 use anyhow::Result;

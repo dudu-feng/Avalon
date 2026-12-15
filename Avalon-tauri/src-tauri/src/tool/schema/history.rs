@@ -50,9 +50,8 @@ pub(crate) fn history_tool_defs(is_owner: bool) -> Vec<ToolDef> {
 pub(crate) fn read_tool_result_def() -> ToolDef {
     ToolDef {
         name: "read_tool_result",
-        description: "读取当前会话里工具结果的完整内容。当工具消息末尾出现 \
-                      [完整结果: artifact:xxx] 时，说明原输出较长，只展示了开头和结尾；\
-                      需要中间内容时用本工具回读。分页用 offset 继续。"
+        description: "按字符分页回读当前会话的工具原文。使用 [完整结果: artifact:xxx] 中的引用，\
+                      用 offset 和 limit 读取所需片段。需要续读时采用结果提示的 offset。"
             .to_string(),
         parameters: json!({
             "type": "object",

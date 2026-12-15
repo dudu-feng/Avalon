@@ -61,6 +61,7 @@ describe("聚合", () => {
       output: 0,
       total: 15,
       cached: 0,
+      cacheInput: 0,
       requests: 3,
     });
   });
@@ -114,6 +115,7 @@ describe("computeDashboard", () => {
           output_tokens: 20,
           total_tokens: 120,
           cached_tokens: 30,
+          cache_usage: { input_tokens: 100, cached_tokens: 30, samples: 1 },
           requests: 2,
         }),
         row({
@@ -148,7 +150,9 @@ describe("computeDashboard", () => {
       deltaRatio: 17,
     });
     expect(snap.kpis.requests.current).toBe(3);
-    expect(snap.kpis.cacheHitRate.current).toBeCloseTo(30 / 150);
+    expect(snap.kpis.cacheHitRate.current).toBeCloseTo(30 / 100);
+    expect(snap.kpis.cacheHitRate.previous).toBeNull();
+    expect(snap.kpis.cacheCoverage).toBeCloseTo(100 / 150);
     expect(snap.kpis.avgTokensPerRequest.current).toBe(60);
 
     expect(snap.trends).toHaveLength(7);

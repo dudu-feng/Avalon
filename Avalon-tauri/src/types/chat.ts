@@ -14,6 +14,7 @@ export interface TokenUsage {
   reasoning_tokens?: number;
   /** 缓存命中的输入 token（prompt_tokens_details.cached_tokens） */
   cached_tokens?: number;
+  cache_usage?: { input_tokens: number; cached_tokens: number; samples: number } | null;
 }
 
 /** 发给后端 chat 命令的图片附件引用：只信任路径，其余信息由后端从 sidecar 补齐 */

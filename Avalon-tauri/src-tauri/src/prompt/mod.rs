@@ -88,18 +88,19 @@ impl PromptAssembler {
         }
         // 多来源与群聊规则对所有来源常驻，避免按当前渠道改写 system[0] 破坏前缀缓存。
         files.push(UNIFIED_SESSION_RULES.to_string());
-        files.push(TOOL_RETRY_RULES.to_string());
+        files.push(TOOL_USAGE_RULES.to_string());
         Ok(assemble_stable_system_prompt(&files))
     }
 
 }
 
-const TOOL_RETRY_RULES: &str = "\
-## 工具失败处理
+const TOOL_USAGE_RULES: &str = "\
+## 工具使用
 
-- 工具失败后先检查错误和任务进展。只有在故障可能是暂时的情况下才重试同一调用。
-- 遇到持续失败时，修正有问题的参数、选择合理的替代工具，或说明已完成的工作、未完成的部分以及原因。
-- 收到同一调用已达失败上限的提示后，停止原样重试。只在确实能推进任务时继续调用其他工具。";
+- 工具调用消耗时间、上下文和计算资源。复用已有可靠证据；需要确认事实、最新状态或执行操作时，使用工具并完成必要验证。
+- 参数已知、互不依赖且确有需要的只读查询，尽量在同一次响应中发起。依赖前一步结果时先等待，写入、发送与验证按依赖顺序执行。
+- 查询范围以足够完成任务为准。工具支持时，使用精确搜索、分页或局部回读。证据充足且验证完成后停止探索。
+- 失败后先判断原因，可能是暂时故障时才原样重试。可能已产生副作用时先核实状态。持续失败时修正参数、换用合适工具或说明未完成的部分。达到失败上限后停止原样重试。";
 
 /// 统一会话的固定安全规则（多来源 + 群聊/外部会话）。
 const UNIFIED_SESSION_RULES: &str = "\
@@ -150,4 +151,22 @@ pub fn assemble_stable_system_prompt(files: &[String]) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::context::estimate_text_tokens;
+
+    #[test]
+    fn tool_usage_rules_are_compact_and_stable() {
+        let dir = std::env::temp_dir().join(format!("avalon-missing-soul-{}", std::process::id()));
+        let assembler = PromptAssembler::new(Arc::new(SoulRegistry::new(dir)));
+        let prompt = assembler.assemble_stable_prompt().unwrap();
+
+        assert_eq!(prompt, assembler.assemble_stable_prompt().unwrap());
+        assert!(prompt.contains(UNIFIED_SESSION_RULES));
+        assert_eq!(prompt.matches(TOOL_USAGE_RULES).count(), 1);
+        assert!(estimate_text_tokens(TOOL_USAGE_RULES) <= 300);
+    }
 }

@@ -104,6 +104,7 @@ export function DashboardPage() {
           <StatTile
             label="缓存命中率"
             value={formatPercent(kpis.cacheHitRate.current)}
+            hint={kpis.cacheCoverage === null ? undefined : `输入覆盖 ${formatPercent(kpis.cacheCoverage)}`}
             {...pointDelta(kpis.cacheHitRate)}
           />
           <StatTile
