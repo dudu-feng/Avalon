@@ -1008,7 +1008,6 @@ pub struct SessionStats {
     pub last_request_at: String,
 }
 
-
 /// 工具结果 artifact 引用：会话里只存预览，全文留在 artifacts/{session_id}/{id}.txt
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactRef {
@@ -1146,6 +1145,9 @@ pub enum Message {
         /// 大体积结果落盘后的引用；短结果或旧数据为 None
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact: Option<ArtifactRef>,
+        /// 历史模型上下文可选用的纯文本；content 仍保留原始预览。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_projection: Option<String>,
         /// 只供前端归组/回复路由，不进入模型上下文
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<MessageOrigin>,
@@ -1203,6 +1205,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tool_message_projection_round_trips_as_optional_plain_text() {
+        let mut encoded = serde_json::json!({
+            "role": "tool",
+            "time": "2026-12-15-10:00:00",
+            "tool_call_id": "call_1",
+            "name": "test_tool",
+            "success": true,
+            "content": "预览"
+        });
+        for value in [encoded.clone(), {
+            let mut value = encoded.clone();
+            value["model_projection"] = Value::Null;
+            value
+        }] {
+            let message: Message = serde_json::from_value(value).unwrap();
+            assert!(matches!(
+                &message,
+                Message::Tool {
+                    model_projection: None,
+                    ..
+                }
+            ));
+            assert!(serde_json::to_value(message)
+                .unwrap()
+                .get("model_projection")
+                .is_none());
+        }
+
+        encoded["model_projection"] = Value::String("纯文本\n投影".into());
+        let message: Message = serde_json::from_value(encoded).unwrap();
+        let encoded = serde_json::to_value(message).unwrap();
+        assert_eq!(encoded["model_projection"], "纯文本\n投影");
+        assert_eq!(encoded["content"], "预览");
     }
 
     #[test]

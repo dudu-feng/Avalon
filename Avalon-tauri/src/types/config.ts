@@ -6,6 +6,7 @@
 export type EmbeddingMode = 'local' | 'api';
 export type EmbeddingLoadMode = 'lazy' | 'eager';
 export type SearchMode = 'semantic' | 'keyword' | 'hybrid';
+export type ToolContextMode = 'off' | 'observe' | 'auto';
 export type VectorBackend = 'memory' | 'sqlite';
 export type FeishuSessionMode = 'isolated' | 'unified';
 export type QqBackend = 'official' | 'onebot';
@@ -190,7 +191,7 @@ export interface AppConfig {
     memory_budget_ratio: number;
     /** 工具结果超过该字节数时写入 artifact，只把预览放回上下文 */
     artifact_threshold_bytes: number;
-    tool_context_mode: 'observe' | 'off';
+    tool_context_mode: ToolContextMode;
     tool_context_budget_ratio: number;
     tool_context_max_tokens: number;
     tool_context_low_water_ratio: number;

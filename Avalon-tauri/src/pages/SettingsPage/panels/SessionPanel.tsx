@@ -1,7 +1,7 @@
 // 会话标签页：压缩、预算与检索参数。
 
 import { Card, Dropdown, Input } from '../../../components/ui';
-import type { AppConfig, SearchMode } from '../../../types/config';
+import type { AppConfig, SearchMode, ToolContextMode } from '../../../types/config';
 import { SEARCH_MODES } from '../constants';
 import { onNumber } from '../helpers';
 import type { UpdateConfig } from '../types';
@@ -108,16 +108,17 @@ export function SessionPanel({ config, update }: Props) {
           )}
         />
         <Dropdown
-          label="工具上下文统计"
+          label="工具上下文模式"
           options={[
             { value: 'observe', label: '仅统计（不精简消息）' },
             { value: 'off', label: '关闭' },
+            { value: 'auto', label: '自动精简' },
           ]}
           value={config.session_memory.tool_context_mode}
           onChange={(v) =>
             update('session_memory', {
               ...config.session_memory,
-              tool_context_mode: v === 'observe' ? 'observe' : 'off',
+              tool_context_mode: v as ToolContextMode,
             })
           }
         />

@@ -129,3 +129,63 @@ fn local_snapshot_baseline() {
         json!({"snapshots":samples,"history_tokens":total,"tool_tokens":usage.tokens(),"usage":usage})
     );
 }
+
+#[test]
+fn tool_batch_budget_uses_projection_deltas_and_includes_protocol_overflow() {
+    let prefix = 350;
+    let messages = [
+        json!({"role":"assistant","content":"说明","tool_calls":[
+            {"id":"a","function":{"arguments":"长".repeat(150)}},
+            {"id":"b","function":{"arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"a","content":"读取失败"}),
+        json!({"role":"tool","tool_call_id":"b","content":"已取消，未执行。"}),
+    ];
+    let old = json!({"role":"tool","tool_call_id":"old","content":"已有结果"});
+    let mut count = MessageTokens::default();
+    count.append(&old, true);
+    count.append(&messages[0], true);
+    let request_with_calls = prefix + count.total;
+    let before = count.tools;
+    for message in &messages[1..] {
+        count.append(message, true);
+    }
+    let preview = count.tools.results - before.results;
+    let protocol = count.tools.protocol - before.protocol;
+    let exact = prefix + estimate_message_tokens(&old) + estimate_messages_tokens(&messages);
+    assert_eq!(request_with_calls + protocol + preview, exact);
+    let mut obs = ToolContextObserver::new(&SessionMemoryConfig::default(), exact).unwrap();
+    obs.tool_batch(
+        request_with_calls,
+        before,
+        count.tools,
+        ToolBatchExecution::default(),
+    );
+    assert_eq!(obs.batches.min_available_result_tokens, Some(preview));
+    assert_eq!(obs.batches.over_budget_batches, 0);
+    obs.tool_batch(
+        request_with_calls + 1,
+        before,
+        count.tools,
+        ToolBatchExecution::default(),
+    );
+    assert_eq!(obs.batches.peak_gap_tokens, 1);
+    obs.tool_batch(
+        exact + 3,
+        before,
+        count.tools,
+        ToolBatchExecution {
+            logical_calls: 2,
+            candidate_duplicates: 1,
+            executed_calls: 1,
+            cancelled_calls: 1,
+            peak_raw_result_bytes: 12,
+            ..Default::default()
+        },
+    );
+    assert_eq!(obs.batches.min_available_result_tokens, Some(0));
+    assert_eq!(obs.batches.peak_gap_tokens, preview + protocol + 3);
+    assert_eq!(obs.batches.cumulative_preview_tokens, 3 * preview);
+    assert_eq!(obs.batches.over_budget_batches, 2);
+    assert_eq!(obs.batches.candidate_duplicates, 1);
+    assert_eq!(obs.batches.peak_raw_result_bytes, 12);
+}

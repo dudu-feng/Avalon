@@ -79,7 +79,7 @@ safety_margin_ratio = 0.05                # 安全余量（最低 2048 token）
 compress_trigger_ratio = 0.85             # 预估输入达到输入预算的 85% 时压缩
 memory_budget_ratio = 0.08                # 长期记忆渲染的安全上限（不作为动态填充依据）
 artifact_threshold_bytes = 2048           # 工具结果超过该字节数时落 artifact，只把预览放回上下文
-tool_context_mode = "observe"             # observe 仅统计工具上下文，off 关闭
+tool_context_mode = "observe"             # observe 仅统计（默认），off 关闭，auto 自动精简
 tool_context_budget_ratio = 0.15          # 高水位占输入预算的比例
 tool_context_max_tokens = 24000           # 高水位上限
 tool_context_low_water_ratio = 0.70       # 回落目标占高水位的比例
@@ -590,6 +590,25 @@ fn apply_env_overrides(config: &mut AppConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_context_mode_loads_legacy_default_and_round_trips() {
+        let legacy: SessionMemoryConfig = toml::from_str("max_chunks = 5").unwrap();
+        assert_eq!(legacy.tool_context_mode, ToolContextMode::Observe);
+
+        for (value, mode) in [
+            ("off", ToolContextMode::Off),
+            ("observe", ToolContextMode::Observe),
+            ("auto", ToolContextMode::Auto),
+        ] {
+            let cfg: SessionMemoryConfig =
+                toml::from_str(&format!("tool_context_mode = '{value}'")).unwrap();
+            assert_eq!(cfg.tool_context_mode, mode);
+
+            let saved: toml::Table = toml::to_string(&cfg).unwrap().parse().unwrap();
+            assert_eq!(saved["tool_context_mode"].as_str(), Some(value));
+        }
+    }
 
     #[test]
     fn tool_execution_config_loads_legacy_defaults_and_round_trips() {

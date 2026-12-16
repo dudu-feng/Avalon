@@ -22,6 +22,12 @@ pub mod soul_tools;
 pub mod vision_tools;
 pub mod web_tools;
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering::Relaxed},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -105,11 +111,79 @@ pub fn tool_scope(name: &str) -> ToolScope {
     }
 }
 
+/// 一个模型批次中，工具已返回但仍由调度器持有的原文字节。
+#[derive(Clone, Default)]
+pub struct RawResultBytes(Arc<RawByteCounts>);
+
+#[derive(Default)]
+struct RawByteCounts {
+    current: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl RawResultBytes {
+    pub(crate) fn peak(&self) -> usize {
+        self.0.peak.load(Relaxed)
+    }
+
+    fn retain(&self, bytes: usize) -> RawResultGuard {
+        let previous = self.0.current.fetch_add(bytes, Relaxed);
+        self.0.peak.fetch_max(previous + bytes, Relaxed);
+        RawResultGuard {
+            counts: self.clone(),
+            bytes,
+        }
+    }
+}
+
+pub(crate) struct RawResultGuard {
+    counts: RawResultBytes,
+    bytes: usize,
+}
+
+impl Drop for RawResultGuard {
+    fn drop(&mut self) {
+        self.counts.0.current.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+pub(crate) use fs_tools::FileSnapshot;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ToolProjectionEvidence {
+    File(FileSnapshot),
+    Directory { directories: usize, files: usize },
+}
+
 /// 已开始执行的工具及其实际执行时间。
 pub struct TimedToolResult {
     pub result: Result<String, String>,
-    pub started: std::time::Instant,
-    pub elapsed: std::time::Duration,
+    pub started: Instant,
+    pub elapsed: Duration,
+    pub(crate) raw_bytes: Option<RawResultGuard>,
+    pub(crate) projection_evidence: Option<ToolProjectionEvidence>,
+}
+
+impl TimedToolResult {
+    pub(crate) fn new(
+        result: Result<String, String>,
+        started: Instant,
+        tracker: Option<&RawResultBytes>,
+    ) -> Self {
+        let elapsed = started.elapsed();
+        let raw_bytes = tracker.map(|tracker| {
+            tracker.retain(match &result {
+                Ok(content) | Err(content) => content.len(),
+            })
+        });
+        Self {
+            result,
+            started,
+            elapsed,
+            raw_bytes,
+            projection_evidence: None,
+        }
+    }
 }
 
 pub(crate) fn tool_execution_stopped(cancel: &tokio::sync::watch::Receiver<bool>) -> bool {
@@ -122,17 +196,14 @@ pub(crate) async fn invoke_when_running(
     name: &str,
     arguments: &Value,
     cancel: &tokio::sync::watch::Receiver<bool>,
+    tracker: Option<&RawResultBytes>,
 ) -> Option<TimedToolResult> {
     if tool_execution_stopped(cancel) {
         return None;
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let result = tools.invoke_tool_result(ctx, name, arguments).await;
-    Some(TimedToolResult {
-        result,
-        started,
-        elapsed: started.elapsed(),
-    })
+    Some(TimedToolResult::new(result, started, tracker))
 }
 
 /// 工具注册表契约：engine 通过此 trait 调用工具（不依赖具体实现）
@@ -156,8 +227,22 @@ pub trait ToolRegistry: Send + Sync {
         name: &str,
         arguments: &Value,
         cancel: &tokio::sync::watch::Receiver<bool>,
+        tracker: Option<&RawResultBytes>,
     ) -> Option<TimedToolResult> {
-        invoke_when_running(self, ctx, name, arguments, cancel).await
+        invoke_when_running(self, ctx, name, arguments, cancel, tracker).await
+    }
+
+    /// 请求工具在支持时附带用于结果投影的证据。
+    async fn invoke_scheduled_observed(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        arguments: &Value,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tracker: Option<&RawResultBytes>,
+    ) -> Option<TimedToolResult> {
+        self.invoke_scheduled(ctx, name, arguments, cancel, tracker)
+            .await
     }
 
     #[allow(dead_code)]
@@ -238,6 +323,34 @@ pub use sandbox::resolve_allowed_command;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn producer_tracks_overlapping_results_and_releases_on_drop() {
+        let tracker = RawResultBytes::default();
+        let first_tracker = tracker.clone();
+        let second_tracker = tracker.clone();
+        let first = tokio::task::spawn_blocking(move || {
+            TimedToolResult::new(Ok("中文".into()), Instant::now(), Some(&first_tracker))
+        });
+        let second = tokio::task::spawn_blocking(move || {
+            TimedToolResult::new(
+                Err("test error".into()),
+                Instant::now(),
+                Some(&second_tracker),
+            )
+        });
+        let (first, second) = tokio::join!(first, second);
+        let total = "中文".len() + "test error".len();
+        assert_eq!(tracker.peak(), total);
+        assert_eq!(tracker.0.current.load(Relaxed), total);
+        drop(first.unwrap());
+        assert_eq!(tracker.0.current.load(Relaxed), "test error".len());
+        drop(second.unwrap());
+        assert_eq!(tracker.0.current.load(Relaxed), 0);
+        assert!(TimedToolResult::new(Ok("x".into()), Instant::now(), None)
+            .raw_bytes
+            .is_none());
+    }
 
     #[test]
     fn origin_drives_channel_and_owner() {

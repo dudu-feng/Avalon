@@ -16,7 +16,7 @@ struct Fixture {
     config: ConfigStore,
     llm: LlmState,
     prompt: PromptAssembler,
-    session: FileSessionStore,
+    session: Arc<FileSessionStore>,
     usage: Arc<UsageStore>,
     vision: VisionService,
     contacts: ContactStore,
@@ -66,7 +66,7 @@ impl Fixture {
             config,
             llm,
             prompt: PromptAssembler::new(soul),
-            session,
+            session: Arc::new(session),
             usage,
             vision,
             contacts,
@@ -76,7 +76,7 @@ impl Fixture {
 
     async fn run(
         &self,
-        tools: &FixtureTools,
+        tools: &dyn ToolRegistry,
         cancel: &mut watch::Receiver<bool>,
         mut on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<RunOutcome> {
@@ -87,7 +87,7 @@ impl Fixture {
             &self.llm,
             &self.prompt,
             tools,
-            &self.session,
+            self.session.as_ref(),
             &self.usage,
             &self.vision,
             &self.contacts,
@@ -423,5 +423,159 @@ async fn reused_provider_call_ids_keep_separate_tool_artifacts() {
             .read_tool_artifact(&artifact.id, 0, 4_096)
             .unwrap();
         assert_eq!(full.content, payload.repeat(4_096));
+    }
+}
+
+#[tokio::test]
+async fn batch_observation_preserves_model_projection_and_persisted_order() {
+    let mut projections = Vec::new();
+    for mode in [
+        crate::config::ToolContextMode::Observe,
+        crate::config::ToolContextMode::Off,
+    ] {
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture =
+            Fixture::with_config(&provider, |cfg| cfg.session_memory.tool_context_mode = mode);
+        let tools = FixtureTools::default();
+        let (_stop, mut cancel) = watch::channel(false);
+        let run = fixture.run(&tools, &mut cancel, |event| {
+            if matches!(event, EngineEvent::ToolResult { id, .. } if id == "fast") {
+                tools.finish_slow.notify_one();
+            }
+        });
+        let mock_provider = async {
+            serve_tool_calls(&provider, &["slow", "fast"]).await;
+            let (stream, request) = read_request(&provider).await;
+            let messages = request["messages"].as_array().unwrap();
+            // 比较本轮工具链。用户消息含实际时间戳。
+            projections.push(messages[messages.len() - 3..].to_vec());
+            assert_batch(
+                &fixture.on_disk().messages,
+                &[
+                    ("slow", ToolExecutionStatus::Success),
+                    ("fast", ToolExecutionStatus::Success),
+                ],
+            );
+            respond_sse(stream, json!({"content": "answer"}), "stop").await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run, mock_provider)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), RunOutcome::Completed);
+    }
+    assert_eq!(projections[0], projections[1]);
+}
+
+#[tokio::test]
+async fn verified_file_duplicate_preserves_preview_and_replays_until_artifact_is_missing() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.session_memory.tool_context_mode = ToolContextMode::Auto;
+        cfg.tools.workspace_roots = Some(vec![cfg.paths.data_root.display().to_string()]);
+    });
+    let path = fixture.root.join("source.txt");
+    let original = "完整文件正文\n".repeat(1_000);
+    std::fs::write(&path, &original).unwrap();
+    let tools = crate::tool::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_session(fixture.session.clone());
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut event_results = Vec::new();
+    let mut projection = String::new();
+    let run = fixture.run(&tools, &mut cancel, |event| {
+        if let EngineEvent::ToolResult { id, result, .. } = event {
+            event_results.push((id, result));
+        }
+    });
+    let mock = async {
+        let (stream, first) = read_request(&provider).await;
+        assert!(first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "read_tool_result"));
+        let arguments = json!({"file_path": path}).to_string();
+        let calls = ["first", "repeat"].into_iter().enumerate().map(|(index, id)| json!({
+            "index": index, "id": id, "type": "function", "function": {"name": "read_file", "arguments": arguments}
+        })).collect::<Vec<_>>();
+        respond_sse(stream, json!({"tool_calls": calls}), "tool_calls").await;
+        let (stream, second) = read_request(&provider).await;
+        let baseline = first["messages"].as_array().unwrap();
+        let sent = second["messages"].as_array().unwrap();
+        assert_eq!(&sent[..baseline.len()], baseline);
+        assert_eq!(sent[sent.len() - 2]["tool_call_id"], "first");
+        assert_eq!(sent[sent.len() - 1]["tool_call_id"], "repeat");
+        projection = sent[sent.len() - 1]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(projection.contains("相同文件快照"));
+        respond_sse(stream, json!({"content": "ok"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    let saved = fixture.on_disk();
+    let Message::Tool {
+        artifact: Some(reference),
+        model_projection: Some(persisted),
+        content,
+        ..
+    } = &saved.messages[3]
+    else {
+        panic!("missing persisted projection and preview");
+    };
+    assert_eq!(&projection, persisted);
+    assert_eq!(event_results.len(), 2);
+    assert_eq!(event_results[1], ("repeat".into(), content.clone()));
+    assert!(estimate_message_tokens(&json!(projection)) < estimate_message_tokens(&json!(content)));
+    assert_eq!(
+        fixture
+            .session
+            .read_tool_artifact(&reference.id, 0, 20_000)
+            .unwrap()
+            .content,
+        original
+    );
+
+    for available in [true, false] {
+        if !available {
+            let artifact_path = fixture
+                .config
+                .get()
+                .session_path()
+                .join("artifacts")
+                .join(&saved.id)
+                .join(format!("{}.txt", reference.id));
+            std::fs::remove_file(artifact_path).unwrap();
+        }
+        let run = fixture.run(&tools, &mut cancel, |_| {});
+        let mock = async {
+            let (stream, request) = read_request(&provider).await;
+            let tool = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["tool_call_id"] == "repeat")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            if available {
+                assert_eq!(tool, projection);
+            } else {
+                let suffix = format!("\n\n[完整结果: artifact:{}]", reference.id);
+                assert_eq!(tool, content.strip_suffix(&suffix).unwrap());
+            }
+            respond_sse(stream, json!({"content": "ok"}), "stop").await;
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+                .await
+                .unwrap();
+        assert_eq!(result.unwrap(), RunOutcome::Completed);
     }
 }

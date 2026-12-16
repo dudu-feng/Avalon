@@ -242,6 +242,7 @@ mod tests {
             status: None,
             content: content.to_string(),
             artifact: None,
+            model_projection: None,
             origin: None,
         }
     }

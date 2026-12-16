@@ -175,12 +175,14 @@ pub enum SearchMode {
     Hybrid,
 }
 
-/// P1 仅旁路观测，不改变发给模型的消息。
+/// 工具上下文模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolContextMode {
     Off,
     Observe,
+    /// 自动精简工具上下文。
+    Auto,
 }
 
 /// 会话记忆配置

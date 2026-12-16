@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::config::{ModelConfig, SessionMemoryConfig};
 use crate::session::{
-    CompressedChunk, Message, MessageOrigin, MessageSource, SessionData, TrustLevel,
+    ArtifactRef, CompressedChunk, Message, MessageOrigin, MessageSource, SessionData, TrustLevel,
 };
 use crate::vision::escape_untrusted;
 
@@ -317,6 +317,21 @@ fn render_memory_block_keeping(data: &SessionData, keep: usize) -> String {
 /// 因此这里不再做轮组切分、预算选择或配对校验，只做字段投影；
 /// 模型需要更早的历史时，通过 list_session_history / read_session_history 查询原文。
 pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
+    render_history_messages(data, None)
+}
+
+/// 成功的工具结果带有 artifact 引用和投影时，由调用方决定是否使用投影。
+pub fn build_history_messages_with_projection(
+    data: &SessionData,
+    mut choose: impl FnMut(&ArtifactRef) -> bool,
+) -> Vec<Value> {
+    render_history_messages(data, Some(&mut choose))
+}
+
+fn render_history_messages(
+    data: &SessionData,
+    mut choose: Option<&mut dyn FnMut(&ArtifactRef) -> bool>,
+) -> Vec<Value> {
     let mut out = Vec::with_capacity(data.messages.len());
 
     for message in &data.messages {
@@ -378,8 +393,23 @@ pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
                 tool_call_id,
                 success,
                 content,
+                artifact,
+                model_projection,
                 ..
-            } => out.push(render_tool_message(tool_call_id, *success, content)),
+            } => {
+                let body = match (success, artifact, model_projection, choose.as_deref_mut()) {
+                    (true, Some(artifact), Some(projection), Some(choose)) => {
+                        if choose(artifact) {
+                            projection
+                        } else {
+                            let suffix = format!("\n\n[完整结果: artifact:{}]", artifact.id);
+                            content.strip_suffix(&suffix).unwrap_or(content)
+                        }
+                    }
+                    _ => content,
+                };
+                out.push(render_tool_message(tool_call_id, *success, body));
+            }
         }
     }
 
@@ -591,4 +621,64 @@ fn render_attachments(origin: &MessageOrigin) -> Option<String> {
         "<attachments>\n{}\n</attachments>",
         blocks.join("\n\n")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_projection_requires_success_reference_and_caller_approval() {
+        let mut data = SessionData::empty();
+        let artifact = ArtifactRef {
+            id: "call_1".into(),
+            chars: 10,
+            bytes: 10,
+        };
+        let preview = "预览\n\n[完整结果: artifact:call_1]";
+        let tool =
+            |tool_call_id: &str, success, artifact, model_projection: Option<&str>| Message::Tool {
+                time: String::new(),
+                tool_call_id: tool_call_id.into(),
+                name: "test_tool".into(),
+                arguments: Value::Null,
+                success,
+                status: None,
+                content: preview.into(),
+                artifact,
+                model_projection: model_projection.map(str::to_string),
+                origin: None,
+            };
+        data.messages = vec![
+            tool("selected", true, Some(artifact.clone()), Some("纯文本投影")),
+            tool("missing_projection", true, Some(artifact.clone()), None),
+            tool("missing_reference", true, None, Some("忽略")),
+            tool("failed", false, Some(artifact.clone()), Some("忽略")),
+        ];
+
+        let legacy = build_history_messages(&data);
+        assert_eq!(legacy[0]["content"], preview);
+        assert_eq!(legacy[3]["content"], format!("[工具执行失败]\n{preview}"));
+        let fallback = build_history_messages_with_projection(&data, |_| false);
+        assert_eq!(fallback[0]["content"], "预览");
+        assert_eq!(fallback[1..], legacy[1..]);
+
+        let mut choices = 0;
+        let projected = build_history_messages_with_projection(&data, |reference| {
+            assert_eq!(reference, &artifact);
+            choices += 1;
+            true
+        });
+        assert_eq!(choices, 1);
+        assert_eq!(
+            projected[0],
+            json!({
+                "role": "tool",
+                "tool_call_id": "selected",
+                "content": "纯文本投影",
+            })
+        );
+        assert_eq!(projected[1..], legacy[1..]);
+        assert_eq!(build_history_messages(&data), legacy);
+    }
 }

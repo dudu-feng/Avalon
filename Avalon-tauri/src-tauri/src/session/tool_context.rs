@@ -71,6 +71,36 @@ struct Timing {
     responses_without_text: usize,
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct ToolBatchExecution {
+    pub logical_calls: usize,
+    pub candidate_duplicates: usize,
+    pub executed_calls: usize,
+    pub blocked_calls: usize,
+    pub cancelled_calls: usize,
+    pub peak_raw_result_bytes: usize,
+    pub projected_calls: usize,
+    pub saved_result_tokens: usize,
+}
+
+#[derive(Default, Serialize)]
+struct Batches {
+    count: usize,
+    logical_calls: usize,
+    candidate_duplicates: usize,
+    executed_calls: usize,
+    blocked_calls: usize,
+    cancelled_calls: usize,
+    cumulative_preview_tokens: usize,
+    min_available_result_tokens: Option<usize>,
+    over_budget_batches: usize,
+    peak_gap_tokens: usize,
+    peak_raw_result_bytes: usize,
+    projected_calls: usize,
+    saved_result_tokens: usize,
+    peak_projected_gap_tokens: usize,
+}
+
 pub(crate) struct ToolContextObserver {
     limits: Watermarks,
     history: ToolTokens,
@@ -78,17 +108,21 @@ pub(crate) struct ToolContextObserver {
     timing: Timing,
     provider: TokenUsage,
     totals: Totals,
+    batches: Batches,
+    history_projection_fallbacks: usize,
 }
 
 impl ToolContextObserver {
     pub fn new(cfg: &SessionMemoryConfig, input: usize) -> Option<Self> {
-        (cfg.tool_context_mode == ToolContextMode::Observe).then(|| Self {
+        (cfg.tool_context_mode != ToolContextMode::Off).then(|| Self {
             limits: Watermarks::new(input, cfg),
             history: ToolTokens::default(),
             current: ToolTokens::default(),
             timing: Timing::default(),
             provider: TokenUsage::default(),
             totals: Totals::default(),
+            batches: Batches::default(),
+            history_projection_fallbacks: 0,
         })
     }
 
@@ -101,6 +135,10 @@ impl ToolContextObserver {
             self.timing.initial_messages += messages;
             self.timing.initial_context_us += elapsed;
         }
+    }
+
+    pub fn history_projection_fallbacks(&mut self, count: usize) {
+        self.history_projection_fallbacks += count;
     }
 
     pub fn appended(&mut self, messages: usize, started: Instant) {
@@ -124,6 +162,48 @@ impl ToolContextObserver {
         if let Some(usage) = usage {
             self.provider += usage;
         }
+    }
+
+    /// 仅使用已追加消息的增量，正文包括失败、取消和熔断回执。
+    pub fn tool_batch(
+        &mut self,
+        request_with_calls: usize,
+        before: ToolTokens,
+        after: ToolTokens,
+        execution: ToolBatchExecution,
+    ) {
+        let protocol = after.protocol - before.protocol;
+        let projected = after.results - before.results;
+        let preview = projected.saturating_add(execution.saved_result_tokens);
+        let fixed = request_with_calls.saturating_add(protocol);
+        let available = self.limits.input.saturating_sub(fixed);
+        let gap = fixed
+            .saturating_add(preview)
+            .saturating_sub(self.limits.input);
+        let projected_gap = fixed
+            .saturating_add(projected)
+            .saturating_sub(self.limits.input);
+        let b = &mut self.batches;
+        b.count += 1;
+        b.logical_calls += execution.logical_calls;
+        b.candidate_duplicates += execution.candidate_duplicates;
+        b.executed_calls += execution.executed_calls;
+        b.blocked_calls += execution.blocked_calls;
+        b.cancelled_calls += execution.cancelled_calls;
+        b.cumulative_preview_tokens += preview;
+        b.min_available_result_tokens = Some(
+            b.min_available_result_tokens
+                .map_or(available, |n| n.min(available)),
+        );
+        b.over_budget_batches += usize::from(gap > 0);
+        b.peak_gap_tokens = b.peak_gap_tokens.max(gap);
+        b.peak_raw_result_bytes = b.peak_raw_result_bytes.max(execution.peak_raw_result_bytes);
+        b.projected_calls += execution.projected_calls;
+        b.saved_result_tokens += execution.saved_result_tokens;
+        b.peak_projected_gap_tokens = b.peak_projected_gap_tokens.max(projected_gap);
+        log::debug!(target: "tool_context", "batch={} request_with_calls={request_with_calls} result_protocol_tokens={protocol} preview_tokens={preview} available_result_tokens={available} gap_tokens={gap} projected_gap_tokens={projected_gap} projected_calls={} saved_result_tokens={} logical_calls={} candidate_duplicates={} executed_calls={} blocked_calls={} cancelled_calls={} peak_raw_result_bytes={}",
+            b.count, execution.projected_calls, execution.saved_result_tokens, execution.logical_calls, execution.candidate_duplicates, execution.executed_calls,
+            execution.blocked_calls, execution.cancelled_calls, execution.peak_raw_result_bytes);
     }
 
     /// request 已包含工具 schema。两段计数均由增量估算器提供。
@@ -163,7 +243,7 @@ mod tests;
 impl Drop for ToolContextObserver {
     fn drop(&mut self) {
         if self.totals.requests > 0 {
-            let level = if self.totals.peak_tools > 0 {
+            let level = if self.totals.peak_tools > 0 || self.batches.count > 0 {
                 log::Level::Info
             } else {
                 log::Level::Debug
@@ -172,6 +252,8 @@ impl Drop for ToolContextObserver {
                 "limits": self.limits, "history": self.history,
                 "current": self.current, "totals": self.totals,
                 "timing": self.timing, "provider": self.provider,
+                "batches": self.batches,
+                "history_projection_fallbacks": self.history_projection_fallbacks,
             }));
         }
     }

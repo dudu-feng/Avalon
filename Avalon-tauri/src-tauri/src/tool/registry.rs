@@ -38,8 +38,8 @@ use super::soul_tools;
 use super::vision_tools;
 use super::web_tools::SearchClient;
 use super::{
-    invoke_when_running, tool_execution_stopped, tool_scope, TimedToolResult, ToolContext,
-    ToolRegistry, ToolScope,
+    invoke_when_running, tool_execution_stopped, tool_scope, RawResultBytes, TimedToolResult,
+    ToolContext, ToolProjectionEvidence, ToolRegistry, ToolScope,
 };
 use crate::vision::VisionService;
 
@@ -272,10 +272,69 @@ impl ToolSet {
         }
         out
     }
+
+    async fn invoke_scheduled_file_read(
+        &self,
+        ctx: &ToolContext,
+        args: &Value,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tracker: Option<&RawResultBytes>,
+        observe: bool,
+    ) -> Option<TimedToolResult> {
+        if tool_execution_stopped(cancel) {
+            return None;
+        }
+        let config = self.config.clone();
+        let ctx = ctx.clone();
+        let args = args.clone();
+        let cancel = cancel.clone();
+        let blocking_tracker = tracker.cloned();
+        let submitted = std::time::Instant::now();
+        // 闭包真实退出前，协调器继续占用该执行许可。
+        match tokio::task::spawn_blocking(move || {
+            if tool_execution_stopped(&cancel) {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let result = check_tool_permission(config.as_ref(), &ctx, "read_file").and_then(|()| {
+                fs_tools::read_file_with_evidence(
+                    &args,
+                    &sandbox_from_config(config.as_ref()),
+                    observe,
+                )
+            });
+            Some(timed_fs_result(result, started, blocking_tracker.as_ref()))
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => Some(TimedToolResult::new(
+                Err(format!("读取文件失败: {error}")),
+                submitted,
+                None,
+            )),
+        }
+    }
+}
+
+fn timed_fs_result(
+    result: Result<(String, Option<ToolProjectionEvidence>), String>,
+    started: std::time::Instant,
+    tracker: Option<&RawResultBytes>,
+) -> TimedToolResult {
+    match result {
+        Ok((content, projection_evidence)) => TimedToolResult {
+            projection_evidence,
+            ..TimedToolResult::new(Ok(content), started, tracker)
+        },
+        Err(error) => TimedToolResult::new(Err(error), started, tracker),
+    }
 }
 
 fn sandbox_from_config(config: Option<&ConfigStore>) -> Sandbox {
-    config.map_or_else(Sandbox::deny_all, |config| Sandbox::from_config(&config.get()))
+    config.map_or_else(Sandbox::deny_all, |config| {
+        Sandbox::from_config(&config.get())
+    })
 }
 
 fn check_tool_permission(
@@ -319,40 +378,44 @@ impl ToolRegistry for ToolSet {
         name: &str,
         args: &Value,
         cancel: &tokio::sync::watch::Receiver<bool>,
+        tracker: Option<&RawResultBytes>,
     ) -> Option<TimedToolResult> {
-        if name != "read_file" {
-            return invoke_when_running(self, ctx, name, args, cancel).await;
+        if name == "read_file" {
+            self.invoke_scheduled_file_read(ctx, args, cancel, tracker, false)
+                .await
+        } else {
+            invoke_when_running(self, ctx, name, args, cancel, tracker).await
         }
-        if tool_execution_stopped(cancel) {
-            return None;
-        }
-        let config = self.config.clone();
-        let ctx = ctx.clone();
-        let args = args.clone();
-        let cancel = cancel.clone();
-        let submitted = std::time::Instant::now();
-        // 闭包真实退出前，协调器继续占用该执行许可。
-        match tokio::task::spawn_blocking(move || {
-            if tool_execution_stopped(&cancel) {
-                return None;
+    }
+
+    async fn invoke_scheduled_observed(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: &Value,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tracker: Option<&RawResultBytes>,
+    ) -> Option<TimedToolResult> {
+        match name {
+            "read_file" => {
+                self.invoke_scheduled_file_read(ctx, args, cancel, tracker, true)
+                    .await
             }
-            let started = std::time::Instant::now();
-            let result = check_tool_permission(config.as_ref(), &ctx, "read_file")
-                .and_then(|()| fs_tools::read_file(&args, &sandbox_from_config(config.as_ref())));
-            Some(TimedToolResult {
-                result,
-                started,
-                elapsed: started.elapsed(),
-            })
-        })
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => Some(TimedToolResult {
-                result: Err(format!("读取文件失败: {error}")),
-                started: submitted,
-                elapsed: submitted.elapsed(),
-            }),
+            "get_directory_contents" => {
+                if tool_execution_stopped(cancel) {
+                    return None;
+                }
+                let started = std::time::Instant::now();
+                let result =
+                    check_tool_permission(self.config.as_ref(), ctx, name).and_then(|()| {
+                        fs_tools::get_directory_contents_with_evidence(args, &self.sandbox(), true)
+                    });
+                Some(timed_fs_result(result, started, tracker))
+            }
+            _ => {
+                self.invoke_scheduled(ctx, name, args, cancel, tracker)
+                    .await
+            }
         }
     }
 
@@ -545,14 +608,76 @@ mod tests {
             let ctx = ToolContext::owner_desktop();
             let args = json!({"file_path": "queued.txt"});
             let (stop, cancel) = tokio::sync::watch::channel(false);
-            let invocation = set.invoke_scheduled(&ctx, "read_file", &args, &cancel);
+            let tracker = RawResultBytes::default();
+            let invocation =
+                set.invoke_scheduled(&ctx, "read_file", &args, &cancel, Some(&tracker));
             tokio::pin!(invocation);
             assert!(futures_util::poll!(&mut invocation).is_pending());
             stop.send(true).unwrap();
             release.send(()).unwrap();
             assert!(invocation.await.is_none());
+            assert_eq!(tracker.peak(), 0);
             occupied.await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn observed_execution_preserves_content_permissions_and_raw_byte_accounting() {
+        let root = std::env::temp_dir().join(format!("avalon-observed-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.txt");
+        std::fs::write(&path, "中文").unwrap();
+        let mut config = crate::config::default_config();
+        config.tools.workspace_roots = Some(vec![root.to_string_lossy().into_owned()]);
+        config.tools.non_owner_allowlist =
+            vec!["read_file".into(), "get_directory_contents".into()];
+        let set = ToolSet::new().with_config(ConfigStore::from_config(config));
+        let owner = ToolContext::owner_desktop();
+        let guest = ToolContext {
+            is_owner: false,
+            ..owner.clone()
+        };
+        let (_stop, cancel) = tokio::sync::watch::channel(false);
+
+        for (tool, args) in [
+            ("read_file", json!({"file_path": path})),
+            ("get_directory_contents", json!({"directory_path": root})),
+        ] {
+            let legacy = set
+                .invoke_scheduled(&owner, tool, &args, &cancel, None)
+                .await
+                .unwrap();
+            let tracker = RawResultBytes::default();
+            let observed = set
+                .invoke_scheduled_observed(&owner, tool, &args, &cancel, Some(&tracker))
+                .await
+                .unwrap();
+            assert!(legacy.projection_evidence.is_none());
+            assert_eq!(observed.result, legacy.result);
+            match (tool, observed.projection_evidence) {
+                ("read_file", Some(ToolProjectionEvidence::File(_))) => {}
+                (
+                    "get_directory_contents",
+                    Some(ToolProjectionEvidence::Directory {
+                        directories: 0,
+                        files: 1,
+                    }),
+                ) => {}
+                (name, evidence) => panic!("wrong evidence for {name}: {evidence:?}"),
+            }
+            assert_eq!(tracker.peak(), observed.result.unwrap().len());
+
+            let tracker = RawResultBytes::default();
+            let denied = set
+                .invoke_scheduled_observed(&guest, tool, &args, &cancel, Some(&tracker))
+                .await
+                .unwrap();
+            let error = denied.result.unwrap_err();
+            assert!(error.starts_with("权限不足"));
+            assert!(denied.projection_evidence.is_none());
+            assert_eq!(tracker.peak(), error.len());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn tool_names(set: &ToolSet, ctx: &ToolContext) -> Vec<String> {

@@ -80,6 +80,24 @@ fn artifact_path(root: &Path, session_id: &str, artifact_id: &str) -> Result<Pat
     Ok(session_dir(root, session_id)?.join(format!("{artifact_id}.txt")))
 }
 
+/// 检查引用对应预期位置的普通文件，且文件字节数匹配。
+pub(super) fn is_available(root: &Path, session_id: &str, artifact: &ArtifactRef) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    let Ok(expected) = artifact_path(&root, session_id, &artifact.id) else {
+        return false;
+    };
+    let Ok(resolved) = expected.canonicalize() else {
+        return false;
+    };
+    // 不接受 artifacts 目录、会话目录或文件被链接重定向。
+    resolved == expected
+        && resolved
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == artifact.bytes as u64)
+}
+
 /// 写入全文 artifact（同一 id 覆盖），返回引用信息
 pub fn write(
     root: &Path,
@@ -242,6 +260,44 @@ mod tests {
         let root = temp_root("scope");
         write(&root, "session_a", "call_1", "内容").unwrap();
         assert!(read(&root, "session_b", "call_1", 0, 10).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn availability_checks_path_and_size_without_reading_content() {
+        let root = temp_root("available");
+        let mut reference = write(&root, "session_a", "call_1", "内容").unwrap();
+        assert!(is_available(&root, "session_a", &reference));
+        assert!(!is_available(&root, "session_b", &reference));
+        assert!(!is_available(&root, "../session_a", &reference));
+
+        let path = artifact_path(&root, "session_a", &reference.id).unwrap();
+        std::fs::write(&path, [0xff; 6]).unwrap();
+        assert!(is_available(&root, "session_a", &reference));
+        std::fs::write(&path, "短").unwrap();
+        assert!(!is_available(&root, "session_a", &reference));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_available(&root, "session_a", &reference));
+        std::fs::create_dir(&path).unwrap();
+        reference.bytes = path.metadata().unwrap().len() as usize;
+        assert!(!is_available(&root, "session_a", &reference));
+
+        reference.id = "../call_1".to_string();
+        assert!(!is_available(&root, "session_a", &reference));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn availability_rejects_a_redirected_session_directory() {
+        let root = temp_root("redirect");
+        let reference = write(&root, "session_a", "call_1", "内容").unwrap();
+        std::os::unix::fs::symlink(
+            session_dir(&root, "session_a").unwrap(),
+            session_dir(&root, "session_b").unwrap(),
+        )
+        .unwrap();
+        assert!(!is_available(&root, "session_b", &reference));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -136,9 +136,9 @@ pub fn message_time_range(messages: &[Message]) -> Option<String> {
 
 fn message_time(message: &Message) -> &str {
     match message {
-        Message::User { time, .. } | Message::Assistant { time, .. } | Message::Tool { time, .. } => {
-            time
-        }
+        Message::User { time, .. }
+        | Message::Assistant { time, .. }
+        | Message::Tool { time, .. } => time,
     }
 }
 
@@ -213,6 +213,7 @@ mod tests {
                     chars: 12_000,
                     bytes: 36_000,
                 }),
+                model_projection: Some("模型投影".to_string()),
                 origin: None,
             },
         ];
@@ -225,6 +226,7 @@ mod tests {
         assert!(text.contains("[#3 · tool result call_1 · read_file · 成功"));
         assert!(text.contains("文件内容"));
         assert!(text.contains("[完整结果: artifact:call_1（12000 字符）]"));
+        assert!(!text.contains("模型投影"));
         assert!(!text.contains("内部思考"));
         assert!(!text.contains("token_usage"));
     }
@@ -240,6 +242,7 @@ mod tests {
             status: None,
             content: "字".repeat(COMPRESS_TOOL_PREVIEW_CHARS + 10),
             artifact: None,
+            model_projection: None,
             origin: None,
         }];
         let text = build_transcript(&messages);

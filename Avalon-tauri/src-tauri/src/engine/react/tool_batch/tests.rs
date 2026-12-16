@@ -100,6 +100,8 @@ async fn parallel_reads_fill_slots_in_order_and_respect_write_barriers() {
         2,
         &mut failures,
         &cancel,
+        None,
+        crate::engine::react::first_result::Intent::Preserve,
         &mut on_event,
         |_, raw| (raw.into(), None),
     );
@@ -142,6 +144,7 @@ async fn stop_waits_for_started_tools_and_cancels_the_rest() {
     let calls: Vec<_> = (0..4).map(|i| call(i, "read_file", false)).collect();
     let (stop, cancel) = watch::channel(false);
     let mut failures = ToolFailureCounts::new();
+    let mut observed = ToolBatchExecution::default();
     let mut on_event = |_| {};
     let run = execute(
         &tools,
@@ -151,6 +154,8 @@ async fn stop_waits_for_started_tools_and_cancels_the_rest() {
         2,
         &mut failures,
         &cancel,
+        Some(&mut observed),
+        crate::engine::react::first_result::Intent::Preserve,
         &mut on_event,
         |_, raw| (raw.into(), None),
     );
@@ -164,6 +169,14 @@ async fn stop_waits_for_started_tools_and_cancels_the_rest() {
         tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) })
             .await
             .unwrap();
+    assert_eq!(
+        (
+            observed.executed_calls,
+            observed.cancelled_calls,
+            observed.blocked_calls
+        ),
+        (2, 2, 0)
+    );
     assert_eq!(&*tools.starts.lock().unwrap(), &[0, 1]);
     assert!(failures.is_empty());
     assert_eq!(
@@ -194,6 +207,8 @@ async fn stopped_side_effect_with_an_error_preserves_its_diagnostic() {
         4,
         &mut failures,
         &cancel,
+        None,
+        crate::engine::react::first_result::Intent::Preserve,
         &mut on_event,
         |_, raw| (raw.into(), None),
     );
@@ -225,6 +240,7 @@ async fn repeated_arguments_cannot_race_past_the_failure_limit() {
         .collect::<Vec<_>>();
     let (_stop, cancel) = watch::channel(false);
     let mut failures = ToolFailureCounts::new();
+    let mut observed = ToolBatchExecution::default();
     let results = execute(
         &tools,
         &ctx,
@@ -233,11 +249,21 @@ async fn repeated_arguments_cannot_race_past_the_failure_limit() {
         4,
         &mut failures,
         &cancel,
+        Some(&mut observed),
+        crate::engine::react::first_result::Intent::Preserve,
         &mut |_| {},
         |_, raw| (raw.into(), None),
     )
     .await;
     assert!(results[4].content.starts_with(TOOL_RETRY_BLOCKED));
+    assert_eq!(
+        (
+            observed.executed_calls,
+            observed.cancelled_calls,
+            observed.blocked_calls
+        ),
+        (6, 0, 1)
+    );
     assert_eq!(results[4].status, ToolExecutionStatus::Failed);
     assert_eq!(results[5].status, ToolExecutionStatus::Blocked);
     assert_eq!(results[6].status, ToolExecutionStatus::Success);
@@ -266,6 +292,8 @@ async fn compares_a_fixed_latency_batch_at_serial_and_file_limits() {
             limit,
             &mut ToolFailureCounts::new(),
             &cancel,
+            None,
+            crate::engine::react::first_result::Intent::Preserve,
             &mut |_| {},
             |_, raw| (raw.into(), None),
         )
@@ -289,4 +317,47 @@ fn tool_ids_are_unique_across_batches() {
     assert!(validate_calls(&[call(0, "read_file", false)], &mut ids).is_ok());
     assert!(validate_calls(&[call(0, "read_file", false)], &mut ids).is_err());
     assert!(validate_calls(&[call(1, "", false)], &mut ids).is_err());
+}
+
+#[tokio::test]
+async fn candidate_duplicates_respect_write_boundaries_even_when_execution_is_serial() {
+    let ctx = ToolContext::from_origin(&MessageOrigin::desktop_owner());
+    let mut calls = [
+        call(0, "read_file", false),
+        call(1, "read_file", false),
+        call(2, "write_file", false),
+        call(3, "read_file", false),
+    ];
+    calls[1].arguments = serde_json::from_str(r#"{"fail":false,"index":0}"#).unwrap();
+    calls[3].arguments = calls[0].arguments.clone();
+    let (_stop, cancel) = watch::channel(false);
+    for (limit, offered, expected) in [(1, true, 1), (4, true, 1), (4, false, 0)] {
+        let tools = TestTools::new(4, 3);
+        let schema = if offered {
+            tools.get_tools_schema(&ctx)
+        } else {
+            vec![]
+        };
+        let mut observed = ToolBatchExecution::default();
+        let results = execute(
+            &tools,
+            &ctx,
+            &schema,
+            &calls,
+            limit,
+            &mut ToolFailureCounts::new(),
+            &cancel,
+            Some(&mut observed),
+            crate::engine::react::first_result::Intent::Preserve,
+            &mut |_| {},
+            |_, raw| (raw.into(), None),
+        )
+        .await;
+        assert_eq!(observed.candidate_duplicates, expected);
+        assert_eq!(observed.logical_calls, 4);
+        assert_eq!(observed.executed_calls, 4);
+        assert_eq!(results[3].content, "结果 0");
+        assert_eq!(*tools.starts.lock().unwrap(), [0, 0, 2, 0]);
+        assert_eq!(observed.peak_raw_result_bytes, "结果 0".len());
+    }
 }

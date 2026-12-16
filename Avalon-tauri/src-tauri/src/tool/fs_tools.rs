@@ -9,18 +9,21 @@
 
 #![allow(dead_code)] // tool 模块供未来 engine 引用，当前无调用方，接入后移除
 
+use std::fs::File;
 use std::io::Read;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::future;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 use super::sandbox::Sandbox;
+use super::ToolProjectionEvidence;
 
 /// 读文件上限：5MB，超限截断（防大文件塞爆上下文）
 const MAX_READ: usize = 5 * 1024 * 1024;
@@ -52,31 +55,64 @@ fn resolve_arg(args: &Value, key: &str, sb: &Sandbox) -> Result<PathBuf, String>
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileSnapshot {
+    resolved_path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+    sha256: [u8; 32],
+}
+
+fn file_stamp(file: &File) -> Option<(u64, SystemTime)> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
 /// 读取指定文件内容（UTF-8 文本），超 5MB 截断
 pub fn read_file(args: &Value, sb: &Sandbox) -> Result<String, String> {
+    read_file_with_evidence(args, sb, false).map(|(content, _)| content)
+}
+
+pub(super) fn read_file_with_evidence(
+    args: &Value,
+    sb: &Sandbox,
+    observe: bool,
+) -> Result<(String, Option<ToolProjectionEvidence>), String> {
     let file_path = resolve_arg(args, "file_path", sb)?;
-    let file = std::fs::File::open(&file_path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let file = File::open(&file_path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let before = if observe { file_stamp(&file) } else { None };
 
     // 多读 1 字节判断是否超限
     let mut buf = Vec::new();
-    file.take((MAX_READ + 1) as u64)
+    (&file)
+        .take((MAX_READ + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("读取文件失败: {e}"))?;
     let truncated = buf.len() > MAX_READ;
+    let stable = before
+        .filter(|&(len, _)| !truncated && len == buf.len() as u64 && file_stamp(&file) == before);
     if truncated {
         buf.truncate(MAX_READ);
     }
 
-    match String::from_utf8(buf) {
-        Ok(content) => {
-            if truncated {
-                Ok(format!("{content}\n...[文件过大，已截断前 5MB]"))
-            } else {
-                Ok(content)
-            }
-        }
-        Err(_) => Err("读取文件失败: 文件不是有效的 UTF-8 文本（可能是二进制文件）".to_string()),
+    let content = String::from_utf8(buf)
+        .map_err(|_| "读取文件失败: 文件不是有效的 UTF-8 文本（可能是二进制文件）".to_string())?;
+    if truncated {
+        return Ok((format!("{content}\n...[文件过大，已截断前 5MB]"), None));
     }
+
+    let evidence = stable.map(|(len, modified)| {
+        ToolProjectionEvidence::File(FileSnapshot {
+            resolved_path: file_path,
+            len,
+            modified,
+            sha256: Sha256::digest(content.as_bytes()).into(),
+        })
+    });
+    Ok((content, evidence))
 }
 
 /// 创建或覆盖写入文件，自动创建父目录
@@ -120,27 +156,44 @@ pub fn delete_file(args: &Value, sb: &Sandbox) -> String {
 
 /// 获取目录下文件与子目录，目录在前文件在后、各自按名排序
 pub fn get_directory_contents(args: &Value, sb: &Sandbox) -> String {
-    let dir_path = match resolve_arg(args, "directory_path", sb) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
+    get_directory_contents_with_evidence(args, sb, false)
+        .map(|(content, _)| content)
+        .unwrap_or_else(|error| error)
+}
 
-    let entries = match std::fs::read_dir(&dir_path) {
-        Ok(e) => e,
-        Err(e) => return format!("获取目录内容失败: {e}"),
-    };
+pub(super) fn get_directory_contents_with_evidence(
+    args: &Value,
+    sb: &Sandbox,
+    observe: bool,
+) -> Result<(String, Option<ToolProjectionEvidence>), String> {
+    let dir_path = resolve_arg(args, "directory_path", sb)?;
+    let entries = std::fs::read_dir(&dir_path).map_err(|e| format!("获取目录内容失败: {e}"))?;
 
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for entry in entries.flatten() {
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         match entry.file_type() {
             Ok(ft) if ft.is_dir() => dirs.push(name),
-            _ => files.push(name),
+            Ok(_) => files.push(name),
+            Err(_) => {
+                complete = false;
+                files.push(name);
+            }
         }
     }
     dirs.sort();
     files.sort();
+
+    let evidence = (observe && complete).then_some(ToolProjectionEvidence::Directory {
+        directories: dirs.len(),
+        files: files.len(),
+    });
 
     let mut out = String::new();
     for d in &dirs {
@@ -150,11 +203,12 @@ pub fn get_directory_contents(args: &Value, sb: &Sandbox) -> String {
         out.push_str(&format!("[F] {f}\n"));
     }
 
-    if out.is_empty() {
+    let content = if out.is_empty() {
         "目录为空".to_string()
     } else {
         out.trim_end().to_string()
-    }
+    };
+    Ok((content, evidence))
 }
 
 /// 在终端执行白名单内的命令，返回 stdout+stderr，超时 30s 终止。
@@ -360,6 +414,106 @@ mod tests {
         assert!(out.contains("写入成功"), "实际: {out}");
         assert_eq!(read_file(&json!({"file_path": p}), &sb).unwrap(), content);
         assert!(delete_file(&json!({"file_path": p}), &sb).contains("已删除"));
+    }
+
+    #[test]
+    fn file_evidence_records_resolved_path_metadata_and_full_digest() {
+        let root = workspace("snapshot");
+        let path = root.join("sample.txt");
+        let alias = root.join("./sample.txt");
+        let other = root.join("other.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        std::fs::write(&other, b"abc").unwrap();
+        let sb = sb("snapshot");
+        let observe = |path: &std::path::Path| {
+            read_file_with_evidence(&json!({"file_path": path}), &sb, true).unwrap()
+        };
+        let (content, Some(ToolProjectionEvidence::File(snapshot))) = observe(&path) else {
+            panic!("complete text read must have a snapshot");
+        };
+        assert_eq!(content, "abc");
+        assert_eq!(
+            snapshot.resolved_path,
+            std::fs::canonicalize(&path).unwrap()
+        );
+        assert_eq!(snapshot.len, 3);
+        assert_eq!(
+            snapshot.modified,
+            std::fs::metadata(&path).unwrap().modified().unwrap()
+        );
+        assert_eq!(
+            hex::encode(snapshot.sha256),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut snapshots = std::collections::HashSet::from([snapshot]);
+        for (path, expected_new) in [(&alias, false), (&other, true)] {
+            let (_, Some(ToolProjectionEvidence::File(snapshot))) = observe(path) else {
+                panic!("complete text read must have a snapshot");
+            };
+            assert_eq!(snapshots.insert(snapshot), expected_new);
+        }
+    }
+
+    #[test]
+    fn missing_invalid_or_truncated_files_have_no_candidate() {
+        let path = workspace("snapshot_limit").join("sample.txt");
+        let args = json!({"file_path": path});
+        let sb = sb("snapshot_limit");
+        let _ = std::fs::remove_file(&path);
+        assert!(read_file_with_evidence(&args, &sb, true).is_err());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_file_with_evidence(&args, &sb, true).is_err());
+        let bytes = vec![b'x'; MAX_READ + 1];
+        std::fs::write(&path, &bytes[..MAX_READ]).unwrap();
+        assert!(read_file_with_evidence(&args, &sb, true)
+            .unwrap()
+            .1
+            .is_some());
+        std::fs::write(&path, &bytes).unwrap();
+        let (content, evidence) = read_file_with_evidence(&args, &sb, true).unwrap();
+        assert!(evidence.is_none());
+        assert_eq!(content, read_file(&args, &sb).unwrap());
+        assert_eq!(&content[MAX_READ..], "\n...[文件过大，已截断前 5MB]");
+    }
+
+    #[test]
+    fn directory_evidence_counts_entries_in_the_legacy_lists() {
+        let root = workspace("directory_evidence");
+        let dirs = [root.join("z-dir"), root.join("a-dir")];
+        let files = [root.join("z-file"), root.join("a-file")];
+        for path in &dirs {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for path in &files {
+            std::fs::write(path, "").unwrap();
+        }
+        let sb = sb("directory_evidence");
+        let args = json!({"directory_path": root});
+        let (content, evidence) = get_directory_contents_with_evidence(&args, &sb, true).unwrap();
+        assert_eq!(content, "[D] a-dir\n[D] z-dir\n[F] a-file\n[F] z-file");
+        assert_eq!(content, get_directory_contents(&args, &sb));
+        assert_eq!(
+            evidence,
+            Some(ToolProjectionEvidence::Directory {
+                directories: 2,
+                files: 2
+            })
+        );
+        let empty = json!({"directory_path": dirs[0]});
+        let (content, evidence) = get_directory_contents_with_evidence(&empty, &sb, true).unwrap();
+        assert_eq!(content, "目录为空");
+        assert_eq!(
+            evidence,
+            Some(ToolProjectionEvidence::Directory {
+                directories: 0,
+                files: 0
+            })
+        );
+        let not_a_directory = json!({"directory_path": files[0]});
+        assert_eq!(
+            get_directory_contents_with_evidence(&not_a_directory, &sb, true).unwrap_err(),
+            get_directory_contents(&not_a_directory, &sb),
+        );
     }
 
     #[test]

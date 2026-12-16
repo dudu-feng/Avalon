@@ -109,6 +109,7 @@ pub fn tool_entry(
         status: None,
         content: content.to_string(),
         artifact,
+        model_projection: None,
         origin: Some(origin.clone()),
     }
 }

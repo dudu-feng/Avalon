@@ -6,8 +6,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::llm::ToolCall;
-use crate::session::ArtifactRef;
-use crate::tool::{tool_execution_stopped, ToolContext, ToolRegistry};
+use crate::session::{tool_context::ToolBatchExecution, ArtifactRef};
+use crate::tool::{
+    tool_execution_stopped, RawResultBytes, ToolContext, ToolProjectionEvidence, ToolRegistry,
+};
 
 use super::{tool_offered, EngineEvent, ToolExecutionStatus};
 
@@ -22,6 +24,7 @@ pub(super) struct PreparedTool {
     pub content: String,
     pub artifact: Option<ArtifactRef>,
     pub status: ToolExecutionStatus,
+    pub evidence: Option<ToolProjectionEvidence>,
 }
 
 pub(super) fn validate_calls(calls: &[ToolCall], ids: &mut HashSet<String>) -> anyhow::Result<()> {
@@ -56,6 +59,34 @@ fn register_failure(failures: &mut ToolFailureCounts, key: FailureKey, error: St
     }
 }
 
+fn candidate_duplicates(
+    calls: &[ToolCall],
+    parallel_read: impl Fn(&ToolCall) -> bool,
+    mut collect: Option<&mut [bool]>,
+) -> usize {
+    let mut seen = HashMap::new();
+    let mut duplicates = 0;
+    for (index, call) in calls.iter().enumerate() {
+        if !parallel_read(call) {
+            seen.clear();
+            continue;
+        }
+        match seen.entry(&call.arguments) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(index);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                duplicates += 1;
+                if let Some(collect) = collect.as_deref_mut() {
+                    collect[*slot.get()] = true;
+                    collect[index] = true;
+                }
+            }
+        }
+    }
+    duplicates
+}
+
 /// 分组以顺序调用和重复失败键为屏障。每个在途 future 占一个许可。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
@@ -66,13 +97,26 @@ pub(super) async fn execute(
     limit: usize,
     failures: &mut ToolFailureCounts,
     cancel: &watch::Receiver<bool>,
+    mut observation: Option<&mut ToolBatchExecution>,
+    projection_intent: super::first_result::Intent,
     on_event: &mut (impl FnMut(EngineEvent) + Send),
     mut prepare: impl FnMut(usize, &str) -> (String, Option<ArtifactRef>) + Send,
 ) -> Vec<PreparedTool> {
     let queued = Instant::now();
     let mut results: Vec<_> = std::iter::repeat_with(|| None).take(calls.len()).collect();
-    let parallel_read =
-        |call: &ToolCall| call.name == "read_file" && tool_offered(schema, &call.name);
+    let read_offered = (limit > 1 || observation.is_some()) && tool_offered(schema, "read_file");
+    let parallel_read = |call: &ToolCall| read_offered && call.name == "read_file";
+    let mut collect_files = (projection_intent != super::first_result::Intent::Preserve)
+        .then(|| vec![false; calls.len()]);
+    let observe_directory = projection_intent == super::first_result::Intent::DirectoryOverview
+        && tool_offered(schema, "get_directory_contents");
+    let raw_bytes = observation.as_mut().map(|obs| {
+        obs.logical_calls = calls.len();
+        obs.candidate_duplicates =
+            candidate_duplicates(calls, parallel_read, collect_files.as_deref_mut());
+        RawResultBytes::default()
+    });
+    let tracker = raw_bytes.as_ref();
     let mut next = 0;
     while next < calls.len() {
         let mut end = next + 1;
@@ -100,13 +144,25 @@ pub(super) async fn execute(
                 });
                 let key = failure_key(call);
                 let is_blocked = blocked(failures, &key);
+                let collect = collect_files.as_ref().is_some_and(|files| files[index])
+                    || (observe_directory && call.name == "get_directory_contents");
                 pending.push(async move {
                     let stopped = tool_execution_stopped(cancel);
                     let outcome = if stopped || is_blocked {
                         None
+                    } else if collect {
+                        tools
+                            .invoke_scheduled_observed(
+                                ctx,
+                                &call.name,
+                                &call.arguments,
+                                cancel,
+                                tracker,
+                            )
+                            .await
                     } else {
                         tools
-                            .invoke_scheduled(ctx, &call.name, &call.arguments, cancel)
+                            .invoke_scheduled(ctx, &call.name, &call.arguments, cancel, tracker)
                             .await
                     };
                     (index, key, !stopped && is_blocked, outcome)
@@ -117,11 +173,17 @@ pub(super) async fn execute(
                 break;
             };
             let call = &calls[index];
+            let mut retained_raw = None;
+            let mut evidence = None;
             let (status, raw, queue, duration) = match outcome {
                 Some(outcome) => {
+                    retained_raw = outcome.raw_bytes;
                     let queue = outcome.started.saturating_duration_since(queued);
                     let (status, raw) = match outcome.result {
-                        Ok(content) => (ToolExecutionStatus::Success, content),
+                        Ok(content) => {
+                            evidence = outcome.projection_evidence;
+                            (ToolExecutionStatus::Success, content)
+                        }
                         Err(error) => {
                             let error = register_failure(failures, key, error);
                             if tool_execution_stopped(cancel) && may_have_side_effect(&call.name) {
@@ -150,6 +212,13 @@ pub(super) async fn execute(
                 ),
             };
             let (content, artifact) = prepare(index, &raw);
+            drop(raw);
+            drop(retained_raw);
+            if let Some(obs) = observation.as_mut() {
+                obs.executed_calls += usize::from(duration.is_some());
+                obs.blocked_calls += usize::from(status == ToolExecutionStatus::Blocked);
+                obs.cancelled_calls += usize::from(status == ToolExecutionStatus::Cancelled);
+            }
             on_event(EngineEvent::ToolResult {
                 id: call.id.clone(),
                 tool_name: call.name.clone(),
@@ -163,8 +232,12 @@ pub(super) async fn execute(
                 content,
                 artifact,
                 status,
+                evidence,
             });
         }
+    }
+    if let (Some(obs), Some(tracker)) = (observation, tracker) {
+        obs.peak_raw_result_bytes = tracker.peak();
     }
     results
         .into_iter()

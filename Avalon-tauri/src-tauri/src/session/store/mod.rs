@@ -29,8 +29,8 @@ use crate::vector::{RebuildProgress, RebuildStats, VectorStore};
 
 use super::context::ContextBudget;
 use super::types::*;
-use super::{artifact, ArtifactRead};
 use super::SessionStore;
+use super::{artifact, ArtifactRead};
 
 use files::ensure_safe_session_id;
 
@@ -155,7 +155,6 @@ impl FileSessionStore {
         out.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(out)
     }
-
 }
 
 #[async_trait]
@@ -398,6 +397,10 @@ impl SessionStore for FileSessionStore {
         artifact::write(&self.session_path(), session_id, artifact_id, content)
     }
 
+    fn tool_artifact_available(&self, session_id: &str, artifact: &ArtifactRef) -> bool {
+        artifact::is_available(&self.session_path(), session_id, artifact)
+    }
+
     fn read_tool_artifact(
         &self,
         artifact_id: &str,
@@ -443,10 +446,9 @@ impl SessionStore for FileSessionStore {
                             continue;
                         }
                         if let Ok(content) = std::fs::read_to_string(&path) {
-                            if let Ok(chunk) =
-                                serde_json::from_str::<crate::session::types::CompressedChunk>(
-                                    &content,
-                                )
+                            if let Ok(chunk) = serde_json::from_str::<
+                                crate::session::types::CompressedChunk,
+                            >(&content)
                             {
                                 ids.push(format!("{id}_chunk_{}", chunk.chunk));
                             }

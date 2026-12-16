@@ -90,6 +90,10 @@ pub trait SessionStore: Send + Sync {
         artifact_id: &str,
         content: &str,
     ) -> Result<ArtifactRef>;
+    /// 检查指定会话的 artifact 是否位于预期路径且字节数匹配，不读正文。
+    fn tool_artifact_available(&self, _session_id: &str, _artifact: &ArtifactRef) -> bool {
+        false
+    }
     /// 读取当前会话的工具结果 artifact（只允许当前会话，防止跨会话读取）
     fn read_tool_artifact(
         &self,
