@@ -9,15 +9,15 @@ use crate::config::{SessionMemoryConfig, ToolContextMode};
 use crate::llm::TokenUsage;
 
 #[derive(Debug, Serialize)]
-struct Watermarks {
+pub(crate) struct Watermarks {
     input: usize,
-    high: usize,
-    low: usize,
+    pub(crate) high: usize,
+    pub(crate) low: usize,
     emergency: usize,
 }
 
 impl Watermarks {
-    fn new(input: usize, cfg: &SessionMemoryConfig) -> Self {
+    pub(crate) fn new(input: usize, cfg: &SessionMemoryConfig) -> Self {
         let fraction =
             |n: usize, ratio: f64| ((n as f64 * ratio.clamp(0.0, 1.0)) as usize).max(1).min(n);
         let high =

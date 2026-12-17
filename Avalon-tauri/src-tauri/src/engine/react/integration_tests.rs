@@ -17,6 +17,7 @@ struct Fixture {
     llm: LlmState,
     prompt: PromptAssembler,
     session: Arc<FileSessionStore>,
+    history_projection: Mutex<history_projection::HistoryProjection>,
     usage: Arc<UsageStore>,
     vision: VisionService,
     contacts: ContactStore,
@@ -67,6 +68,7 @@ impl Fixture {
             llm,
             prompt: PromptAssembler::new(soul),
             session: Arc::new(session),
+            history_projection: Mutex::default(),
             usage,
             vision,
             contacts,
@@ -91,6 +93,7 @@ impl Fixture {
             &self.usage,
             &self.vision,
             &self.contacts,
+            &self.history_projection,
             cancel,
             &mut on_event,
         )
@@ -578,4 +581,174 @@ async fn verified_file_duplicate_preserves_preview_and_replays_until_artifact_is
                 .unwrap();
         assert_eq!(result.unwrap(), RunOutcome::Completed);
     }
+}
+
+#[tokio::test]
+async fn p22_pressure_freezes_only_old_tool_bodies_across_requests() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.models[0].context_window = Some(20_000);
+        cfg.models[0].max_output_tokens = Some(512);
+        cfg.session_memory.safety_margin_ratio = 0.0;
+        cfg.session_memory.compress_threshold = 0;
+        cfg.session_memory.compress_trigger_ratio = 1.0;
+        cfg.session_memory.tool_context_mode = ToolContextMode::Auto;
+        cfg.tools.workspace_roots = Some(vec![cfg.paths.data_root.display().to_string()]);
+    });
+    let original = "旧文件内容".repeat(500);
+    let mut history = Vec::new();
+    let session_id = fixture.session.get_current_session().unwrap().id;
+    for index in 0..9 {
+        let mut origin = MessageOrigin::desktop_owner();
+        origin.run_id = Some(format!("old_run_{index}"));
+        let call = crate::llm::ToolCall {
+            id: "old_call".into(),
+            name: "read_file".into(),
+            arguments: json!({"file_path": format!("archive_{index}.txt")}),
+        };
+        let id = format!("archive_ref_{index}");
+        let reference = fixture
+            .session
+            .write_tool_artifact(&session_id, &id, &original)
+            .unwrap();
+        let preview = build_preview(&id, &original).unwrap();
+        let mut tool = history::tool_entry(
+            &call.id,
+            &call.name,
+            call.arguments.clone(),
+            true,
+            &preview,
+            Some(reference),
+            &origin,
+        );
+        if let Message::Tool { status, .. } = &mut tool {
+            *status = Some(ToolExecutionStatus::Success);
+        }
+        let response = |message: &str, tool_calls| ChatResult {
+            message: message.into(),
+            thought: String::new(),
+            tool_calls,
+            usage: Default::default(),
+            model: String::new(),
+        };
+        history.extend([
+            history::user_entry("检查文件", Some(origin.clone()), ""),
+            history::assistant_entry(&response("", vec![call]), &origin),
+            tool,
+            history::assistant_entry(&response("检查完成", Vec::new()), &origin),
+        ]);
+    }
+    fixture.session.update_current_session(&history).unwrap();
+    let tools = crate::tool::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_session(fixture.session.clone());
+    let live = fixture.root.join("live.txt");
+    std::fs::write(&live, "本轮内容").unwrap();
+    let (_stop, mut cancel) = watch::channel(false);
+    let old_results = |request: &Value| -> Vec<Value> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["tool_call_id"] == "old_call")
+            .cloned()
+            .collect()
+    };
+    let mut frozen = Vec::new();
+    let mut saved = 0;
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, first) = read_request(&provider).await;
+        frozen = old_results(&first);
+        assert_eq!(frozen.len(), 9);
+        assert!(frozen[..6].iter().any(|message| message["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("历史读取成功")));
+        assert!(frozen[6..].iter().all(|message| message["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("旧文件内容")));
+        let baseline_results: Vec<_> = build_history_messages(&fixture.on_disk())
+            .into_iter()
+            .filter(|message| message["tool_call_id"] == "old_call")
+            .collect();
+        saved = estimate_messages_tokens(&baseline_results) - estimate_messages_tokens(&frozen);
+        respond_sse(
+            stream,
+            json!({"tool_calls": [{"index": 0, "id": "live", "type": "function", "function": {
+                "name": "read_file", "arguments": json!({"file_path": live}).to_string()
+            }}]}),
+            "tool_calls",
+        )
+        .await;
+        let (stream, second) = read_request(&provider).await;
+        let first = first["messages"].as_array().unwrap();
+        let second = second["messages"].as_array().unwrap();
+        assert_eq!(&second[..first.len()], first);
+        assert_eq!(second.last().unwrap()["content"], "本轮内容");
+        respond_sse(stream, json!({"content": "ok"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    assert!(saved > 1_000);
+    println!("P2.2 历史工具结果估算节省：{saved} token");
+    assert_eq!(
+        fixture
+            .session
+            .read_tool_artifact("archive_ref_5", 0, 20_000)
+            .unwrap()
+            .content,
+        original
+    );
+    let disk = fixture.on_disk();
+    assert!(disk.messages[..history.len()]
+        .iter()
+        .zip(&history)
+        .all(|(a, b)| serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()));
+
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(old_results(&request), frozen);
+        respond_sse(stream, json!({"content": "ok"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+
+    std::fs::remove_file(
+        fixture
+            .config
+            .get()
+            .session_path()
+            .join("artifacts")
+            .join(&session_id)
+            .join("archive_ref_5.txt"),
+    )
+    .unwrap();
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, request) = read_request(&provider).await;
+        let restored = old_results(&request);
+        assert!(frozen[5]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("历史读取成功"));
+        let preview = restored[5]["content"].as_str().unwrap();
+        assert!(preview.starts_with("旧文件内容"));
+        assert!(!preview.contains("artifact:archive_ref_5"));
+        assert_eq!(&restored[..5], &frozen[..5]);
+        respond_sse(stream, json!({"content": "ok"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
 }

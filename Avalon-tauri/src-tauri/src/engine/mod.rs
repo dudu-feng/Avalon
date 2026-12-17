@@ -256,13 +256,14 @@ impl RunQueue {
     }
 }
 
-/// ReAct 编排引擎（字段全为共享/clone 类型，engine 本身无状态）
+/// ReAct 编排引擎与跨用户轮次的运行时状态。
 pub struct Engine {
     config: ConfigStore,
     llm: LlmState,
     prompt: Arc<PromptAssembler>,
     tools: Arc<dyn ToolRegistry>,
     session: Arc<dyn SessionStore>,
+    history_projection: Mutex<react::history_projection::HistoryProjection>,
     usage: Arc<UsageStore>,
     vision: Arc<VisionService>,
     /// 渠道通讯录。工具上下文靠它判断当前发言人是否主人
@@ -297,6 +298,7 @@ impl Engine {
             prompt,
             tools,
             session,
+            history_projection: Mutex::default(),
             usage,
             vision,
             contacts,
@@ -517,6 +519,7 @@ impl Engine {
             self.usage.as_ref(),
             self.vision.as_ref(),
             self.contacts.as_ref(),
+            &self.history_projection,
             &mut cancel,
             &mut emit,
         )

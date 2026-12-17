@@ -317,7 +317,7 @@ fn render_memory_block_keeping(data: &SessionData, keep: usize) -> String {
 /// 因此这里不再做轮组切分、预算选择或配对校验，只做字段投影；
 /// 模型需要更早的历史时，通过 list_session_history / read_session_history 查询原文。
 pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
-    render_history_messages(data, None)
+    render_history_messages(data, None, None)
 }
 
 /// 成功的工具结果带有 artifact 引用和投影时，由调用方决定是否使用投影。
@@ -325,16 +325,29 @@ pub fn build_history_messages_with_projection(
     data: &SessionData,
     mut choose: impl FnMut(&ArtifactRef) -> bool,
 ) -> Vec<Value> {
-    render_history_messages(data, Some(&mut choose))
+    render_history_messages(data, Some(&mut choose), None)
+}
+
+/// 记录工具结果在实际请求中的位置，跳过的空助手消息不会占用位置。
+pub(crate) fn build_indexed_history_messages(
+    data: &SessionData,
+    choose: &dyn Fn(&ArtifactRef) -> bool,
+    positions: &mut Vec<Option<usize>>,
+    offset: usize,
+) -> Vec<Value> {
+    positions.clear();
+    positions.resize(data.messages.len(), None);
+    render_history_messages(data, Some(&mut |artifact| choose(artifact)), Some((positions, offset)))
 }
 
 fn render_history_messages(
     data: &SessionData,
     mut choose: Option<&mut dyn FnMut(&ArtifactRef) -> bool>,
+    mut positions: Option<(&mut [Option<usize>], usize)>,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(data.messages.len());
 
-    for message in &data.messages {
+    for (stored, message) in data.messages.iter().enumerate() {
         match message {
             Message::User {
                 time,
@@ -408,6 +421,9 @@ fn render_history_messages(
                     }
                     _ => content,
                 };
+                if let Some((positions, offset)) = positions.as_mut() {
+                    positions[stored] = Some(*offset + out.len());
+                }
                 out.push(render_tool_message(tool_call_id, *success, body));
             }
         }

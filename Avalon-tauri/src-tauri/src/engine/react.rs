@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -22,10 +23,10 @@ use crate::prompt::PromptAssembler;
 use crate::session::artifact::{build_preview, safe_artifact_id};
 use crate::session::context::{
     apply_current_user_prefix, build_history_messages, build_history_messages_with_projection,
-    estimate_message_tokens, estimate_messages_tokens, estimate_tools_tokens,
+    build_indexed_history_messages, estimate_message_tokens, estimate_messages_tokens, estimate_tools_tokens,
     render_memory_block_with_budget, ContextBudget, MessageTokens,
 };
-use crate::session::tool_context::{ToolBatchExecution, ToolContextObserver};
+use crate::session::tool_context::{ToolBatchExecution, ToolContextObserver, Watermarks};
 use crate::session::{
     ArtifactRef, Message, MessageOrigin, MessageSource, SessionData, SessionStore, TrustLevel,
 };
@@ -41,6 +42,7 @@ use super::{until_stopped, RunContext, RunOutcome, UserInput};
 pub(crate) use crate::tool::tool_failed;
 
 mod first_result;
+pub(crate) mod history_projection;
 #[cfg(test)]
 mod integration_tests;
 mod tool_batch;
@@ -67,6 +69,7 @@ fn plan_request_context(
     context_chunks: usize,
     observe: bool,
     projection_available: Option<&dyn Fn(&ArtifactRef) -> bool>,
+    tool_positions: Option<&mut Vec<Option<usize>>>,
 ) -> Result<(Vec<Value>, MessageTokens, usize)> {
     let memory_block =
         render_memory_block_with_budget(session, context_chunks, budget.memory_tokens);
@@ -86,9 +89,12 @@ fn plan_request_context(
         return Err(context_budget_error(fixed_tokens, budget));
     }
 
-    let history = match projection_available {
-        Some(available) => build_history_messages_with_projection(session, available),
-        None => build_history_messages(session),
+    let history = match (projection_available, tool_positions) {
+        (Some(available), Some(positions)) => {
+            build_indexed_history_messages(session, available, positions, messages.len())
+        }
+        (Some(available), None) => build_history_messages_with_projection(session, available),
+        (None, _) => build_history_messages(session),
     };
     let mut base = MessageTokens {
         total: fixed_tokens,
@@ -119,6 +125,7 @@ fn plan_context(
         budget,
         context_chunks,
         false,
+        None,
         None,
     )
     .map(|(messages, _, _)| messages)
@@ -183,6 +190,7 @@ pub(crate) async fn run_loop<F>(
     usage: &UsageStore,
     vision: &VisionService,
     contacts: &ContactStore,
+    history_projection: &Mutex<history_projection::HistoryProjection>,
     cancel: &mut watch::Receiver<bool>,
     on_event: &mut F,
 ) -> Result<RunOutcome>
@@ -272,6 +280,8 @@ where
     let tool_tokens = estimate_tools_tokens(&tools_schema);
     let mut observer = ToolContextObserver::new(&cfg.session_memory, budget.input_budget);
     let history_fallbacks = Cell::new(0);
+    let mut tool_positions = Vec::new();
+    let watermarks = auto_projection.then(|| Watermarks::new(budget.input_budget, &cfg.session_memory));
     let started = observer.as_ref().map(|_| Instant::now());
     let (mut messages, mut base, user_tokens) = plan_request_context(
         &system_prompt,
@@ -286,15 +296,23 @@ where
             history_fallbacks.set(history_fallbacks.get() + usize::from(!available));
             available
         }),
+        auto_projection.then_some(&mut tool_positions),
     )?;
+    let mut first_request_anchor =
+        Some(anchor_tokens(&session_data, &model_name).saturating_add(user_tokens));
+    let mut pending_projection = watermarks.as_ref().map(|water| {
+        history_projection.lock().unwrap().project(
+            &session_data, &origin, input.for_history, &mut messages, &tool_positions,
+            &mut base, budget, water, first_request_anchor,
+            |artifact| session.tool_artifact_available(&session_data.id, artifact),
+        )
+    });
     let mut base_len = messages.len();
     let mut current = MessageTokens::default();
     if let (Some(obs), Some(started)) = (&mut observer, started) {
         obs.base_estimated(base_len, started, false);
         obs.history_projection_fallbacks(history_fallbacks.replace(0));
     }
-    let mut first_request_anchor =
-        Some(anchor_tokens(&session_data, &model_name).saturating_add(user_tokens));
     let mut tried_history_compression = false;
     let mut budget_error = None;
 
@@ -366,10 +384,19 @@ where
                                 .set(history_fallbacks.get() + usize::from(!available));
                             available
                         }),
+                        auto_projection.then_some(&mut tool_positions),
                     )
                 });
                 match compacted {
-                    Ok((mut compacted, new_base, _)) => {
+                    Ok((mut compacted, mut new_base, _)) => {
+                        pending_projection = None;
+                        if let Some(water) = &watermarks {
+                            history_projection.lock().unwrap().project(
+                                &session_data, &origin, input.for_history, &mut compacted, &tool_positions,
+                                &mut new_base, budget, water, None,
+                                |artifact| session.tool_artifact_available(&session_data.id, artifact),
+                            );
+                        }
                         let in_flight = messages.drain(base_len..);
                         base_len = compacted.len();
                         if let (Some(obs), Some(started)) = (&mut observer, started) {
@@ -394,6 +421,9 @@ where
         if estimated > budget.input_budget {
             budget_error = Some(context_budget_error(estimated, budget));
             break;
+        }
+        if let Some(pending) = pending_projection.take() {
+            pending.commit(&mut history_projection.lock().unwrap());
         }
         first_request_anchor = None;
         // 轮次边界：每轮大模型调用开始前发标记，前端据此封口上一轮气泡、开新气泡
@@ -875,7 +905,7 @@ mod tests {
                 let schema = estimate_tools_tokens(&[json!({"type":"function"})]);
                 let plan = |session: &SessionData| {
                     plan_request_context(
-                        "system", session, &input, schema, budget, 0, observe, None,
+                        "system", session, &input, schema, budget, 0, observe, None, None,
                     )
                     .unwrap()
                 };
