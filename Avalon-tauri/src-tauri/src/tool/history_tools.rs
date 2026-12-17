@@ -9,8 +9,13 @@
 
 use serde_json::Value;
 
-use crate::session::artifact::{DEFAULT_READ_LIMIT, MAX_READ_LIMIT};
-use crate::session::{Message, MessageOrigin, SessionStatus, SessionStore};
+use crate::session::artifact::{
+    query::{self, Query},
+    DEFAULT_READ_LIMIT, MAX_READ_LIMIT,
+};
+use crate::session::{
+    Message, MessageOrigin, RecallAccess, RecallTarget, SessionStatus, SessionStore,
+};
 
 use super::ToolContext;
 
@@ -208,51 +213,114 @@ pub fn read_session_history(args: &Value, session: &dyn SessionStore, ctx: &Tool
 }
 
 pub(crate) fn tool_result_artifact_id(args: &Value) -> Option<&str> {
+    if args.get("mode").and_then(Value::as_str) == Some("arguments") {
+        return None;
+    }
     let raw_id = str_arg(args, "artifact_id").or_else(|| str_arg(args, "id"))?;
     Some(raw_id.strip_prefix("artifact:").unwrap_or(raw_id).trim())
 }
 
-/// 读取当前会话中工具结果的完整正文。
-///
-/// artifact id 来自工具消息末尾的 `[完整结果: artifact:xxx]`。只允许读
-/// 当前会话：切换会话后旧 artifact 不再暴露，避免跨会话越权读取。
-pub fn read_tool_result(args: &Value, session: &dyn SessionStore) -> String {
-    let Some(artifact_id) = tool_result_artifact_id(args) else {
-        return "参数错误: 缺少 artifact_id（来自工具消息里的 [完整结果: artifact:xxx]）"
-            .to_string();
+pub(crate) const RECALL_UNAVAILABLE: &str = "读取工具结果失败: 记录不可用或无法验证访问权限";
+
+/// 从当前会话按需读取已授权的工具结果或保存的参数。
+pub(super) fn read_tool_result(
+    args: &Value,
+    session: &dyn SessionStore,
+    ctx: &ToolContext,
+) -> String {
+    let (Some(origin), Some(session_id)) = (&ctx.recall_origin, &ctx.recall_session_id) else {
+        return "权限不足: 无法确认当前回读来源".into();
     };
-
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(DEFAULT_READ_LIMIT)
-        .clamp(1, MAX_READ_LIMIT);
-
-    let read = match session.read_tool_artifact(artifact_id, offset, limit) {
-        Ok(read) => read,
-        Err(e) => return format!("读取工具结果失败: {e:#}"),
-    };
-
-    let mut out = vec![format!(
-        "[artifact:{}] 字符 {}-{} / 共 {}",
-        read.id, read.offset, read.next_offset, read.total_chars
-    )];
-    if read.content.is_empty() {
-        out.push("（该偏移之后没有内容，offset 从 0 开始）".to_string());
-        return out.join("\n");
+    if !ctx.is_owner {
+        return "权限不足: 工具回读仅对主人开放".into();
     }
-    out.push(String::new());
-    out.push(read.content);
-    if read.next_offset < read.total_chars {
-        out.push(String::new());
-        out.push(format!(
-            "还有更多内容，继续读取请传 offset={}。",
-            read.next_offset
+    let mode = match args.get("mode") {
+        None => "chars",
+        Some(Value::String(mode)) => mode,
+        _ => return "参数错误: mode 必须是字符串".into(),
+    };
+    let parsed = parse_recall(args, mode, origin);
+    let (target, label, query) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return format!("参数错误: {error}"),
+    };
+    match session.recall_tool_record(session_id, target, RecallAccess::Model(origin)) {
+        Ok(text) => query::render(label, &text, query),
+        Err(_) => RECALL_UNAVAILABLE.into(),
+    }
+}
+
+fn parse_recall<'a>(
+    args: &'a Value,
+    mode: &str,
+    origin: &'a MessageOrigin,
+) -> Result<(RecallTarget<'a>, &'a str, Query), &'static str> {
+    let number = |key, default| match args.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("分页参数必须是非负整数"),
+    };
+    let limit = number("limit", DEFAULT_READ_LIMIT)?.clamp(1, MAX_READ_LIMIT);
+    if mode == "arguments" {
+        let tool_call_id = str_arg(args, "tool_call_id").ok_or("缺少 tool_call_id")?;
+        let run_id = match args.get("run_id") {
+            None => None,
+            Some(value) => {
+                let id = value
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or("run_id 无效")?;
+                if id == "current" {
+                    Some(origin.run_id.as_deref().ok_or("当前运行标识不可用")?)
+                } else {
+                    Some(id)
+                }
+            }
+        };
+        return Ok((
+            RecallTarget::Arguments {
+                tool_call_id,
+                run_id,
+            },
+            "",
+            Query::Chars {
+                offset: number("offset", 0)?,
+                limit,
+            },
         ));
     }
-    out.join("\n")
+    let id = tool_result_artifact_id(args).ok_or("缺少 artifact_id")?;
+    let query = match mode {
+        "chars" => Query::Chars {
+            offset: number("offset", 0)?,
+            limit,
+        },
+        "lines" => Query::Lines {
+            start_line: number("start_line", 1)?.max(1),
+            line_count: number("line_count", 20)?.clamp(1, 200),
+            column_offset: number("column_offset", 0)?,
+            limit,
+        },
+        "keyword" => Query::Keyword {
+            keyword: args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .filter(|keyword| {
+                    !keyword.is_empty()
+                        && keyword.chars().count() <= 256
+                        && !keyword.contains(['\r', '\n'])
+                })
+                .ok_or("keyword 须为 1–256 字符的单行关键词")?
+                .to_string(),
+            start_line: number("start_line", 1)?.max(1),
+            context_lines: number("context_lines", 2)?.min(10),
+            limit,
+        },
+        _ => return Err("mode 须为 chars、lines、keyword 或 arguments"),
+    };
+    Ok((RecallTarget::Artifact(id), id, query))
 }
 
 fn format_message(message: &Message, include_reasoning: bool) -> String {

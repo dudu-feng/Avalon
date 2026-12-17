@@ -12,7 +12,7 @@ use crate::engine::ToolExecutionStatus;
 use crate::session::context::{estimate_text_tokens, ContextBudget, MessageTokens};
 use crate::session::tool_context::{ActiveLayerStats, Watermarks};
 use crate::session::{ArtifactRef, Message, MessageOrigin};
-use crate::tool::history_tools::tool_result_artifact_id;
+use crate::tool::history_tools::{tool_result_artifact_id, RECALL_UNAVAILABLE};
 
 use super::history_projection::{
     candidate::{body, normalize_reference, read_entry, Batch, RECENT_BATCHES},
@@ -40,7 +40,7 @@ pub(super) struct ActiveProjection {
     ready: Vec<Index>,
     frozen: Vec<Applied>,
     recalled: HashSet<String>,
-    new_recalls: Vec<String>,
+    new_recalls: HashMap<String, bool>,
     appended_tokens: usize,
     generation: usize,
     checked: Option<(usize, usize)>,
@@ -63,7 +63,7 @@ impl ActiveProjection {
             ready: Vec::new(),
             frozen: Vec::new(),
             recalled: HashSet::new(),
-            new_recalls: Vec::new(),
+            new_recalls: HashMap::new(),
             appended_tokens: 0,
             generation: 0,
             checked: None,
@@ -87,6 +87,7 @@ impl ActiveProjection {
                 arguments,
                 status,
                 artifact,
+                content,
                 ..
             } = message
             else {
@@ -99,7 +100,11 @@ impl ActiveProjection {
             if name == "read_tool_result" {
                 if let Some(id) = tool_result_artifact_id(arguments) {
                     self.recalled.insert(id.to_string());
-                    self.new_recalls.push(id.to_string());
+                    self.new_recalls.insert(
+                        id.to_string(),
+                        *status == Some(ToolExecutionStatus::Failed)
+                            && content.starts_with(RECALL_UNAVAILABLE),
+                    );
                 }
             }
         }
@@ -300,13 +305,15 @@ impl ActiveProjection {
         if !rebuilt && self.new_recalls.is_empty() {
             return;
         }
-        let recalled: HashSet<_> = self.new_recalls.drain(..).collect();
+        let recalled = std::mem::take(&mut self.new_recalls);
         self.frozen.retain(|batch| {
             let entries = &persisted[batch.stored.clone()];
-            if !rebuilt && !entries.iter().filter_map(reference).any(|artifact| recalled.contains(&artifact.id)) {
+            if !rebuilt && !entries.iter().filter_map(reference).any(|artifact| recalled.contains_key(&artifact.id)) {
                 return true;
             }
-            let valid: Vec<_> = entries.iter().map(|entry| reference(entry).is_some_and(&available)).collect();
+            let valid: Vec<_> = entries.iter().map(|entry| reference(entry).is_some_and(|artifact| {
+                recalled.get(&artifact.id) != Some(&true) && available(artifact)
+            })).collect();
             if valid.iter().all(|valid| *valid) { return true; }
             for (offset, (entry, valid)) in entries.iter().zip(valid).enumerate() {
                 let Message::Tool { content, model_projection, .. } = entry else { continue };

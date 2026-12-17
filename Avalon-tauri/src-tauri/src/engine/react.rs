@@ -69,7 +69,7 @@ fn plan_request_context(
     budget: ContextBudget,
     context_chunks: usize,
     observe: bool,
-    projection_available: Option<&dyn Fn(&ArtifactRef) -> bool>,
+    projection_available: Option<&crate::session::context::ProjectionCheck<'_>>,
     tool_positions: Option<&mut Vec<Option<usize>>>,
 ) -> Result<(Vec<Value>, MessageTokens, usize)> {
     let memory_block =
@@ -205,14 +205,16 @@ where
         input.meta.take().or_else(|| Some(run.origin.clone())),
         contacts,
     );
+    origin.run_id = Some(run.run_id.clone());
     if *cancel.borrow() {
         return finish_stopped_input(&input, &origin, vision, session, on_event);
     }
-    let tool_ctx = ToolContext::from_origin(&origin);
+    let mut tool_ctx = ToolContext::from_origin(&origin);
     let tools_schema = tools.get_tools_schema(&tool_ctx);
     let cfg = config.get();
     let auto_projection = cfg.session_memory.tool_context_mode == ToolContextMode::Auto
         && tool_ctx.is_owner
+        && crate::session::recall_origin_matches(&origin, &origin)
         && tool_offered(&tools_schema, "read_tool_result");
     let intent = if auto_projection {
         first_result::intent(input.for_model)
@@ -234,6 +236,7 @@ where
     // 历史走原生多轮消息；system 只保留稳定人格。
     // 长期记忆是独立 system 消息，压缩后才变化，避免每轮改写人格前缀。
     let mut session_data = session.get_current_session()?;
+    tool_ctx.recall_session_id = Some(session_data.id.clone());
     let mut system_prompt = prompt.assemble_stable_prompt()?;
     // 图片内容一律视为不可信数据。规则随视觉模块启用而固定存在，不按本轮有无附件
     // 动态追加 —— 否则 system 会在图文轮次之间变化，破坏前缀缓存。
@@ -295,8 +298,10 @@ where
         budget,
         cfg.session_memory.context_chunks,
         observer.is_some(),
-        auto_projection.then_some(&|artifact: &ArtifactRef| {
-            let available = session.tool_artifact_available(&session_data.id, artifact);
+        auto_projection.then_some(&|artifact: &ArtifactRef, saved: Option<&MessageOrigin>| {
+            let available = saved
+                .is_some_and(|saved| crate::session::recall_origin_matches(&origin, saved))
+                && session.tool_artifact_available(&session_data.id, artifact);
             history_fallbacks.set(history_fallbacks.get() + usize::from(!available));
             available
         }),
@@ -404,13 +409,17 @@ where
                         budget,
                         cfg.session_memory.context_chunks,
                         observer.is_some(),
-                        auto_projection.then_some(&|artifact: &ArtifactRef| {
-                            let available =
-                                session.tool_artifact_available(&session_data.id, artifact);
-                            history_fallbacks
-                                .set(history_fallbacks.get() + usize::from(!available));
-                            available
-                        }),
+                        auto_projection.then_some(
+                            &|artifact: &ArtifactRef, saved: Option<&MessageOrigin>| {
+                                let available = saved.is_some_and(|saved| {
+                                    crate::session::recall_origin_matches(&origin, saved)
+                                }) && session
+                                    .tool_artifact_available(&session_data.id, artifact);
+                                history_fallbacks
+                                    .set(history_fallbacks.get() + usize::from(!available));
+                                available
+                            },
+                        ),
                         auto_projection.then_some(&mut tool_positions),
                     )
                 });
@@ -568,6 +577,7 @@ where
         if session_data.id.is_empty() {
             session.update_current_session(&[])?;
             session_data.id = session.get_current_session()?.id;
+            tool_ctx.recall_session_id = Some(session_data.id.clone());
         }
         let namespace = artifact_namespace.get_or_insert_with(rand::random::<u128>);
         let results = tool_batch::execute(

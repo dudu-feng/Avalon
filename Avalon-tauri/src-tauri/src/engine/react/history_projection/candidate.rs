@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use crate::engine::ToolExecutionStatus;
 use crate::session::artifact::is_safe_id;
-use crate::session::{ArtifactRef, Message, MessageOrigin, MessageSource, SessionData, TrustLevel};
+use crate::session::{recall_origin_matches, ArtifactRef, Message, MessageOrigin, SessionData};
+#[cfg(test)]
+use crate::session::{MessageSource, TrustLevel};
 
 use super::super::first_result::{intent, Intent};
 
@@ -111,7 +113,7 @@ fn turn_batches<'a>(
     else {
         return None;
     };
-    if !same_scope(user, origin)
+    if !recall_origin_matches(user, origin)
         || user.is_stopped()
         || !same_turn(user, final_origin)
         || intent(content) == Intent::Preserve
@@ -210,26 +212,7 @@ pub(in crate::engine::react) fn read_entry<'a>(
 }
 
 fn same_turn(user: &MessageOrigin, message: &MessageOrigin) -> bool {
-    same_scope(user, message) && user.run_id == message.run_id && !message.is_stopped()
-}
-
-fn same_scope(left: &MessageOrigin, right: &MessageOrigin) -> bool {
-    fn same_id(left: Option<&str>, right: Option<&str>) -> bool {
-        left.is_some_and(|id| !id.trim().is_empty() && Some(id) == right)
-    }
-
-    if left.source != right.source || left.trust != right.trust || left.trust == TrustLevel::Unknown
-    {
-        return false;
-    }
-    match left.source {
-        MessageSource::Desktop => left.trust == TrustLevel::Owner,
-        MessageSource::Task => same_id(left.task_id.as_deref(), right.task_id.as_deref()),
-        MessageSource::Feishu | MessageSource::Qq => {
-            same_id(left.chat_id.as_deref(), right.chat_id.as_deref())
-                && same_id(left.sender_id.as_deref(), right.sender_id.as_deref())
-        }
-    }
+    recall_origin_matches(user, message) && user.run_id == message.run_id && !message.is_stopped()
 }
 
 pub(in crate::engine::react) fn normalize_reference(text: &str) -> String {
@@ -468,7 +451,7 @@ mod tests {
         let request = "继续分析";
         let render = |data: &SessionData| {
             let mut positions = Vec::new();
-            let messages = build_indexed_history_messages(data, &|_| true, &mut positions, 0);
+            let messages = build_indexed_history_messages(data, &|_, _| true, &mut positions, 0);
             let mut base = MessageTokens::default();
             for message in &messages {
                 base.append(message, true);

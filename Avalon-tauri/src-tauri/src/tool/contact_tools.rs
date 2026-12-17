@@ -289,6 +289,8 @@ mod tests {
             session_key: "feishu_unified".to_string(),
             sender_id: Some(format!("feishu:{sender}")),
             is_owner: false,
+            recall_origin: None,
+            recall_session_id: None,
         }
     }
 

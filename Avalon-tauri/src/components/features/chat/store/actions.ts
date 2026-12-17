@@ -40,11 +40,13 @@ export async function newSession(store: ChatStore) {
     resetting: true,
     messages: [],
     streaming: null,
+    historySessionId: '',
     earliestChunk: null,
     hasEarlier: false,
   });
   try {
-    await createSession();
+    const session = await createSession();
+    setState(store, { historySessionId: session.id });
     await refreshSessions(store);
     void refreshUsage(store);
   } catch (e) {
@@ -71,12 +73,13 @@ export async function switchSession(store: ChatStore, id: string) {
   ++store.epoch; // 整体替换消息列表，作废在飞的 init 写入
   setState(store, { switching: true });
   try {
-    await switchSessionApi(id);
-    const hist = await loadSessionHistory(id, null); // 目标会话最新块
+    const session = await switchSessionApi(id);
+    const hist = await loadSessionHistory(session.id, null); // 目标会话最新块
     setState(store, {
+      historySessionId: session.id,
       earliestChunk: hist.chunk,
       hasEarlier: hist.has_earlier,
-      messages: mapHistoryMessages(hist.messages, String(hist.chunk ?? 'cur')),
+      messages: mapHistoryMessages(hist.messages, session.id, String(hist.chunk ?? 'cur')),
       streaming: null,
     });
     await refreshSessions(store);
@@ -91,18 +94,23 @@ export async function switchSession(store: ChatStore, id: string) {
 /** 加载更早一块历史：以最早块号为 before_chunk 请求上一块，拼接到消息区头部 */
 export async function loadEarlier(store: ChatStore) {
   const st = store.state;
-  if (st.loadingEarlier || !st.hasEarlier || !st.activeId) return;
+  const sessionId = st.historySessionId;
+  if (st.loadingEarlier || !st.hasEarlier || !sessionId || st.switching || st.resetting) return;
   setState(store, { loadingEarlier: true });
   try {
-    const hist = await loadSessionHistory(st.activeId, st.earliestChunk);
-    setState(store, (prev) => ({
+    const hist = await loadSessionHistory(sessionId, st.earliestChunk);
+    const current = store.state;
+    if (
+      current.historySessionId !== sessionId || current.earliestChunk !== st.earliestChunk ||
+      current.switching || current.resetting
+    ) return;
+    setState(store, {
       earliestChunk: hist.chunk,
       hasEarlier: hist.has_earlier,
-      messages:
-        hist.messages.length > 0
-          ? [...mapHistoryMessages(hist.messages, String(hist.chunk ?? 'cur')), ...prev.messages]
-          : prev.messages,
-    }));
+      messages: hist.messages.length > 0
+        ? [...mapHistoryMessages(hist.messages, sessionId, String(hist.chunk ?? 'cur')), ...current.messages]
+        : current.messages,
+    });
   } catch (e) {
     console.error('load_session_history 失败:', e);
   } finally {
@@ -291,5 +299,5 @@ export async function loadTaskMessages(taskId: string): Promise<ChatMessage[]> {
       picked.push(m);
     }
   }
-  return mapHistoryMessages(picked, `task-${taskId}`);
+  return mapHistoryMessages(picked, s.id, `task-${taskId}`);
 }

@@ -33,7 +33,7 @@ export async function runInit(store: ChatStore) {
     // 首次启动时本页 effect 可能早于 App 的 effect，必须自己等会话就绪
     await ensureSessionInitialized();
     const s = await getCurrentSession();
-    const base = mapHistoryMessages(s.messages, 'cur'); // 未压缩的最新消息（底部）
+    const base = mapHistoryMessages(s.messages, s.id, 'cur'); // 未压缩的最新消息（底部）
     let messages = base;
     let earliestChunk: number | null = null;
     let hasEarlier = false;
@@ -42,13 +42,13 @@ export async function runInit(store: ChatStore) {
       earliestChunk = hist.chunk;
       hasEarlier = hist.has_earlier;
       // 时间线（旧→新）：[块 N 消息] + [current 未压缩消息]
-      messages = [...mapHistoryMessages(hist.messages, String(hist.chunk ?? 'cur')), ...base];
+      messages = [...mapHistoryMessages(hist.messages, s.id, String(hist.chunk ?? 'cur')), ...base];
     }
     if (epoch === store.epoch) {
       // 用后端权威历史整份替换时，任何未提交的流式内容都作废（停止 / 回填场景）
-      setState(store, { messages, streaming: null, earliestChunk, hasEarlier });
-    } else {
-      // 期间用户已发消息 / 切了会话：不覆盖 messages，只补游标（否则会冲掉新列表）
+      setState(store, { messages, streaming: null, historySessionId: s.id, earliestChunk, hasEarlier });
+    } else if (store.state.historySessionId === s.id && !store.state.switching && !store.state.resetting) {
+      // 仅同一会话可补游标，避免旧请求覆盖新会话的历史位置。
       setState(store, { earliestChunk, hasEarlier });
     }
   } catch (e) {

@@ -367,6 +367,7 @@ pub fn run() {
             commands::session::list_sessions,
             commands::session::switch_session,
             commands::session::load_session_history,
+            commands::session::read_tool_result_page,
             commands::session::delete_session,
             commands::session::rename_session,
             commands::session::rebuild_memory_index,

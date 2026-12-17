@@ -649,6 +649,23 @@ impl Engine {
         self.session.load_session_history(id, before_chunk)
     }
 
+    pub(crate) fn read_tool_result_page(
+        &self,
+        session_id: &str,
+        artifact_id: &str,
+        offset: usize,
+    ) -> Result<crate::session::artifact::ArtifactRead> {
+        use crate::session::artifact::{query, DEFAULT_READ_LIMIT};
+        use crate::session::{RecallAccess, RecallTarget};
+
+        let text = self.session.recall_tool_record(
+            session_id,
+            RecallTarget::Artifact(artifact_id),
+            RecallAccess::Desktop,
+        )?;
+        Ok(query::page(artifact_id, &text, offset, DEFAULT_READ_LIMIT))
+    }
+
     /// 删除归档会话（目录 + 向量库 chunk）
     pub fn delete_session(&self, id: &str) -> Result<()> {
         self.session.delete_session(id)

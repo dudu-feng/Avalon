@@ -43,24 +43,28 @@ pub(crate) fn history_tool_defs(is_owner: bool) -> Vec<ToolDef> {
     ]
 }
 
-/// 工具结果回读定义。
-///
-/// 不按主人过滤：artifact 只属于当前会话，内容和用户在聊天界面里看到的一致；
-/// 非主人也可能需要回看自己会话里的大体积工具输出。
+/// 主人按需回读当前会话同来源的工具记录。
 pub(crate) fn read_tool_result_def() -> ToolDef {
     ToolDef {
         name: "read_tool_result",
-        description: "按字符分页回读当前会话的工具原文。使用 [完整结果: artifact:xxx] 中的引用，\
-                      用 offset 和 limit 读取所需片段。需要续读时采用结果提示的 offset。"
+        description: "按需回读当前会话同来源的工具记录。前三种模式用结果里的 artifact 引用，\
+                      arguments 模式用 tool_call_id 读取已保存的 JSON 参数。优先读取所需片段。"
             .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "artifact_id": {"type": "string", "description": "来自 [完整结果: artifact:xxx] 中的 id"},
-                "offset": {"type": "integer", "description": "字符偏移，默认 0"},
-                "limit": {"type": "integer", "description": "最多返回字符数，默认 4000，最大 20000"}
-            },
-            "required": ["artifact_id"]
+                "mode": {"type": "string", "enum": ["chars", "lines", "keyword", "arguments"], "description": "默认 chars"},
+                "artifact_id": {"type": "string", "description": "工具结果中的 artifact 引用，arguments 模式除外"},
+                "offset": {"type": "integer", "minimum": 0, "description": "chars 或 arguments 的字符偏移，默认 0"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20000, "description": "返回字符数上限，默认 4000"},
+                "start_line": {"type": "integer", "minimum": 1, "description": "lines 或 keyword 的起始行，默认 1"},
+                "line_count": {"type": "integer", "minimum": 1, "maximum": 200, "description": "lines 的行数，默认 20"},
+                "column_offset": {"type": "integer", "minimum": 0, "description": "lines 续读时起始行的字符偏移，默认 0"},
+                "keyword": {"type": "string", "minLength": 1, "maxLength": 256, "description": "keyword 模式的单行字面关键词，区分大小写"},
+                "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "description": "keyword 命中上下各返回的行数，默认 2"},
+                "tool_call_id": {"type": "string", "description": "arguments 模式的调用 ID"},
+                "run_id": {"type": "string", "description": "指定调用所在运行，可传 current；省略时调用 ID 必须唯一"}
+            }
         }),
     }
 }

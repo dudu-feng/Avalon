@@ -14,6 +14,7 @@ import type {
   EngineEvent,
   LoadHistoryResult,
   SessionMeta,
+  ToolResultPage,
 } from '../types/chat';
 
 /** 初始化会话：active 复用 / 否则新建 main */
@@ -87,6 +88,14 @@ export async function loadSessionHistory(
   beforeChunk: number | null,
 ): Promise<LoadHistoryResult> {
   return invoke<LoadHistoryResult>('load_session_history', { id, beforeChunk });
+}
+
+export function readToolResultPage(
+  sessionId: string,
+  artifactId: string,
+  offset: number,
+): Promise<ToolResultPage> {
+  return invoke<ToolResultPage>('read_tool_result_page', { sessionId, artifactId, offset });
 }
 
 /** 删除归档会话（目录 + 向量库该会话 chunk 一并清理） */

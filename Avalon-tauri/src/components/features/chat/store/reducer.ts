@@ -15,15 +15,16 @@ type ToolMessage = Extract<ChatMessage, { role: 'tool' }>;
 type CompressMessage = Extract<ChatMessage, { role: 'compress' }>;
 
 /** 后端历史消息（user/assistant/tool 平铺）→ 前端展示消息（逐条直映，无归并）。
- *  key 区分来源（块号 / 'cur'），保证拼接更早块时消息 id 全局唯一。 */
-export function mapHistoryMessages(msgs: HistoryMessage[], key: string): ChatMessage[] {
+ *  key 区分会话内的来源（块号 / 'cur'）。 */
+export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, key: string): ChatMessage[] {
   const out: ChatMessage[] = [];
+  const idPrefix = `hist-${sessionId}-${key}`;
   let idx = 0;
 
   for (const m of msgs) {
     if (m.role === 'user') {
       out.push({
-        id: `hist-${key}-${idx++}`,
+        id: `${idPrefix}-${idx++}`,
         role: 'user',
         status: 'done',
         content: m.content,
@@ -33,7 +34,7 @@ export function mapHistoryMessages(msgs: HistoryMessage[], key: string): ChatMes
       });
     } else if (m.role === 'assistant') {
       out.push({
-        id: `hist-${key}-${idx++}`,
+        id: `${idPrefix}-${idx++}`,
         role: 'assistant',
         status: m.origin?.run_status === 'stopped' ? 'stopped' : 'done',
         thought: m.reasoning_content ?? '',
@@ -45,14 +46,16 @@ export function mapHistoryMessages(msgs: HistoryMessage[], key: string): ChatMes
     } else {
       // role === 'tool'：独立折叠卡片，参数/状态/结果自包含，不依附 assistant
       out.push({
-        id: `hist-${key}-${idx++}`,
+        id: `${idPrefix}-${idx++}`,
         role: 'tool',
         tool: {
           id: m.tool_call_id,
+          runId: m.origin?.run_id,
           toolName: m.name,
           arguments: m.arguments,
           status: m.status ?? (m.success ? 'success' : 'failed'),
           result: m.content,
+          artifact: m.artifact ? { ...m.artifact, sessionId } : undefined,
         },
         origin: m.origin ?? null,
         time: m.time,
@@ -166,6 +169,7 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
       tool: {
         ...current.tool,
         result: ev.result,
+        artifact: ev.artifact && ev.session_id ? { ...ev.artifact, sessionId: ev.session_id } : undefined,
         status: ev.status ?? (ev.success ? 'success' : 'failed'),
         durationMs: ev.duration_ms ?? undefined,
         queueMs: ev.queue_ms,

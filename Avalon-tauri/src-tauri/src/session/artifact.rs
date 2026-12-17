@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 use super::types::ArtifactRef;
 
+pub mod query;
+
 /// 单次回读的默认字符数
 pub const DEFAULT_READ_LIMIT: usize = 4_000;
 /// 单次回读的硬上限，避免模型一次拉回超大结果
@@ -30,7 +32,7 @@ const PREVIEW_TAIL_LINES: usize = 10;
 const PREVIEW_TAIL_CHARS: usize = 300;
 
 /// artifact 正文的一次读取结果
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ArtifactRead {
     pub id: String,
     pub content: String,
@@ -135,19 +137,7 @@ pub fn read(
         )
     })?;
 
-    let total_chars = content.chars().count();
-    let offset = offset.min(total_chars);
-    let limit = limit.clamp(1, MAX_READ_LIMIT);
-    let slice: String = content.chars().skip(offset).take(limit).collect();
-    let next_offset = offset + slice.chars().count();
-
-    Ok(ArtifactRead {
-        id: artifact_id.to_string(),
-        content: slice,
-        offset,
-        total_chars,
-        next_offset,
-    })
+    Ok(query::page(artifact_id, &content, offset, limit))
 }
 
 /// 生成预览（开头 + 结尾）。内容短到预览即全文时返回 None，不建 artifact。

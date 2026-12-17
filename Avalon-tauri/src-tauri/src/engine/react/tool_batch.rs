@@ -225,6 +225,8 @@ pub(super) async fn execute(
                 success: status == ToolExecutionStatus::Success,
                 status,
                 result: content.clone(),
+                session_id: artifact.as_ref().and_then(|_| ctx.recall_session_id.clone()),
+                artifact: artifact.clone(),
                 duration_ms: duration.map(milliseconds),
                 queue_ms: milliseconds(queue),
             });

@@ -11,6 +11,7 @@ mod history;
 mod index;
 pub(crate) mod maintenance_ops;
 mod migration;
+mod recall;
 
 pub(crate) use maintenance_ops::{
     ChunkMigrationMode, ChunkMigrationProgress, ChunkMigrationStats,
@@ -30,7 +31,7 @@ use crate::vector::{RebuildProgress, RebuildStats, VectorStore};
 use super::context::ContextBudget;
 use super::types::*;
 use super::SessionStore;
-use super::{artifact, ArtifactRead};
+use super::{artifact, ArtifactRead, RecallAccess, RecallTarget};
 
 use files::ensure_safe_session_id;
 
@@ -398,7 +399,8 @@ impl SessionStore for FileSessionStore {
     }
 
     fn tool_artifact_available(&self, session_id: &str, artifact: &ArtifactRef) -> bool {
-        artifact::is_available(&self.session_path(), session_id, artifact)
+        artifact.bytes <= recall::MAX_ARTIFACT_BYTES
+            && artifact::is_available(&self.session_path(), session_id, artifact)
     }
 
     fn read_tool_artifact(
@@ -412,6 +414,15 @@ impl SessionStore for FileSessionStore {
             anyhow::bail!("当前没有进行中的会话");
         }
         artifact::read(&self.session_path(), &data.id, artifact_id, offset, limit)
+    }
+
+    fn recall_tool_record(
+        &self,
+        session_id: &str,
+        target: RecallTarget<'_>,
+        access: RecallAccess<'_>,
+    ) -> Result<String> {
+        recall::read(&self.session_path(), session_id, target, access)
     }
 
     fn delete_session(&self, id: &str) -> Result<()> {
@@ -526,7 +537,7 @@ pub(crate) fn extract_chunk_nums(chunk: &str) -> Vec<u64> {
 
 /// raw/{chunk}.json 的信封结构（旧数据是裸 `Vec<Message>` 数组，读取时兼容）
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RawChunkFile {
+pub(crate) struct RawChunkFile<M = Message> {
     #[serde(default)]
     kind: String,
     #[serde(default)]
@@ -535,8 +546,7 @@ pub(crate) struct RawChunkFile {
     chunk: String,
     #[serde(default)]
     created_at: String,
-    #[serde(default)]
-    messages: Vec<Message>,
+    messages: Vec<M>,
     #[serde(default)]
     artifact_ids: Vec<String>,
 }
@@ -544,13 +554,13 @@ pub(crate) struct RawChunkFile {
 /// raw 文件内容：信封（新）或裸消息数组（旧）
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-pub(crate) enum RawChunkContent {
-    Envelope(RawChunkFile),
-    Legacy(Vec<Message>),
+pub(crate) enum RawChunkContent<M = Message> {
+    Envelope(RawChunkFile<M>),
+    Legacy(Vec<M>),
 }
 
-impl RawChunkContent {
-    pub(crate) fn into_messages(self) -> Vec<Message> {
+impl<M> RawChunkContent<M> {
+    pub(crate) fn into_messages(self) -> Vec<M> {
         match self {
             RawChunkContent::Envelope(f) => f.messages,
             RawChunkContent::Legacy(messages) => messages,

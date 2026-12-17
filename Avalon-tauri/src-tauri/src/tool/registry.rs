@@ -490,9 +490,31 @@ impl ToolRegistry for ToolSet {
                 Some(s) => history_tools::read_session_history(args, s.as_ref(), ctx),
                 None => "会话历史未配置".to_string(),
             },
-            "read_tool_result" => match &self.session {
-                Some(s) => history_tools::read_tool_result(args, s.as_ref()),
-                None => "会话历史未配置".to_string(),
+            "read_tool_result" => {
+                if let Some(prefix) = ctx.channel_prefix() {
+                    let sender = ctx.sender_id.as_deref().unwrap_or_default();
+                    let raw = sender.strip_prefix(&format!("{prefix}:")).unwrap_or(sender);
+                    if !self
+                        .contacts
+                        .as_ref()
+                        .is_some_and(|contacts| contacts.is_owner(prefix, raw))
+                    {
+                        return Err("权限不足: 工具回读仅对当前主人开放".into());
+                    }
+                }
+                match &self.session {
+                    Some(session) => {
+                        let session = session.clone();
+                        let args = args.clone();
+                        let ctx = ctx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            history_tools::read_tool_result(&args, session.as_ref(), &ctx)
+                        })
+                        .await
+                        .map_err(|_| "读取工具结果失败: 记录暂不可用".to_string())?
+                    }
+                    None => "读取工具结果失败: 会话历史未配置".into(),
+                }
             },
             "create_scheduled_task" => match &self.scheduler {
                 Some(s) => scheduler_tools::create_scheduled_task(args, s),
@@ -635,6 +657,8 @@ mod tests {
         let owner = ToolContext::owner_desktop();
         let guest = ToolContext {
             is_owner: false,
+            recall_origin: None,
+            recall_session_id: None,
             ..owner.clone()
         };
         let (_stop, cancel) = tokio::sync::watch::channel(false);
@@ -754,6 +778,8 @@ mod tests {
             session_key: "feishu_unified".to_string(),
             sender_id: Some("feishu:ou_guest".to_string()),
             is_owner: false,
+            recall_origin: None,
+            recall_session_id: None,
         };
         assert!(tool_names(&set, &ctx).is_empty());
     }
@@ -774,6 +800,8 @@ mod tests {
             session_key: "feishu_unified".to_string(),
             sender_id: Some("feishu:ou_guest".to_string()),
             is_owner: false,
+            recall_origin: None,
+            recall_session_id: None,
         };
         let names = tool_names(&set, &ctx);
         assert!(names.contains(&"web_search".to_string()));

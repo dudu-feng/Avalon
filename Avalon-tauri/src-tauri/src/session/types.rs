@@ -89,7 +89,7 @@ impl TrustLevel {
 ///
 /// 字段名在存储层继续叫 `meta`，旧会话文件可直接读取；未知字段（附件快照等）
 /// 收进 `extra`，序列化时原样展开，前端仍然能读到 `meta.attachments`。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageOrigin {
     pub source: MessageSource,
     #[serde(default)]

@@ -1,0 +1,330 @@
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+use super::{RawChunkContent, ACTIVE_SESSION_KEY};
+use crate::session::{
+    artifact, recall_origin_matches, Message, RecallAccess, RecallTarget, SessionStatus, TrustLevel,
+};
+
+const MAX_RAW_CHUNKS: usize = 64;
+const MAX_RAW_ENTRIES: usize = 256;
+const MAX_RECORD_FILE: usize = 8 * 1024 * 1024;
+const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+const UNAVAILABLE: &str = "工具记录不可用或无法验证访问权限";
+
+pub(super) fn read(
+    root: &Path,
+    session_id: &str,
+    target: RecallTarget<'_>,
+    access: RecallAccess<'_>,
+) -> Result<String> {
+    recall(root, session_id, target, access).map_err(|_| anyhow::anyhow!(UNAVAILABLE))
+}
+
+fn recall(
+    root: &Path,
+    session_id: &str,
+    target: RecallTarget<'_>,
+    access: RecallAccess<'_>,
+) -> Result<String> {
+    ensure!(artifact::is_safe_id(session_id));
+    if let RecallAccess::Model(current) = &access {
+        ensure!(current.trust == TrustLevel::Owner);
+    }
+    match &target {
+        RecallTarget::Artifact(id) => ensure!(artifact::is_safe_id(id)),
+        RecallTarget::Arguments {
+            tool_call_id,
+            run_id,
+        } => {
+            // 调用和运行 ID 只用于匹配磁盘记录，可以包含非文件名字符。
+            ensure!(!tool_call_id.trim().is_empty());
+            ensure!(run_id.is_none_or(|id| !id.trim().is_empty()));
+        }
+    }
+
+    let root = root.canonicalize()?;
+    let history = Path::new("history").join(session_id);
+    let current_path = Path::new("current").join(format!("{ACTIVE_SESSION_KEY}.json"));
+    let mut budget = MAX_SCAN_BYTES;
+    let current: Option<RecallSession> = read_record_file(&root, &current_path, &mut budget)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?;
+    let session = match current {
+        Some(data) if data.id == session_id && data.status == SessionStatus::Active => data,
+        _ => {
+            ensure!(matches!(access, RecallAccess::Desktop));
+            let index = read_record_file(&root, &history.join("index.json"), &mut budget)?
+                .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+            let data: RecallSession = serde_json::from_str(&index)?;
+            ensure!(data.id == session_id && data.status == SessionStatus::Archived);
+            data
+        }
+    };
+
+    let mut found = None;
+    find_record(session.messages, &target, &mut found)?;
+    let raw = history.join("raw");
+    let chunks = raw_chunks(&root, &raw)?;
+    if let Some(round) = session.compress_round {
+        // 压缩先写 raw，再提交尾部。缺块或多出未提交的块都无法证明唯一性。
+        ensure!(chunks.iter().copied().eq(1..=round));
+    }
+    for n in chunks {
+        let chunk = n.to_string();
+        let text = read_record_file(&root, &raw.join(format!("{chunk}.json")), &mut budget)?
+            .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+        let raw: RawChunkContent<RecallMessage> = serde_json::from_str(&text)?;
+        if let RawChunkContent::Envelope(file) = &raw {
+            ensure!(
+                file.kind == "messages" && file.session_id == session_id && file.chunk == chunk
+            );
+        }
+        find_record(raw.into_messages(), &target, &mut found)?;
+    }
+
+    let Some(RecallMessage {
+        has_identifiable_source: true,
+        message:
+            Message::Tool {
+                origin: Some(saved),
+                arguments,
+                artifact,
+                ..
+            },
+    }) = found
+    else {
+        anyhow::bail!(UNAVAILABLE);
+    };
+    let current = match access {
+        RecallAccess::Model(current) => current,
+        RecallAccess::Desktop => &saved,
+    };
+    ensure!(recall_origin_matches(current, &saved));
+
+    match target {
+        RecallTarget::Arguments { .. } => {
+            ensure!(!arguments.is_null());
+            Ok(serde_json::to_string(&arguments)?)
+        }
+        RecallTarget::Artifact(id) => {
+            let reference = artifact.ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+            ensure!(reference.bytes <= MAX_ARTIFACT_BYTES);
+            let path = Path::new("artifacts")
+                .join(session_id)
+                .join(format!("{id}.txt"));
+            let text = read_file(&root, &path, reference.bytes)?
+                .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+            ensure!(text.len() == reference.bytes && text.chars().count() == reference.chars);
+            Ok(text)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RecallSession {
+    id: String,
+    status: SessionStatus,
+    compress_round: Option<usize>,
+    #[serde(default)]
+    messages: Vec<RecallMessage>,
+}
+
+struct RecallMessage {
+    has_identifiable_source: bool,
+    message: Message,
+}
+
+impl<'de> Deserialize<'de> for RecallMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        // MessageOrigin 的旧格式解码会把无法识别的来源或可信级别回退为默认值。
+        // 回读需要验证磁盘记录的来源，不能把回退值当作证据。
+        let has_identifiable_source = value.get("origin").is_some_and(identifiable_source);
+        let message = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            has_identifiable_source,
+            message,
+        })
+    }
+}
+
+fn identifiable_source(origin: &Value) -> bool {
+    fn recognized(source: &str) -> bool {
+        matches!(
+            source.trim().to_ascii_lowercase().as_str(),
+            "desktop" | "app" | "task" | "scheduler" | "feishu" | "qq"
+        )
+    }
+
+    if let Some(trust) = origin.get("trust") {
+        if !trust.as_str().is_some_and(|trust| {
+            matches!(
+                trust.trim().to_ascii_lowercase().as_str(),
+                "owner" | "known" | "external" | "non_owner" | "non-owner" | "unknown"
+            )
+        }) {
+            return false;
+        }
+    }
+    if let Some(source) = origin.get("source") {
+        return source.as_str().is_some_and(recognized);
+    }
+    let field = |key| {
+        origin
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let sender = field("sender_id").or_else(|| field("sender"));
+    // 旧外部记录可能只在 sender 上标记渠道。桌面没有此类来源标识。
+    sender
+        .and_then(|id| id.split_once(':'))
+        .is_some_and(|(prefix, _)| matches!(prefix.to_ascii_lowercase().as_str(), "feishu" | "qq"))
+        || (field("task_id").is_some()
+            && sender
+                .and_then(|id| id.split_once(':'))
+                .is_none_or(|(prefix, _)| !recognized(prefix)))
+}
+
+fn find_record(
+    messages: Vec<RecallMessage>,
+    target: &RecallTarget<'_>,
+    found: &mut Option<RecallMessage>,
+) -> Result<()> {
+    for record in messages {
+        let Message::Tool {
+            tool_call_id,
+            origin,
+            artifact,
+            ..
+        } = &record.message
+        else {
+            continue;
+        };
+        let matches = match target {
+            RecallTarget::Artifact(id) => artifact.as_ref().is_some_and(|a| a.id == *id),
+            RecallTarget::Arguments {
+                tool_call_id: id,
+                run_id,
+            } => {
+                tool_call_id == id
+                    && run_id.is_none_or(|id| {
+                        origin.as_ref().and_then(|origin| origin.run_id.as_deref()) == Some(id)
+                    })
+            }
+        };
+        if matches {
+            // 同名记录即使来自不同来源或缺参数，也不能用于证明唯一性。
+            ensure!(found.is_none());
+            *found = Some(record);
+        }
+    }
+    Ok(())
+}
+
+fn raw_chunks(root: &Path, path: &Path) -> Result<Vec<usize>> {
+    let Some(meta) = checked_metadata(root, path)? else {
+        return Ok(Vec::new());
+    };
+    ensure!(meta.is_dir());
+    let mut chunks = Vec::new();
+    for (index, entry) in fs::read_dir(root.join(path))?.enumerate() {
+        ensure!(index < MAX_RAW_ENTRIES);
+        let name = entry?.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        if !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit()) {
+            let number: usize = stem.parse()?;
+            ensure!(stem == number.to_string() && chunks.len() < MAX_RAW_CHUNKS);
+            chunks.push(number);
+        }
+    }
+    chunks.sort_unstable();
+    Ok(chunks)
+}
+
+fn read_record_file(root: &Path, path: &Path, budget: &mut usize) -> Result<Option<String>> {
+    let text = read_file(root, path, MAX_RECORD_FILE.min(*budget))?;
+    if let Some(text) = &text {
+        *budget -= text.len();
+    }
+    Ok(text)
+}
+
+fn read_file(root: &Path, path: &Path, limit: usize) -> Result<Option<String>> {
+    let Some(meta) = checked_metadata(root, path)? else {
+        return Ok(None);
+    };
+    ensure!(meta.is_file() && meta.len() <= limit as u64);
+    let path = root.join(path);
+    let file = open_file(&path)?;
+    let opened = file.metadata()?;
+    ensure!(opened.is_file() && !is_redirect(&opened) && opened.len() <= limit as u64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(opened.dev() == meta.dev() && opened.ino() == meta.ino());
+    }
+    let mut text = String::new();
+    file.take(limit as u64 + 1).read_to_string(&mut text)?;
+    ensure!(text.len() <= limit);
+    Ok(Some(text))
+}
+
+fn open_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+fn checked_metadata(root: &Path, path: &Path) -> Result<Option<Metadata>> {
+    let mut full = root.to_path_buf();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        ensure!(matches!(component, std::path::Component::Normal(_)));
+        full.push(component);
+        let meta = match full.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(!is_redirect(&meta));
+        if components.peek().is_none() {
+            ensure!(full.canonicalize()? == full);
+            return Ok(Some(meta));
+        }
+        ensure!(meta.is_dir());
+    }
+    anyhow::bail!(UNAVAILABLE)
+}
+
+fn is_redirect(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -101,6 +101,20 @@ export interface ToolCall {
 
 export type ToolResultStatus = 'success' | 'failed' | 'blocked' | 'cancelled' | 'uncertain';
 
+export interface ToolResultArtifact {
+  id: string;
+  chars: number;
+  bytes: number;
+}
+
+export interface ToolResultPage {
+  id: string;
+  content: string;
+  offset: number;
+  total_chars: number;
+  next_offset: number;
+}
+
 export interface ToolResult {
   id?: string;
   tool_name: string;
@@ -109,6 +123,8 @@ export interface ToolResult {
   duration_ms?: number | null;
   queue_ms?: number;
   status?: ToolResultStatus;
+  artifact?: ToolResultArtifact | null;
+  session_id?: string | null;
 }
 
 /** chat 命令最终返回（done 事件负载，对齐后端 ChatResult） */
@@ -152,7 +168,7 @@ export type HistoryMessage =
       status?: ToolResultStatus;
       content: string;
       /** 大结果落盘后的引用（后端 Message::Tool.artifact） */
-      artifact?: { id: string; chars: number; bytes: number } | null;
+      artifact?: ToolResultArtifact | null;
       origin?: MessageOrigin | null;
     };
 
@@ -216,6 +232,7 @@ export interface ToolCallRecord {
   arguments?: unknown;
   status: 'running' | ToolResultStatus;
   result?: string;
+  artifact?: ToolResultArtifact & { sessionId: string };
   durationMs?: number;
   queueMs?: number;
 }

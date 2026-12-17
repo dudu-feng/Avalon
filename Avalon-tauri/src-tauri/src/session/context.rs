@@ -320,29 +320,31 @@ pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
     render_history_messages(data, None, None)
 }
 
+pub(crate) type ProjectionCheck<'a> = dyn Fn(&ArtifactRef, Option<&MessageOrigin>) -> bool + 'a;
+
 /// 成功的工具结果带有 artifact 引用和投影时，由调用方决定是否使用投影。
-pub fn build_history_messages_with_projection(
+pub(crate) fn build_history_messages_with_projection(
     data: &SessionData,
-    mut choose: impl FnMut(&ArtifactRef) -> bool,
+    choose: &ProjectionCheck<'_>,
 ) -> Vec<Value> {
-    render_history_messages(data, Some(&mut choose), None)
+    render_history_messages(data, Some(choose), None)
 }
 
 /// 记录工具结果在实际请求中的位置，跳过的空助手消息不会占用位置。
 pub(crate) fn build_indexed_history_messages(
     data: &SessionData,
-    choose: &dyn Fn(&ArtifactRef) -> bool,
+    choose: &ProjectionCheck<'_>,
     positions: &mut Vec<Option<usize>>,
     offset: usize,
 ) -> Vec<Value> {
     positions.clear();
     positions.resize(data.messages.len(), None);
-    render_history_messages(data, Some(&mut |artifact| choose(artifact)), Some((positions, offset)))
+    render_history_messages(data, Some(choose), Some((positions, offset)))
 }
 
 fn render_history_messages(
     data: &SessionData,
-    mut choose: Option<&mut dyn FnMut(&ArtifactRef) -> bool>,
+    choose: Option<&ProjectionCheck<'_>>,
     mut positions: Option<(&mut [Option<usize>], usize)>,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(data.messages.len());
@@ -408,11 +410,12 @@ fn render_history_messages(
                 content,
                 artifact,
                 model_projection,
+                origin,
                 ..
             } => {
-                let body = match (success, artifact, model_projection, choose.as_deref_mut()) {
+                let body = match (success, artifact, model_projection, choose) {
                     (true, Some(artifact), Some(projection), Some(choose)) => {
-                        if choose(artifact) {
+                        if choose(artifact, origin.as_ref()) {
                             projection
                         } else {
                             let suffix = format!("\n\n[完整结果: artifact:{}]", artifact.id);
@@ -675,17 +678,17 @@ mod tests {
         let legacy = build_history_messages(&data);
         assert_eq!(legacy[0]["content"], preview);
         assert_eq!(legacy[3]["content"], format!("[工具执行失败]\n{preview}"));
-        let fallback = build_history_messages_with_projection(&data, |_| false);
+        let fallback = build_history_messages_with_projection(&data, &|_, _| false);
         assert_eq!(fallback[0]["content"], "预览");
         assert_eq!(fallback[1..], legacy[1..]);
 
-        let mut choices = 0;
-        let projected = build_history_messages_with_projection(&data, |reference| {
+        let choices = std::cell::Cell::new(0);
+        let projected = build_history_messages_with_projection(&data, &|reference, _| {
             assert_eq!(reference, &artifact);
-            choices += 1;
+            choices.set(choices.get() + 1);
             true
         });
-        assert_eq!(choices, 1);
+        assert_eq!(choices.get(), 1);
         assert_eq!(
             projected[0],
             json!({

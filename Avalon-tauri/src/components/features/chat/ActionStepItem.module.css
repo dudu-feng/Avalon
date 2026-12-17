@@ -97,6 +97,54 @@
   word-break: break-word;
 }
 
+.viewer {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fullResult {
+  max-height: 18rem;
+  margin: 0;
+  padding: 6px 8px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: var(--muted);
+  color: var(--foreground);
+  border-radius: var(--radius-sm);
+  font: 400 12px/1.5 var(--font-mono);
+}
+
+.viewerControls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.viewerButton {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--popover);
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.viewerButton:hover:not(:disabled) {
+  background: var(--muted);
+}
+
+.viewerButton:disabled {
+  cursor: wait;
+}
+
+.viewerStatus {
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
 @keyframes pulse {
   50% {
     opacity: 0.4;

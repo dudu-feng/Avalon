@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as chatApi from "../../../lib/chatApi";
 import type { EngineEvent, MessageSource, SessionEventPayload, TokenUsage } from "../../../types/chat";
-import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, send, type ChatStore } from "./useChatStore";
+import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, loadEarlier, send, switchSession, type ChatStore } from "./useChatStore";
+import { runInit } from "./store/lifecycle";
 import { mapHistoryMessages } from "./store/reducer";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
@@ -24,6 +25,8 @@ function toolCall(id: string, name = "read_file"): EngineEvent {
 function toolResult(result: string, id?: string): Extract<EngineEvent, { type: "tool_result" }> {
   return { type: "tool_result", id, tool_name: "read_file", success: true, result };
 }
+
+const ARTIFACT = { id: "artifact", chars: 1200, bytes: 1400 };
 
 const USAGE: TokenUsage = {
   input_tokens: 1,
@@ -139,6 +142,22 @@ describe("applyEvent 事件归约", () => {
     expect(store.state.messages[2]).toMatchObject({ tool: { status: "success", result: "second", durationMs: 0 } });
   });
 
+  it("实时工具结果使用事件携带的会话 ID，缺少会话 ID 时只保留预览", () => {
+    applyEvent(store, toolCall("with-session"), "desktop");
+    applyEvent(store, toolCall("without-session"), "desktop");
+    applyEvent(store, {
+      ...toolResult("preview", "with-session"), artifact: ARTIFACT, session_id: "event-session",
+    }, "desktop");
+    applyEvent(store, {
+      ...toolResult("legacy preview", "without-session"), artifact: ARTIFACT,
+    }, "desktop");
+
+    expect(store.state.messages).toMatchObject([
+      { tool: { result: "preview", artifact: { ...ARTIFACT, sessionId: "event-session" } } },
+      { tool: { result: "legacy preview", artifact: undefined } },
+    ]);
+  });
+
   it("旧结果仅回填当前 run 中唯一的同名待处理工具", () => {
     applyEvent(store, toolCall("older"), "task", "older");
     applyEvent(store, toolCall("first"), "task");
@@ -177,7 +196,7 @@ describe("applyEvent 事件归约", () => {
       { ...legacy, success: true },
       { ...legacy, status: "cancelled" },
       { ...legacy, status: "uncertain" },
-    ], "cur")).toMatchObject([
+    ], "session", "cur")).toMatchObject([
       { tool: { status: "failed" } },
       { tool: { status: "success" } },
       { tool: { status: "cancelled" } },
@@ -255,7 +274,7 @@ describe("applyEvent 事件归约", () => {
         token_usage: USAGE,
         origin: { source: "desktop", run_status: "stopped" },
       },
-    ], "cur");
+    ], "session", "cur");
     expect(messages).toMatchObject([
       { role: "assistant", content: "已经处理了一部分", status: "stopped" },
     ]);
@@ -271,6 +290,69 @@ describe("applyEvent 事件归约", () => {
       expect(msg.status).toBe("error");
       expect(msg.error).toBe("模型不可用");
     }
+  });
+});
+
+describe("历史工具结果", () => {
+  const message = {
+    role: "tool" as const,
+    time: "2026-12-08-10:00:00",
+    tool_call_id: "call_1",
+    name: "read_file",
+    success: true,
+    content: "preview",
+    artifact: ARTIFACT,
+  };
+
+  it("当前消息和逐步加载的历史使用历史响应的会话 ID", async () => {
+    const store = createStore();
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce({
+      id: "actual", status: "active", messages: [message], compress_round: 2,
+    });
+    vi.mocked(chatApi.loadSessionHistory)
+      .mockResolvedValueOnce({ chunk: 2, messages: [message], has_earlier: true })
+      .mockResolvedValueOnce({ chunk: 1, messages: [message], has_earlier: false });
+
+    await runInit(store);
+    await loadEarlier(store);
+
+    expect(chatApi.loadSessionHistory).toHaveBeenLastCalledWith("actual", 2);
+    expect(store.state.messages.map((m) => m.id)).toEqual([
+      "hist-actual-1-0", "hist-actual-2-0", "hist-actual-cur-0",
+    ]);
+    expect(store.state.messages).toMatchObject(Array.from({ length: 3 }, () => ({
+      tool: { result: "preview", artifact: { ...ARTIFACT, sessionId: "actual" } },
+    })));
+  });
+
+  it("切换后使用返回的会话 ID，并丢弃切换前发起的历史块请求", async () => {
+    const store = createStore();
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce({
+      id: "old", status: "active", messages: [], compress_round: 2,
+    });
+    type HistoryChunk = Awaited<ReturnType<typeof chatApi.loadSessionHistory>>;
+    let resolveOlder!: (history: HistoryChunk) => void;
+    const older = new Promise<HistoryChunk>((resolve) => { resolveOlder = resolve; });
+    vi.mocked(chatApi.loadSessionHistory)
+      .mockResolvedValueOnce({ chunk: 2, messages: [message], has_earlier: true })
+      .mockReturnValueOnce(older)
+      .mockResolvedValueOnce({ chunk: 2, messages: [message], has_earlier: false });
+    vi.mocked(chatApi.switchSession).mockResolvedValueOnce({
+      id: "actual", status: "active", messages: [], compress_round: 2,
+    });
+    vi.mocked(chatApi.listSessions).mockResolvedValueOnce([]);
+
+    await runInit(store);
+    const pending = loadEarlier(store);
+    await switchSession(store, "requested");
+    resolveOlder({ chunk: 1, messages: [message], has_earlier: false });
+    await pending;
+
+    expect(chatApi.loadSessionHistory).toHaveBeenLastCalledWith("actual", null);
+    expect(store.state.messages).toMatchObject([
+      { tool: { artifact: { sessionId: "actual" } } },
+    ]);
+    expect(store.state.earliestChunk).toBe(2);
   });
 });
 

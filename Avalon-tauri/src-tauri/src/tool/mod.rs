@@ -47,6 +47,9 @@ pub struct ToolContext {
     pub sender_id: Option<String>,
     /// 当前发言人是否通讯录记录的主人。桌面端与后台任务默认是
     pub is_owner: bool,
+    /// 精准回读使用引擎解析的来源和当前会话。
+    pub(crate) recall_origin: Option<MessageOrigin>,
+    pub(crate) recall_session_id: Option<String>,
 }
 
 impl ToolContext {
@@ -57,6 +60,8 @@ impl ToolContext {
             session_key: "main".to_string(),
             sender_id: None,
             is_owner: true,
+            recall_origin: Some(MessageOrigin::desktop_owner()),
+            recall_session_id: None,
         }
     }
 
@@ -78,6 +83,8 @@ impl ToolContext {
             session_key: "main".to_string(),
             sender_id: origin.sender_id.clone(),
             is_owner: origin.trust == TrustLevel::Owner,
+            recall_origin: Some(origin.clone()),
+            recall_session_id: None,
         }
     }
 

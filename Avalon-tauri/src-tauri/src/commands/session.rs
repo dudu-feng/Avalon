@@ -80,6 +80,28 @@ pub fn load_session_history(
         .map_err(|e| e.to_string())
 }
 
+/// 可信桌面主窗口按页查看已保存的工具原文。
+#[tauri::command]
+pub async fn read_tool_result_page(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    artifact_id: String,
+    offset: usize,
+    engine: State<'_, Arc<Engine>>,
+) -> Result<crate::session::artifact::ArtifactRead, String> {
+    const UNAVAILABLE: &str = "工具原文不可用，或结果尚未保存";
+    if window.label() != "main" {
+        return Err("权限不足".into());
+    }
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || {
+        engine.read_tool_result_page(&session_id, &artifact_id, offset)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_string())?
+    .map_err(|_| UNAVAILABLE.to_string())
+}
+
 /// 删除归档会话（目录 + 向量库该会话 chunk 一并清理）
 #[tauri::command]
 pub fn delete_session(id: String, engine: State<'_, Arc<Engine>>) -> Result<(), String> {

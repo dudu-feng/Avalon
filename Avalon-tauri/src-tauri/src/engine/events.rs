@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::ChatResult;
+use crate::session::ArtifactRef;
 
 /// 工具调用的最终状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,10 @@ pub enum EngineEvent {
         tool_name: String,
         success: bool,
         result: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        artifact: Option<ArtifactRef>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         /// 实际执行耗时，未开始执行时为 None。
         duration_ms: Option<u64>,
         queue_ms: u64,
@@ -68,6 +73,8 @@ mod tests {
             tool_name: "search".into(),
             success: false,
             result: "blocked".into(),
+            artifact: None,
+            session_id: None,
             duration_ms: None,
             queue_ms: 7,
             status: ToolExecutionStatus::Blocked,

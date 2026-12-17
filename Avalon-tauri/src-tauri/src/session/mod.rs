@@ -25,6 +25,42 @@ pub use artifact::ArtifactRead;
 pub use store::FileSessionStore;
 pub use types::*;
 
+pub enum RecallTarget<'a> {
+    Artifact(&'a str),
+    Arguments {
+        tool_call_id: &'a str,
+        run_id: Option<&'a str>,
+    },
+}
+
+/// 调用方已完成实时主人校验；存储层检查记录来源与会话范围。
+pub enum RecallAccess<'a> {
+    Model(&'a MessageOrigin),
+    Desktop,
+}
+
+/// 校验两条来源是否在同一回读范围内。运行 ID 仅用于定位调用。
+pub fn recall_origin_matches(current: &MessageOrigin, saved: &MessageOrigin) -> bool {
+    fn same_id(current: Option<&str>, saved: Option<&str>) -> bool {
+        current.is_some_and(|id| !id.trim().is_empty() && Some(id) == saved)
+    }
+
+    if current.source != saved.source
+        || current.trust != saved.trust
+        || saved.trust == TrustLevel::Unknown
+    {
+        return false;
+    }
+    match saved.source {
+        MessageSource::Desktop => saved.trust == TrustLevel::Owner,
+        MessageSource::Task => same_id(current.task_id.as_deref(), saved.task_id.as_deref()),
+        MessageSource::Feishu | MessageSource::Qq => {
+            same_id(current.chat_id.as_deref(), saved.chat_id.as_deref())
+                && same_id(current.sender_id.as_deref(), saved.sender_id.as_deref())
+        }
+    }
+}
+
 /// 会话存储契约：engine 通过此 trait 操作会话（不依赖具体实现）
 #[async_trait]
 pub trait SessionStore: Send + Sync {
@@ -101,6 +137,13 @@ pub trait SessionStore: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<ArtifactRead>;
+    /// 在授权范围内读取唯一的已保存工具记录，返回原文或已保存的参数 JSON。
+    fn recall_tool_record(
+        &self,
+        session_id: &str,
+        target: RecallTarget<'_>,
+        access: RecallAccess<'_>,
+    ) -> Result<String>;
     /// 删除归档会话（目录 + 向量库该会话 chunk 一并清理）
     fn delete_session(&self, id: &str) -> Result<()>;
     /// 重命名会话标题（活跃或归档均可）

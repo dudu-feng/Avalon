@@ -584,6 +584,113 @@ async fn verified_file_duplicate_preserves_preview_and_replays_until_artifact_is
 }
 
 #[tokio::test]
+async fn p3_only_explicit_model_recall_appends_a_bounded_page() {
+    use crate::session::{RecallAccess, RecallTarget};
+
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.tools.workspace_roots = Some(vec![cfg.paths.data_root.display().to_string()]);
+    });
+    let path = fixture.root.join("recall.txt");
+    let prefix = "前面的正文\n".repeat(800);
+    let secret = "桌面查看过的中间证据";
+    let text = format!("{prefix}{secret}\n{}", "后面的正文\n".repeat(800));
+    std::fs::write(&path, &text).unwrap();
+    let tools = crate::tool::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_session(fixture.session.clone());
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut live_reference = None;
+    let run = fixture.run(&tools, &mut cancel, |event| {
+        if let EngineEvent::ToolResult {
+            artifact: Some(reference),
+            session_id: Some(session_id),
+            ..
+        } = event
+        {
+            assert!(fixture
+                .session
+                .recall_tool_record(
+                    &session_id,
+                    RecallTarget::Artifact(&reference.id),
+                    RecallAccess::Desktop,
+                )
+                .is_err());
+            live_reference = Some((session_id, reference.id));
+        }
+    });
+    let mock = async {
+        let (stream, _) = read_request(&provider).await;
+        let arguments = json!({"file_path": path}).to_string();
+        respond_sse(
+            stream,
+            json!({"tool_calls": [{
+                "index":0, "id":"source", "type":"function",
+                "function":{"name":"read_file", "arguments": arguments}
+            }]}),
+            "tool_calls",
+        )
+        .await;
+        let (stream, request) = read_request(&provider).await;
+        assert!(!request["messages"].to_string().contains(secret));
+        respond_sse(stream, json!({"content":"ok"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    let (session_id, artifact_id) = live_reference.unwrap();
+    let desktop_text = fixture
+        .session
+        .recall_tool_record(
+            &session_id,
+            RecallTarget::Artifact(&artifact_id),
+            RecallAccess::Desktop,
+        )
+        .unwrap();
+    assert_eq!(desktop_text, text);
+
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, request) = read_request(&provider).await;
+        assert!(!request["messages"].to_string().contains(secret));
+        let calls = [
+            ("page", json!({"mode":"lines", "artifact_id":artifact_id, "start_line":801, "line_count":1})),
+            ("args", json!({"mode":"arguments", "tool_call_id":"source", "run_id":"fixture"})),
+        ].into_iter().enumerate().map(|(index,(id,args))| json!({
+            "index":index, "id":id, "type":"function",
+            "function":{"name":"read_tool_result", "arguments":args.to_string()}
+        })).collect::<Vec<_>>();
+        respond_sse(stream, json!({"tool_calls":calls}), "tool_calls").await;
+        let (stream, request) = read_request(&provider).await;
+        let messages = request["messages"].as_array().unwrap();
+        let page = messages[messages.len() - 2]["content"].as_str().unwrap();
+        assert!(page.contains(secret), "{page}");
+        assert!(!page.contains("前面的正文") && !page.contains("后面的正文"));
+        let arguments = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            arguments.contains("file_path") && arguments.contains("recall.txt"),
+            "{arguments}"
+        );
+        respond_sse(stream, json!({"content":"ok"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    let saved = fixture.on_disk();
+    assert!(saved
+        .messages
+        .iter()
+        .filter(
+            |message| matches!(message, Message::Tool { name, .. } if name == "read_tool_result")
+        )
+        .all(|message| matches!(message, Message::Tool { artifact: None, .. })));
+}
+
+#[tokio::test]
 async fn p22_pressure_freezes_only_old_tool_bodies_across_requests() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::with_config(&provider, |cfg| {

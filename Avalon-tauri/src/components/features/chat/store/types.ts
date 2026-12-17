@@ -32,6 +32,7 @@ export interface ChatState {
   sessions: SessionMeta[];
   sessionsLoading: boolean;
   /** 渐进式加载历史游标：当前已加载的最早块号 / 是否还有更早块 / 是否正在加载更早 */
+  historySessionId: string;
   earliestChunk: number | null;
   hasEarlier: boolean;
   loadingEarlier: boolean;
@@ -117,6 +118,7 @@ export const INITIAL_STATE: ChatState = {
   switching: false,
   sessions: [],
   sessionsLoading: true,
+  historySessionId: '',
   earliestChunk: null,
   hasEarlier: false,
   loadingEarlier: false,
