@@ -8,24 +8,24 @@ use crate::session::{ArtifactRef, Message, MessageOrigin, MessageSource, Session
 
 use super::super::first_result::{intent, Intent};
 
-const RECENT_BATCHES: usize = 3;
+pub(in crate::engine::react) const RECENT_BATCHES: usize = 3;
 const MAX_EXCERPT_BYTES: usize = 420;
 const READ_TRUNCATION: &str = "\n...[文件过大，已截断前 5MB]";
 
-pub(super) struct Batch<'a> {
-    pub(super) entries: Vec<Entry<'a>>,
+pub(in crate::engine::react) struct Batch<'a> {
+    pub(in crate::engine::react) entries: Vec<Entry<'a>>,
 }
 
-pub(super) struct Entry<'a> {
-    pub(super) stored: usize,
-    pub(super) artifact: &'a ArtifactRef,
-    pub(super) content: &'a str,
-    pub(super) path: &'a str,
-    pub(super) call_id: &'a str,
+pub(in crate::engine::react) struct Entry<'a> {
+    pub(in crate::engine::react) stored: usize,
+    pub(in crate::engine::react) artifact: &'a ArtifactRef,
+    pub(in crate::engine::react) content: &'a str,
+    pub(in crate::engine::react) path: &'a str,
+    pub(in crate::engine::react) call_id: &'a str,
     excerpt: &'a str,
 }
 
-pub(super) fn batches<'a>(
+pub(in crate::engine::react) fn batches<'a>(
     data: &'a SessionData,
     origin: &MessageOrigin,
     request: &str,
@@ -142,10 +142,6 @@ fn turn_batches<'a>(
                 tool_call_id,
                 name,
                 arguments,
-                success,
-                status,
-                content,
-                artifact,
                 origin: Some(tool_origin),
                 ..
             } = result
@@ -162,36 +158,12 @@ fn turn_batches<'a>(
             {
                 return None;
             }
-            if !old
-                || name != "read_file"
-                || !success
-                || *status != Some(ToolExecutionStatus::Success)
-            {
-                continue;
-            }
-            let (Some(path), Some(artifact)) = (
-                arguments
-                    .get("file_path")
-                    .and_then(serde_json::Value::as_str),
-                artifact,
-            ) else {
-                continue;
-            };
-            if path.trim().is_empty()
-                || duplicates.contains(artifact.id.as_str())
-                || references(request, path, &artifact.id)
-            {
-                continue;
-            }
-            if let Some(excerpt) = original_head(content, artifact) {
-                entries.push(Entry {
-                    stored: start + index + 1,
-                    artifact,
-                    content,
-                    path,
-                    call_id: tool_call_id,
-                    excerpt,
-                });
+            if old {
+                if let Some(entry) = read_entry(result, start + index + 1, request) {
+                    if !duplicates.contains(entry.artifact.id.as_str()) {
+                        entries.push(entry);
+                    }
+                }
             }
         }
         if entries.len() == calls.len() {
@@ -199,6 +171,42 @@ fn turn_batches<'a>(
         }
     }
     Some(batches)
+}
+
+/// 两条路径共用同一证据要求；调用配对由各自的批次边界验证。
+pub(in crate::engine::react) fn read_entry<'a>(
+    message: &'a Message,
+    stored: usize,
+    request: &str,
+) -> Option<Entry<'a>> {
+    let Message::Tool {
+        name,
+        arguments,
+        success: true,
+        status: Some(ToolExecutionStatus::Success),
+        content,
+        artifact: Some(artifact),
+        tool_call_id,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    if name != "read_file" {
+        return None;
+    }
+    let path = arguments.get("file_path")?.as_str()?;
+    if path.trim().is_empty() || references(request, path, &artifact.id) {
+        return None;
+    }
+    Some(Entry {
+        stored,
+        artifact,
+        content,
+        path,
+        call_id: tool_call_id,
+        excerpt: original_head(content, artifact)?,
+    })
 }
 
 fn same_turn(user: &MessageOrigin, message: &MessageOrigin) -> bool {
@@ -224,7 +232,7 @@ fn same_scope(left: &MessageOrigin, right: &MessageOrigin) -> bool {
     }
 }
 
-fn normalize_reference(text: &str) -> String {
+pub(in crate::engine::react) fn normalize_reference(text: &str) -> String {
     text.replace('\\', "/").to_ascii_lowercase()
 }
 
@@ -295,7 +303,7 @@ fn valid_edge(text: &str, max_chars: usize, max_lines: usize, newline_at_cut: bo
         && (lines < max_lines && chars == max_chars || lines == max_lines && newline_at_cut)
 }
 
-pub(super) fn body(entry: &Entry<'_>, receipt: bool) -> String {
+pub(in crate::engine::react) fn body(entry: &Entry<'_>, receipt: bool) -> String {
     let mut text = format!(
         "历史读取成功：{}\n[完整结果: artifact:{}]",
         entry.path, entry.artifact.id

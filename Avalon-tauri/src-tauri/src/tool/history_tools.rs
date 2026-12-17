@@ -207,16 +207,20 @@ pub fn read_session_history(args: &Value, session: &dyn SessionStore, ctx: &Tool
     out.join("\n")
 }
 
+pub(crate) fn tool_result_artifact_id(args: &Value) -> Option<&str> {
+    let raw_id = str_arg(args, "artifact_id").or_else(|| str_arg(args, "id"))?;
+    Some(raw_id.strip_prefix("artifact:").unwrap_or(raw_id).trim())
+}
+
 /// 读取当前会话中工具结果的完整正文。
 ///
 /// artifact id 来自工具消息末尾的 `[完整结果: artifact:xxx]`。只允许读
 /// 当前会话：切换会话后旧 artifact 不再暴露，避免跨会话越权读取。
 pub fn read_tool_result(args: &Value, session: &dyn SessionStore) -> String {
-    let Some(raw_id) = str_arg(args, "artifact_id").or_else(|| str_arg(args, "id")) else {
+    let Some(artifact_id) = tool_result_artifact_id(args) else {
         return "参数错误: 缺少 artifact_id（来自工具消息里的 [完整结果: artifact:xxx]）"
             .to_string();
     };
-    let artifact_id = raw_id.strip_prefix("artifact:").unwrap_or(raw_id).trim();
 
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = args

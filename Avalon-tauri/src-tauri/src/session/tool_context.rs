@@ -101,6 +101,18 @@ struct Batches {
     peak_projected_gap_tokens: usize,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct ActiveLayerStats {
+    pub evaluations: usize,
+    pub hard_evaluations: usize,
+    pub cooldown_skips: usize,
+    pub examined: usize,
+    pub l1: usize,
+    pub l2: usize,
+    pub estimated_saved_tokens: usize,
+    pub fallback_batches: usize,
+}
+
 pub(crate) struct ToolContextObserver {
     limits: Watermarks,
     history: ToolTokens,
@@ -110,6 +122,7 @@ pub(crate) struct ToolContextObserver {
     totals: Totals,
     batches: Batches,
     history_projection_fallbacks: usize,
+    active_layers: Option<ActiveLayerStats>,
 }
 
 impl ToolContextObserver {
@@ -123,6 +136,7 @@ impl ToolContextObserver {
             totals: Totals::default(),
             batches: Batches::default(),
             history_projection_fallbacks: 0,
+            active_layers: None,
         })
     }
 
@@ -139,6 +153,10 @@ impl ToolContextObserver {
 
     pub fn history_projection_fallbacks(&mut self, count: usize) {
         self.history_projection_fallbacks += count;
+    }
+
+    pub fn active_layers(&mut self, stats: ActiveLayerStats) {
+        self.active_layers = Some(stats);
     }
 
     pub fn appended(&mut self, messages: usize, started: Instant) {
@@ -254,6 +272,7 @@ impl Drop for ToolContextObserver {
                 "timing": self.timing, "provider": self.provider,
                 "batches": self.batches,
                 "history_projection_fallbacks": self.history_projection_fallbacks,
+                "active_layers": self.active_layers,
             }));
         }
     }

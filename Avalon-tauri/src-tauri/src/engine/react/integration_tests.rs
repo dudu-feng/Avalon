@@ -752,3 +752,384 @@ async fn p22_pressure_freezes_only_old_tool_bodies_across_requests() {
             .unwrap();
     assert_eq!(result.unwrap(), RunOutcome::Completed);
 }
+
+fn sse_tool_call(index: usize, id: &str, name: &str, arguments: Value) -> Value {
+    json!({"index": index, "id": id, "type": "function", "function": {
+        "name": name, "arguments": arguments.to_string()
+    }})
+}
+
+#[tokio::test]
+async fn p23_active_pressure_shortens_only_old_batch_and_reuses_it_next_turn() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.models[0].context_window = Some(28_000);
+        cfg.models[0].max_output_tokens = Some(512);
+        cfg.session_memory.safety_margin_ratio = 0.0;
+        cfg.session_memory.compress_threshold = 18_000;
+        cfg.session_memory.compress_trigger_ratio = 1.0;
+        cfg.session_memory.tool_context_mode = ToolContextMode::Auto;
+        cfg.session_memory.tool_context_max_tokens = 1_000;
+        cfg.tools.workspace_roots = Some(vec![cfg.paths.data_root.display().to_string()]);
+    });
+    let cfg = fixture.config.get();
+    let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
+    let small = fixture.root.join("small.txt");
+    std::fs::write(&small, "短文件").unwrap();
+    let old_paths = [
+        fixture.root.join("old-a.txt"),
+        fixture.root.join("old-b.txt"),
+    ];
+    let recent = fixture.root.join("recent.txt");
+    let original = format!("{}正文中段{}", "原".repeat(1_300), "尾".repeat(1_500));
+    for path in old_paths.iter().chain(std::iter::once(&recent)) {
+        std::fs::write(path, &original).unwrap();
+    }
+    let tools = crate::tool::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_session(fixture.session.clone());
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut event_results = Vec::new();
+    let run = fixture.run(&tools, &mut cancel, |event| {
+        if let EngineEvent::ToolResult { id, result, .. } = event {
+            event_results.push((id, result));
+        }
+    });
+    let mock = async {
+        let (mut stream, mut request) = read_request(&provider).await;
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "read_tool_result"));
+        let schema_tokens = estimate_tools_tokens(request["tools"].as_array().unwrap());
+        let base_len = request["messages"].as_array().unwrap().len();
+        let old_ids = ["old-a", "old-b"];
+        let old_batch = old_ids
+            .iter()
+            .zip(&old_paths)
+            .enumerate()
+            .map(|(index, (id, path))| {
+                sse_tool_call(index, id, "read_file", json!({"file_path": path}))
+            })
+            .collect::<Vec<_>>();
+        for index in 0..11 {
+            let calls = if index == 8 {
+                old_batch.clone()
+            } else {
+                let path = if index < 8 { &small } else { &recent };
+                vec![sse_tool_call(
+                    0,
+                    &format!("read-{index}"),
+                    "read_file",
+                    json!({"file_path": path}),
+                )]
+            };
+            respond_sse(stream, json!({"tool_calls": calls}), "tool_calls").await;
+            let (next, received) = read_request(&provider).await;
+            assert_eq!(received["stream"], true);
+            let prev = request["messages"].as_array().unwrap();
+            let sent = received["messages"].as_array().unwrap();
+            assert_eq!(sent.len(), prev.len() + 1 + calls.len());
+            assert_eq!(&sent[..prev.len()], prev);
+            stream = next;
+            request = received;
+        }
+
+        // 旧批仍在三批窗口内。新增一个真实文件预览，把未改写请求推过自定义高压线。
+        let before = request["messages"].as_array().unwrap();
+        let before_tokens = estimate_messages_tokens(before) + schema_tokens;
+        let padding_tokens = budget
+            .trigger_tokens
+            .checked_sub(before_tokens + 1_250)
+            .unwrap();
+        let call = sse_tool_call(
+            0,
+            "recent",
+            "read_file",
+            json!({
+                "file_path": recent, "padding": "x".repeat(padding_tokens * 7 / 2)
+            }),
+        );
+        let before_pressure = serde_json::to_value(fixture.on_disk().messages).unwrap();
+        respond_sse(stream, json!({"tool_calls": [call]}), "tool_calls").await;
+        let (stream, pressured) = read_request(&provider).await;
+        assert_eq!(pressured["stream"], true);
+        let sent = pressured["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), before.len() + 2);
+        let mut restored = sent.clone();
+        let mut shortened = Vec::new();
+        for id in old_ids {
+            let index = before.iter().position(|m| m["tool_call_id"] == id).unwrap();
+            let body = sent[index]["content"].as_str().unwrap();
+            assert!(body.starts_with("历史读取成功"), "{id} was not shortened");
+            assert!(
+                estimate_message_tokens(&sent[index]) < estimate_message_tokens(&before[index])
+            );
+            shortened.push(sent[index].clone());
+            restored[index]["content"] = before[index]["content"].clone();
+        }
+        assert_eq!(&restored[..before.len()], before);
+        let baseline_tokens = estimate_messages_tokens(&restored) + schema_tokens;
+        assert!((budget.trigger_tokens..=budget.input_budget).contains(&baseline_tokens));
+        let saved = baseline_tokens - estimate_messages_tokens(sent) - schema_tokens;
+        println!("P2.3 同轮工具结果缩短 1 批，估算节省 {saved} token");
+
+        let disk = fixture.on_disk();
+        let persisted = serde_json::to_value(&disk.messages).unwrap();
+        assert_eq!(
+            &persisted.as_array().unwrap()[..before_pressure.as_array().unwrap().len()],
+            before_pressure.as_array().unwrap()
+        );
+        assert_eq!(&restored[base_len..], &build_history_messages(&disk)[1..]);
+        let Message::Tool {
+            artifact: Some(reference),
+            ..
+        } = disk.messages.last().unwrap()
+        else {
+            panic!("recent result must have a real artifact");
+        };
+        let call = sse_tool_call(
+            0,
+            "reread",
+            "read_tool_result",
+            json!({
+                "artifact_id": reference.id, "offset": 1_300, "limit": 4
+            }),
+        );
+        respond_sse(stream, json!({"tool_calls": [call]}), "tool_calls").await;
+        let (stream, reread) = read_request(&provider).await;
+        assert_eq!(reread["stream"], true);
+        let replayed = reread["messages"].as_array().unwrap();
+        assert_eq!(replayed.len(), sent.len() + 2);
+        assert_eq!(&replayed[..sent.len()], sent);
+        let page = replayed.last().unwrap();
+        assert_eq!(page["tool_call_id"], "reread");
+        assert!(page["content"]
+            .as_str()
+            .unwrap()
+            .contains("\n\n正文中段\n\n"));
+        assert_eq!(
+            &replayed[sent.len()..],
+            &build_history_messages(&fixture.on_disk())[disk.messages.len()..]
+        );
+        let disk_before_finish = serde_json::to_value(fixture.on_disk().messages).unwrap();
+        respond_sse(stream, json!({"content": "answer"}), "stop").await;
+        (shortened, disk_before_finish)
+    };
+    let (result, (shortened, disk_before_finish)) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .expect("P2.3 SSE fixture timed out");
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    let disk = fixture.on_disk();
+    assert_eq!(disk.compress_round, 0);
+    let (answer, previous) = disk.messages.split_last().unwrap();
+    assert!(matches!(answer, Message::Assistant { content, .. } if content == "answer"));
+    assert_eq!(serde_json::to_value(previous).unwrap(), disk_before_finish);
+    for message in &disk.messages {
+        if let Message::Tool {
+            tool_call_id,
+            content,
+            artifact,
+            model_projection,
+            status,
+            ..
+        } = message
+        {
+            assert_eq!(*status, Some(ToolExecutionStatus::Success));
+            assert!(event_results
+                .iter()
+                .any(|(id, result)| id == tool_call_id && result == content));
+            assert!(model_projection.is_none());
+            if let Some(reference) = artifact {
+                assert_eq!(*content, build_preview(&reference.id, &original).unwrap());
+                assert_eq!(
+                    fixture
+                        .session
+                        .read_tool_artifact(&reference.id, 0, 20_000)
+                        .unwrap()
+                        .content,
+                    original
+                );
+            }
+        }
+    }
+
+    // 提高压力线。如果本轮未晋升已发送的正文，P2.2 在低压下也不会重新生成。
+    let mut cfg = cfg;
+    cfg.session_memory.compress_threshold = 0;
+    cfg.models[0].context_window = Some(64_000);
+    let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
+    let _ = fixture.config.save(cfg).unwrap();
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(request["stream"], true);
+        let messages = request["messages"].as_array().unwrap();
+        let mut expected = build_history_messages(&disk);
+        let schema = estimate_tools_tokens(request["tools"].as_array().unwrap());
+        let baseline_tokens = schema
+            + estimate_messages_tokens(&expected)
+            + estimate_message_tokens(&messages[0])
+            + estimate_message_tokens(messages.last().unwrap());
+        assert!(baseline_tokens < budget.input_budget * 85 / 100);
+        for frozen in shortened {
+            let original = expected
+                .iter_mut()
+                .find(|message| message["tool_call_id"] == frozen["tool_call_id"])
+                .unwrap();
+            *original = frozen;
+        }
+        assert_eq!(&messages[1..messages.len() - 1], &expected);
+        respond_sse(stream, json!({"content": "next answer"}), "stop").await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, mock) })
+            .await
+            .expect("P2.3 replay fixture timed out");
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+}
+
+#[tokio::test]
+async fn p23_hard_budget_rebuilds_once_then_rejects_oversized_protected_arguments() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.models[0].context_window = Some(24_000);
+        cfg.models[0].max_output_tokens = Some(512);
+        cfg.session_memory.safety_margin_ratio = 0.0;
+        cfg.session_memory.compress_threshold = 0;
+        cfg.session_memory.compress_trigger_ratio = 1.0;
+        cfg.session_memory.preserve_recent_rounds = 0;
+        cfg.session_memory.tool_context_mode = ToolContextMode::Auto;
+        cfg.tools.workspace_roots = Some(vec![cfg.paths.data_root.display().to_string()]);
+    });
+    let cfg = fixture.config.get();
+    let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
+    let marker = "earlier history to summarize";
+    let old_input = format!("{marker}\n{}", "h".repeat(16_000));
+    fixture
+        .session
+        .update_current_session(&[history::user_entry(&old_input, None, "")])
+        .unwrap();
+    let path = fixture.root.join("protected.txt");
+    let original = "受保护的文件正文".repeat(600);
+    std::fs::write(&path, &original).unwrap();
+    let tools = crate::tool::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_session(fixture.session.clone());
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut rounds = 0;
+    let mut compressions = 0;
+    let mut completed_compressions = 0;
+    let run = fixture.run(&tools, &mut cancel, |event| match event {
+        EngineEvent::RoundStart => rounds += 1,
+        EngineEvent::CompressStart => compressions += 1,
+        EngineEvent::CompressDone { success: true, .. } => completed_compressions += 1,
+        _ => {}
+    });
+    let mock = async {
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(request["stream"], true);
+        let schema = estimate_tools_tokens(request["tools"].as_array().unwrap());
+        let before = estimate_messages_tokens(request["messages"].as_array().unwrap()) + schema;
+        // 参数用尽余量后，受保护的文件预览会使请求超限。压缩旧历史足以释放容量。
+        let padding_tokens = budget.input_budget.checked_sub(before).unwrap();
+        let call = sse_tool_call(
+            0,
+            "protected",
+            "read_file",
+            json!({
+                "file_path": path, "padding": "x".repeat(padding_tokens * 7 / 2)
+            }),
+        );
+        respond_sse(stream, json!({"tool_calls": [call]}), "tool_calls").await;
+
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(request["stream"], false);
+        let input = request["messages"][1]["content"].as_str().unwrap();
+        assert!(input.contains(marker));
+        assert!(!input.contains("fixture question"));
+        assert!(!input.contains("protected.txt"));
+        let summary = json!({"choices": [{"message": {"content":
+            json!({"title": "Earlier history", "summary": [marker]}).to_string()
+        }}]});
+        respond(stream, "200 OK", "application/json", &summary.to_string()).await;
+
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(request["stream"], true);
+        let rebuilt = request["messages"].as_array().unwrap();
+        assert!(estimate_messages_tokens(rebuilt) + schema <= budget.input_budget);
+        let disk = fixture.on_disk();
+        assert_eq!(disk.compress_round, 1);
+        assert_batch(
+            &disk.messages,
+            &[("protected", ToolExecutionStatus::Success)],
+        );
+        assert_eq!(rebuilt.len(), disk.messages.len() + 2);
+        assert_eq!(&rebuilt[2..], &build_history_messages(&disk));
+        let call = sse_tool_call(
+            0,
+            "oversized",
+            "read_file",
+            json!({
+                "file_path": path, "padding": "x".repeat(100_000)
+            }),
+        );
+        respond_sse(stream, json!({"tool_calls": [call]}), "tool_calls").await;
+
+        let (_, unexpected) = read_request(&provider).await;
+        panic!(
+            "preflight sent an extra request with stream={}",
+            unexpected["stream"]
+        );
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            _ = mock => unreachable!(),
+            result = run => result,
+        }
+    })
+    .await
+    .expect("P2.3 hard budget fixture timed out");
+    let Err(error) = result else {
+        panic!("protected tool arguments must exceed the hard input budget");
+    };
+    assert!(error.to_string().contains("超过模型输入预算"));
+    assert_eq!((rounds, compressions, completed_compressions), (2, 1, 1));
+    let disk = fixture.on_disk();
+    assert_eq!(disk.compress_round, 1);
+    assert_eq!(disk.messages.len(), 5);
+    assert_batch(
+        &disk.messages[..3],
+        &[("protected", ToolExecutionStatus::Success)],
+    );
+    assert!(
+        matches!(&disk.messages[3], Message::Assistant { tool_calls: Some(calls), .. }
+        if calls.len() == 1 && calls[0].id == "oversized")
+    );
+    for (id, index) in [("protected", 2), ("oversized", 4)] {
+        let Message::Tool {
+            artifact: Some(reference),
+            content,
+            model_projection: None,
+            status: Some(ToolExecutionStatus::Success),
+            tool_call_id,
+            ..
+        } = &disk.messages[index]
+        else {
+            panic!("{id} must retain its original artifact preview");
+        };
+        assert_eq!(tool_call_id, id);
+        assert_eq!(*content, build_preview(&reference.id, &original).unwrap());
+        assert_eq!(
+            fixture
+                .session
+                .read_tool_artifact(&reference.id, 0, 20_000)
+                .unwrap()
+                .content,
+            original
+        );
+    }
+}

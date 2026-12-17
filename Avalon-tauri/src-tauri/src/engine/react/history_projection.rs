@@ -10,7 +10,7 @@ use crate::session::context::{estimate_text_tokens, ContextBudget, MessageTokens
 use crate::session::tool_context::Watermarks;
 use crate::session::{ArtifactRef, Message, MessageOrigin, MessageSource, SessionData};
 
-mod candidate;
+pub(super) mod candidate;
 use candidate::{batches, body, Batch};
 
 const CACHE_BYTES: usize = 256 * 1024;
@@ -33,15 +33,29 @@ impl From<&MessageOrigin> for Scope {
     }
 }
 
-struct Frozen {
+pub(super) struct Frozen {
     scope: Scope,
     fingerprint: u64,
-    bodies: Vec<Option<String>>,
-    receipt: bool,
+    pub(super) bodies: Vec<Option<String>>,
+    pub(super) receipt: bool,
 }
 
 impl Frozen {
-    fn bytes(&self, id: &str) -> usize {
+    pub(super) fn for_batch(
+        batch: &Batch<'_>,
+        origin: &MessageOrigin,
+        bodies: Vec<Option<String>>,
+        receipt: bool,
+    ) -> Self {
+        Self {
+            scope: Scope::from(origin),
+            fingerprint: fingerprint(batch),
+            bodies,
+            receipt,
+        }
+    }
+
+    pub(super) fn bytes(&self, id: &str) -> usize {
         std::mem::size_of::<Self>()
             + id.len() * 2
             + self.scope.1.as_ref().map_or(0, String::len)
@@ -69,14 +83,14 @@ struct Checkpoint {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Pressure {
+pub(super) enum Pressure {
     #[default]
     None,
     High,
     Hard,
 }
 
-fn pressure(request: usize, budget: ContextBudget, anchor: usize) -> Pressure {
+pub(super) fn pressure(request: usize, budget: ContextBudget, anchor: usize) -> Pressure {
     if budget.input_budget == 0 {
         Pressure::None
     } else if request > budget.input_budget {
@@ -147,6 +161,42 @@ fn replace(messages: &mut [Value], base: &mut MessageTokens, index: usize, text:
 }
 
 impl HistoryProjection {
+    pub(super) fn room(&self, session: &str) -> usize {
+        if session != self.session {
+            return CACHE_BYTES;
+        }
+        CACHE_BYTES.saturating_sub(
+            self.frozen
+                .iter()
+                .map(|(id, frozen)| frozen.bytes(id))
+                .sum::<usize>(),
+        )
+    }
+
+    pub(super) fn promote(
+        &mut self,
+        session: &str,
+        entries: impl Iterator<Item = (String, Frozen)>,
+    ) {
+        self.set_session(session);
+        let mut remaining = self.room(session);
+        for (id, frozen) in entries {
+            let bytes = frozen.bytes(&id);
+            if bytes <= remaining && !self.frozen.contains_key(&id) {
+                self.frozen.insert(id, frozen);
+                remaining -= bytes;
+            }
+        }
+    }
+
+    fn set_session(&mut self, session: &str) {
+        if self.session != session {
+            self.session = session.to_string();
+            self.frozen.clear();
+            self.checkpoint = None;
+        }
+    }
+
     /// `anchor=None` 表示历史压缩重组，只允许复用。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
@@ -166,11 +216,7 @@ impl HistoryProjection {
         if data.id.is_empty() {
             return pending;
         }
-        if self.session != data.id {
-            self.session.clone_from(&data.id);
-            self.frozen.clear();
-            self.checkpoint = None;
-        }
+        self.set_session(&data.id);
         let started = Instant::now();
         let before = base.total;
         let initial = anchor.map_or(Pressure::None, |anchor| pressure(before, budget, anchor));

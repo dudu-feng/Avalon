@@ -41,6 +41,7 @@ use super::{until_stopped, RunContext, RunOutcome, UserInput};
 #[cfg(all(test, avalon_local_tests))]
 pub(crate) use crate::tool::tool_failed;
 
+mod active_projection;
 mod first_result;
 pub(crate) mod history_projection;
 #[cfg(test)]
@@ -218,6 +219,9 @@ where
     } else {
         first_result::Intent::Preserve
     };
+    let mut active_projection = (intent != first_result::Intent::Preserve
+        && tool_offered(&tools_schema, "read_file"))
+        .then(|| active_projection::ActiveProjection::new(input.for_history));
     let model = cfg
         .active_model_config()
         .cloned()
@@ -338,6 +342,29 @@ where
     let mut last_round_usage = TokenUsage::default();
     let mut last_round_model = model_name.clone();
     while !tool_execution_stopped(cancel) {
+        if let (Some(active), Some(water)) = (&mut active_projection, &watermarks) {
+            active.revalidate(
+                &persisted,
+                &mut messages[base_len..],
+                &mut current,
+                false,
+                |artifact| session.tool_artifact_available(&session_data.id, artifact),
+            );
+            if active.capacity_needed(&base, &current, budget, water) {
+                let cache_room = history_projection.lock().unwrap().room(&session_data.id);
+                active.relieve(
+                    &persisted,
+                    &mut messages[base_len..],
+                    &base,
+                    &mut current,
+                    budget,
+                    water,
+                    cache_room,
+                    &origin,
+                    |artifact| session.tool_artifact_available(&session_data.id, artifact),
+                );
+            }
+        }
         let mut estimated = base.total.saturating_add(current.total);
         if !tried_history_compression
             && !session_data.messages.is_empty()
@@ -406,6 +433,15 @@ where
                         base = new_base;
                         compacted.extend(in_flight);
                         messages = compacted;
+                        if let Some(active) = &mut active_projection {
+                            active.revalidate(
+                                &persisted,
+                                &mut messages[base_len..],
+                                &mut current,
+                                true,
+                                |artifact| session.tool_artifact_available(&session_data.id, artifact),
+                            );
+                        }
                         estimated = base.total.saturating_add(current.total);
                     }
                     Err(error) => {
@@ -416,6 +452,9 @@ where
             }
         }
         if let Some(obs) = &mut observer {
+            if let Some(active) = &active_projection {
+                obs.active_layers(active.stats);
+            }
             obs.observe(base.tools, current.tools, estimated);
         }
         if estimated > budget.input_budget {
@@ -513,6 +552,7 @@ where
             break;
         }
 
+        let active_before = active_projection.as_ref().map(|_| current.tools.tokens());
         // 追加 assistant 消息（tool_calls 转 OpenAI 格式，arguments 序列化为字符串）
         append_message(
             &mut messages,
@@ -602,6 +642,15 @@ where
         }
         session.update_current_session(&persisted[committed..])?;
         committed = persisted.len();
+        if let (Some(active), Some(before)) = (&mut active_projection, active_before) {
+            let count = result.tool_calls.len();
+            active.record(
+                committed - count..committed,
+                messages.len() - base_len - count,
+                &persisted,
+                current.tools.tokens().saturating_sub(before),
+            );
+        }
         batch_number += 1;
         if all_blocked {
             blocked_tool_round = true;
@@ -662,6 +711,9 @@ where
         anyhow::bail!(message);
     }
 
+    if let Some(active) = active_projection {
+        active.finish(&session_data.id, &mut history_projection.lock().unwrap());
+    }
     on_event(EngineEvent::Done {
         result: last_result,
     });
