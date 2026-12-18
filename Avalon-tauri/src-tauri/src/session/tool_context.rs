@@ -113,6 +113,20 @@ pub(crate) struct ActiveLayerStats {
     pub fallback_batches: usize,
 }
 
+#[derive(Default, Debug, Clone, Copy, serde::Serialize)]
+pub(crate) struct ChainStats {
+    pub batches: usize,
+    pub reused: usize,
+    pub fallbacks: usize,
+    pub argument_tokens: usize,
+    pub result_tokens: usize,
+    pub protocol_tokens: usize,
+    pub record_tokens: usize,
+    pub saved_tokens: usize,
+    pub first_changed: Option<usize>,
+    pub prefix_tokens: usize,
+}
+
 pub(crate) struct ToolContextObserver {
     limits: Watermarks,
     history: ToolTokens,
@@ -123,6 +137,7 @@ pub(crate) struct ToolContextObserver {
     batches: Batches,
     history_projection_fallbacks: usize,
     active_layers: Option<ActiveLayerStats>,
+    chains: Option<ChainStats>,
 }
 
 impl ToolContextObserver {
@@ -137,6 +152,7 @@ impl ToolContextObserver {
             batches: Batches::default(),
             history_projection_fallbacks: 0,
             active_layers: None,
+            chains: None,
         })
     }
 
@@ -159,6 +175,10 @@ impl ToolContextObserver {
         self.active_layers = Some(stats);
     }
 
+    pub fn chains(&mut self, stats: ChainStats) {
+        self.chains = (stats.batches > 0 || stats.fallbacks > 0).then_some(stats);
+    }
+
     pub fn appended(&mut self, messages: usize, started: Instant) {
         self.timing.appended_messages += messages;
         self.timing.append_estimate_us += started.elapsed().as_micros() as u64;
@@ -179,6 +199,9 @@ impl ToolContextObserver {
         }
         if let Some(usage) = usage {
             self.provider += usage;
+        }
+        if let Some(chains) = self.chains {
+            log::debug!(target: "tool_context", "chain_request projection={chains:?} provider_usage={usage:?}");
         }
     }
 
@@ -273,6 +296,7 @@ impl Drop for ToolContextObserver {
                 "batches": self.batches,
                 "history_projection_fallbacks": self.history_projection_fallbacks,
                 "active_layers": self.active_layers,
+                "chains": self.chains,
             }));
         }
     }

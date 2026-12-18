@@ -330,7 +330,7 @@ pub(crate) fn build_history_messages_with_projection(
     render_history_messages(data, Some(choose), None)
 }
 
-/// 记录工具结果在实际请求中的位置，跳过的空助手消息不会占用位置。
+/// 记录工具调用及其结果在请求中的位置，跳过的空助手消息不会占用位置。
 pub(crate) fn build_indexed_history_messages(
     data: &SessionData,
     choose: &ProjectionCheck<'_>,
@@ -368,6 +368,9 @@ fn render_history_messages(
                 ..
             } => match tool_calls {
                 Some(calls) if !calls.is_empty() => {
+                    if let Some((positions, offset)) = positions.as_mut() {
+                        positions[stored] = Some(*offset + out.len());
+                    }
                     let calls: Vec<Value> = calls
                         .iter()
                         .map(|call| {

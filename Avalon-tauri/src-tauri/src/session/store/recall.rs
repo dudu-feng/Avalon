@@ -13,7 +13,7 @@ use crate::session::{
 
 const MAX_RAW_CHUNKS: usize = 64;
 const MAX_RAW_ENTRIES: usize = 256;
-const MAX_RECORD_FILE: usize = 8 * 1024 * 1024;
+pub(super) const MAX_RECORD_FILE: usize = 8 * 1024 * 1024;
 const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const UNAVAILABLE: &str = "工具记录不可用或无法验证访问权限";
@@ -260,7 +260,7 @@ fn read_record_file(root: &Path, path: &Path, budget: &mut usize) -> Result<Opti
     Ok(text)
 }
 
-fn read_file(root: &Path, path: &Path, limit: usize) -> Result<Option<String>> {
+pub(super) fn read_file(root: &Path, path: &Path, limit: usize) -> Result<Option<String>> {
     let Some(meta) = checked_metadata(root, path)? else {
         return Ok(None);
     };
@@ -292,7 +292,7 @@ fn open_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-fn checked_metadata(root: &Path, path: &Path) -> Result<Option<Metadata>> {
+pub(super) fn checked_metadata(root: &Path, path: &Path) -> Result<Option<Metadata>> {
     let mut full = root.to_path_buf();
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
@@ -313,7 +313,7 @@ fn checked_metadata(root: &Path, path: &Path) -> Result<Option<Metadata>> {
     anyhow::bail!(UNAVAILABLE)
 }
 
-fn is_redirect(meta: &Metadata) -> bool {
+pub(super) fn is_redirect(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

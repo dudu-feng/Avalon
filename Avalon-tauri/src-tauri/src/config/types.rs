@@ -125,6 +125,9 @@ pub struct ModelConfig {
     /// 单次请求预留的最大输出 token。缺省时回退 [session_memory].max_output_tokens
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<usize>,
+    /// 是否允许在 auto 模式下超出输入硬预算时合并工具链。
+    #[serde(default)]
+    pub tool_context_chain_merge: bool,
 }
 
 /// 全局 LLM 行为参数（所有模型共享）

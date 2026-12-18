@@ -5,7 +5,7 @@
 }
 
 /* 能力开关横跨整行，避免挤在半栏里被误读成连接参数 */
-.visionRow {
+.switchRow {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
@@ -17,18 +17,18 @@
   background: var(--muted);
 }
 
-.visionText {
+.switchText {
   display: grid;
   gap: 4px;
   min-width: 0;
 }
 
-.visionLabel {
+.switchLabel {
   font: 500 13px/1.3 var(--font-sans);
   color: var(--foreground);
 }
 
-.visionHint {
+.switchHint {
   font-size: 12px;
   line-height: 1.5;
   color: var(--muted-foreground);

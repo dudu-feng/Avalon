@@ -74,6 +74,7 @@ impl LlmClient {
     ) -> Result<ChatResult> {
         self.chat_stream_observed(messages, tools, None, on_event)
             .await
+            .map(|(result, _)| result)
     }
 
     pub(crate) async fn chat_stream_observed(
@@ -82,7 +83,7 @@ impl LlmClient {
         tools: &[Value],
         mut json_elapsed: Option<&mut Duration>,
         mut on_event: impl FnMut(StreamEvent),
-    ) -> Result<ChatResult> {
+    ) -> Result<(ChatResult, bool)> {
         let started = json_elapsed.as_ref().map(|_| Instant::now());
         let mut body = json!({
             "model": self.model.modelname,
@@ -102,6 +103,7 @@ impl LlmClient {
         let resp = self.post(&body, true, json_elapsed).await?;
 
         let mut usage = TokenUsage::default();
+        let mut stopped_normally = false;
         let mut thought = String::new();
         let mut message = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -122,7 +124,7 @@ impl LlmClient {
 
                 while let Some((event, rest)) = take_sse_event(&sse_buf) {
                     sse_buf = rest;
-                    if let Some(delta) = sse_delta(&event) {
+                    if let Some(delta) = sse_delta(&event, &mut stopped_normally) {
                         apply_delta(
                             &delta,
                             &mut thought,
@@ -146,7 +148,7 @@ impl LlmClient {
 
         // 处理无尾随空行的残余事件（通常是最后一个 usage / [DONE]）；
         if !sse_buf.trim().is_empty() {
-            if let Some(delta) = sse_delta(&sse_buf) {
+            if let Some(delta) = sse_delta(&sse_buf, &mut stopped_normally) {
                 apply_delta(
                     &delta,
                     &mut thought,
@@ -177,7 +179,7 @@ impl LlmClient {
         on_event(StreamEvent::Done {
             result: result.clone(),
         });
-        Ok(result)
+        Ok((result, stopped_normally))
     }
 
     /// 压缩层：非流式，低温度 JSON。
@@ -304,7 +306,7 @@ pub(crate) fn take_sse_event(buf: &str) -> Option<(String, String)> {
 }
 
 /// 从 SSE 事件中提取 delta 对象（choices[0].delta，无则返回 None）。
-pub(crate) fn sse_delta(event: &str) -> Option<Value> {
+fn sse_delta(event: &str, stopped_normally: &mut bool) -> Option<Value> {
     for line in event.lines() {
         let line = line.trim();
         if let Some(data) = line.strip_prefix("data:") {
@@ -313,7 +315,11 @@ pub(crate) fn sse_delta(event: &str) -> Option<Value> {
                 return None;
             }
             let v: Value = serde_json::from_str(data).ok()?;
-            return Some(v["choices"][0]["delta"].clone());
+            let choice = &v["choices"][0];
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                *stopped_normally = reason == "stop";
+            }
+            return choice.get("delta").cloned();
         }
     }
     None

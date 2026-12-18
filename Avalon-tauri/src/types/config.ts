@@ -147,6 +147,8 @@ export interface ModelConfig {
   context_window?: number;
   /** 单次请求预留的最大输出 token。缺省回退 session_memory.max_output_tokens */
   max_output_tokens?: number;
+  /** 是否允许在 auto 模式下超出输入硬预算时合并工具链。缺省关闭 */
+  tool_context_chain_merge?: boolean;
 }
 
 /** 顶层配置：整体映射 Avalon-config.toml */

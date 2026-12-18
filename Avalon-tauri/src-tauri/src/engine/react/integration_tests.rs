@@ -1240,3 +1240,205 @@ async fn p23_hard_budget_rebuilds_once_then_rejects_oversized_protected_argument
         );
     }
 }
+
+#[tokio::test]
+async fn p4_replaces_complete_old_write_and_recalls_saved_arguments() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.models[0].context_window = Some(18_000);
+        cfg.models[0].max_output_tokens = Some(512);
+        cfg.models[0].tool_context_chain_merge = true;
+        cfg.session_memory.safety_margin_ratio = 0.0;
+        cfg.session_memory.compress_threshold = 0;
+        cfg.session_memory.compress_trigger_ratio = 1.0;
+        cfg.session_memory.preserve_recent_rounds = 5;
+        cfg.session_memory.tool_context_mode = ToolContextMode::Auto;
+    });
+    let original = "旧写入内容".repeat(4_000);
+    let args = json!({"file_path":"previous.txt", "content":original});
+    let receipt = format!(
+        "文件 {} 写入成功",
+        fixture.root.join("previous.txt").display()
+    );
+    let cfg = fixture.config.get();
+    let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
+    let marker = "重组测试的旧消息";
+    let old_text = format!("{marker}\n{}", "早".repeat(4_000));
+    let mut history = vec![history::user_entry(&old_text, None, "")];
+    for index in 0..4 {
+        let mut origin = MessageOrigin::desktop_owner();
+        origin.run_id = Some(format!("stored_run_{index}"));
+        let (name, arguments, output) = if index == 0 {
+            ("write_file", args.clone(), receipt.as_str())
+        } else {
+            ("list_scheduled_tasks", json!({}), "当前无定时任务")
+        };
+        let call = crate::llm::ToolCall {
+            id: format!("stored_call_{index}"),
+            name: name.into(),
+            arguments,
+        };
+        let mut result = history::tool_entry(
+            &call.id,
+            name,
+            call.arguments.clone(),
+            true,
+            output,
+            None,
+            &origin,
+        );
+        if let Message::Tool { status, .. } = &mut result {
+            *status = Some(ToolExecutionStatus::Success);
+        }
+        let response = |message: &str, tool_calls| ChatResult {
+            message: message.into(),
+            thought: String::new(),
+            tool_calls,
+            usage: Default::default(),
+            model: String::new(),
+        };
+        let mut done = origin.clone();
+        done.extra.insert("run_status".into(), json!("completed"));
+        history.extend([
+            history::user_entry("处理上一项工作", Some(origin.clone()), ""),
+            history::assistant_entry(&response("执行之前的说明", vec![call]), &origin),
+            result,
+            history::assistant_entry(&response("上一项工作完成", Vec::new()), &done),
+        ]);
+    }
+    fixture.session.update_current_session(&history).unwrap();
+    let tools = crate::tool::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_session(fixture.session.clone());
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut work = String::new();
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, first) = read_request(&provider).await;
+        let messages = first["messages"].as_array().unwrap();
+        let record = messages
+            .iter()
+            .find(|message| {
+                message["role"] == "assistant"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("stored_call_0"))
+            })
+            .expect("缺少已合并工作记录");
+        let native = build_history_messages(&fixture.on_disk());
+        let saved_tokens =
+            estimate_messages_tokens(&native[2..4]) - estimate_message_tokens(record);
+        assert!(saved_tokens > 10_000);
+        println!("P4 单批旧写入估算节省 {saved_tokens} token");
+        work = record["content"].as_str().unwrap().to_owned();
+        assert!(
+            work.contains("执行之前的说明")
+                && work.contains("previous.txt")
+                && work.contains("stored_run_0")
+        );
+        assert!(!first.to_string().contains("旧写入内容"));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["content"] == "上一项工作完成")
+                .count(),
+            4
+        );
+        assert!(!messages
+            .iter()
+            .any(|message| message["tool_call_id"] == "stored_call_0"));
+        for id in ["stored_call_1", "stored_call_2", "stored_call_3"] {
+            let at = messages
+                .iter()
+                .position(|message| message["tool_calls"][0]["id"] == id)
+                .unwrap();
+            assert_eq!(messages[at + 1]["tool_call_id"], id);
+        }
+        respond_sse(stream, json!({"content":"已完成"}), "stop").await;
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+    let saved = fixture.on_disk();
+    assert_eq!(
+        serde_json::to_value(&saved.messages[..history.len()]).unwrap(),
+        serde_json::to_value(history).unwrap()
+    );
+    let Some(Message::Assistant {
+        origin: Some(final_origin),
+        ..
+    }) = saved.messages.last()
+    else {
+        panic!("缺少最后的助手答复");
+    };
+    assert_eq!(final_origin.extra["run_status"], "completed");
+
+    let run = fixture.run(&tools, &mut cancel, |_| {});
+    let mock = async {
+        let (stream, request) = read_request(&provider).await;
+        let messages = request["messages"].as_array().unwrap();
+        let repeated = messages
+            .iter()
+            .filter(|message| message["content"] == work)
+            .count();
+        assert_eq!(repeated, 1);
+        let schema = estimate_tools_tokens(request["tools"].as_array().unwrap());
+        let before = estimate_messages_tokens(messages) + schema;
+        let padding = "填".repeat(budget.input_budget.checked_sub(before).unwrap() + 500);
+        let recall = json!({"mode":"arguments", "tool_call_id":"stored_call_0", "run_id":"stored_run_0", "limit":64, "padding":padding});
+        respond_sse(
+            stream,
+            json!({"tool_calls":[{
+                "index":0,"id":"recalled", "type":"function",
+                "function":{"name":"read_tool_result", "arguments":recall.to_string()}
+            }]}),
+            "tool_calls",
+        )
+        .await;
+        let (stream, compression) = read_request(&provider).await;
+        assert_eq!(compression["stream"], false);
+        let transcript = compression["messages"][1]["content"].as_str().unwrap();
+        assert!(transcript.contains(marker));
+        assert!(!transcript.contains("previous.txt"));
+        let summary = json!({"choices":[{"message":{"content":json!({"title":"旧历史", "summary":[marker]}).to_string()}}]});
+        respond(stream, "200 OK", "application/json", &summary.to_string()).await;
+        let (stream, second) = read_request(&provider).await;
+        let after = second["messages"].as_array().unwrap();
+        assert_eq!(second["stream"], true);
+        assert!(estimate_messages_tokens(after) + schema <= budget.input_budget);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|message| message["content"] == work)
+                .count(),
+            1
+        );
+        assert_eq!(
+            after
+                .iter()
+                .filter(|message| message["tool_calls"][0]["id"] == "recalled")
+                .count(),
+            1
+        );
+        assert_eq!(
+            after
+                .iter()
+                .filter(|message| message["tool_call_id"] == "recalled")
+                .count(),
+            1
+        );
+        assert_eq!(after.last().unwrap()["tool_call_id"], "recalled");
+        assert!(after.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("旧写入内容"));
+        respond_sse(stream, json!({"content":"已回读"}), "stop").await;
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, mock) })
+            .await
+            .unwrap();
+    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+}

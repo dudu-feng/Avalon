@@ -140,6 +140,36 @@ pub fn chunks_v2_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
     CheckResult::new(state, detail).with_counts(scan.session_files, scan.total_chunks, scan.bytes)
 }
 
+pub fn artifact_integrity_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
+    let audit = ctx.sessions.audit_artifacts();
+    let state = if audit.incomplete > 0
+        || audit.missing > 0
+        || audit.mismatch > 0
+        || audit.duplicate > 0
+        || audit.orphan_candidates > 0
+    {
+        ItemState::Warning
+    } else {
+        ItemState::Ok
+    };
+    let mut detail = format!(
+        "已检查 {} 个文件、{} 条工具结果引用。按会话内的结果 ID 统计，缺失 {} 个，内容长度或编码不符 {} 个，重复引用 {} 个。",
+        audit.files, audit.references, audit.missing, audit.mismatch, audit.duplicate,
+    );
+    if audit.incomplete > 0 {
+        detail.push_str(&format!(
+            "扫描不完整（{} 次检查未完成），不报告孤立文件候选。",
+            audit.incomplete
+        ));
+    } else {
+        detail.push_str(&format!(
+            "仅对已归档会话统计孤立文件候选：{} 个。",
+            audit.orphan_candidates
+        ));
+    }
+    CheckResult::new(state, detail).with_counts(audit.files, audit.references, audit.bytes)
+}
+
 /// 无损回填：只补 v2 元信息，不裁剪既有内容。
 pub fn backfill_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
     migrate_chunks(ctx, sink, ChunkMigrationMode::Backfill)

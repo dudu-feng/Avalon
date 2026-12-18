@@ -28,6 +28,7 @@ modelname = "deepseek-v4-flash"           # 实际模型名
 supports_vision = false                   # 是否支持图片输入（多模态）
 context_window = 128000                   # 上下文窗口（token），省略则回退 [session_memory]
 max_output_tokens = 8192                  # 单次请求预留的最大输出 token，省略同上
+tool_context_chain_merge = false          # 仅在 auto 模式且超出输入硬预算时允许合并工具链
 
 # ============================================================
 #  LLM 全局行为参数（所有模型共享）

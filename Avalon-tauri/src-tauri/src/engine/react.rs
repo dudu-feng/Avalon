@@ -42,6 +42,7 @@ use super::{until_stopped, RunContext, RunOutcome, UserInput};
 pub(crate) use crate::tool::tool_failed;
 
 mod active_projection;
+mod chain_projection;
 mod first_result;
 pub(crate) mod history_projection;
 #[cfg(test)]
@@ -231,12 +232,18 @@ where
     let active_supports_vision = model.supports_vision;
     let model_name = model.modelname.clone();
     let budget = ContextBudget::from_config(Some(&model), &cfg.session_memory);
-    let client = llm.client(model, cfg.llm.clone());
+    let chain_enabled = auto_projection && model.tool_context_chain_merge;
+    let client = llm.client(model.clone(), cfg.llm.clone());
 
     // 历史走原生多轮消息；system 只保留稳定人格。
     // 长期记忆是独立 system 消息，压缩后才变化，避免每轮改写人格前缀。
     let mut session_data = session.get_current_session()?;
     tool_ctx.recall_session_id = Some(session_data.id.clone());
+    history_projection
+        .lock()
+        .unwrap()
+        .chains
+        .activate(&session_data.id, &model, chain_enabled);
     let mut system_prompt = prompt.assemble_stable_prompt()?;
     // 图片内容一律视为不可信数据。规则随视觉模块启用而固定存在，不按本轮有无附件
     // 动态追加 —— 否则 system 会在图文轮次之间变化，破坏前缀缓存。
@@ -323,6 +330,8 @@ where
         obs.history_projection_fallbacks(history_fallbacks.replace(0));
     }
     let mut tried_history_compression = false;
+    let mut tried_new_chains = false;
+    let mut chain_pending = None;
     let mut budget_error = None;
 
     // 持久化轨迹（user + 每轮 assistant + tool 消息）+ 跨轮累积的正文/思考/用量。
@@ -371,6 +380,31 @@ where
             }
         }
         let mut estimated = base.total.saturating_add(current.total);
+        let need = estimated.saturating_sub(budget.input_budget);
+        if chain_enabled && (first_request_anchor.is_some() || need > 0 && !tried_new_chains) {
+            let mut history = history_projection.lock().unwrap();
+            if (need > 0 && !tried_new_chains) || history.chains.has_frozen() {
+                let needed = if tried_new_chains { 0 } else { need };
+                tried_new_chains |= needed > 0;
+                let before = messages.len();
+                let projected = history.chains.project(
+                    &session_data,
+                    &origin,
+                    input.for_history,
+                    &mut messages,
+                    &mut tool_positions,
+                    &mut base,
+                    needed,
+                    session,
+                );
+                base_len -= before - messages.len();
+                estimated = base.total.saturating_add(current.total);
+                if let Some(obs) = &mut observer {
+                    obs.chains(projected.stats);
+                }
+                chain_pending = Some(projected);
+            }
+        }
         if !tried_history_compression
             && !session_data.messages.is_empty()
             && should_compress_history(estimated, first_request_anchor, budget)
@@ -433,6 +467,27 @@ where
                                 |artifact| session.tool_artifact_available(&session_data.id, artifact),
                             );
                         }
+                        chain_pending = None;
+                        if chain_enabled {
+                            let mut history = history_projection.lock().unwrap();
+                            if history.chains.has_frozen() {
+                                let projected = history.chains.project(
+                                    &session_data,
+                                    &origin,
+                                    input.for_history,
+                                    &mut compacted,
+                                    &mut tool_positions,
+                                    &mut new_base,
+                                    0,
+                                    session,
+                                );
+                                if let Some(obs) = &mut observer {
+                                    obs.chains(projected.stats);
+                                }
+                            } else if let Some(obs) = &mut observer {
+                                obs.chains(Default::default());
+                            }
+                        }
                         let in_flight = messages.drain(base_len..);
                         base_len = compacted.len();
                         if let (Some(obs), Some(started)) = (&mut observer, started) {
@@ -473,6 +528,9 @@ where
         if let Some(pending) = pending_projection.take() {
             pending.commit(&mut history_projection.lock().unwrap());
         }
+        if let Some(pending) = chain_pending.take() {
+            history_projection.lock().unwrap().chains.commit(pending);
+        }
         first_request_anchor = None;
         // 轮次边界：每轮大模型调用开始前发标记，前端据此封口上一轮气泡、开新气泡
         on_event(EngineEvent::RoundStart);
@@ -505,7 +563,7 @@ where
             let usage = response
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
-                .map(|r| &r.usage);
+                .map(|(r, _)| &r.usage);
             obs.response(json_elapsed, first_text, usage);
         }
         let Some(response) = response else {
@@ -520,7 +578,7 @@ where
             }
             break;
         };
-        let mut result = response?;
+        let (mut result, stopped_normally) = response?;
 
         // 非主人轮次只接受本轮实际提供的工具。模型凭历史记忆硬调其他工具时
         // 直接丢弃该调用（不执行、不落盘），避免历史里留下悬空的 tool_calls。
@@ -556,10 +614,21 @@ where
             on_event(EngineEvent::Error { code: 1, message: error.to_string() });
             return Err(error);
         }
-        persisted.push(history::assistant_entry(&result, &origin));
+        let mut assistant = history::assistant_entry(&result, &origin);
         if result.tool_calls.is_empty() {
+            if stopped_normally {
+                if let Message::Assistant {
+                    origin: Some(saved),
+                    ..
+                } = &mut assistant
+                {
+                    saved.extra.insert("run_status".into(), json!("completed"));
+                }
+            }
+            persisted.push(assistant);
             break;
         }
+        persisted.push(assistant);
 
         let active_before = active_projection.as_ref().map(|_| current.tools.tokens());
         // 追加 assistant 消息（tool_calls 转 OpenAI 格式，arguments 序列化为字符串）

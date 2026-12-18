@@ -64,10 +64,10 @@ export function ModelForm({ model, onChange }: ModelFormProps) {
         placeholder="留空使用会话记忆里的兜底值"
         onChange={(e) => patch({ max_output_tokens: optionalPositiveInt(e.currentTarget.value) })}
       />
-      <div className={styles.visionRow}>
-        <div className={styles.visionText}>
-          <span className={styles.visionLabel}>支持图片输入 supports_vision</span>
-          <span className={styles.visionHint}>
+      <div className={styles.switchRow}>
+        <div className={styles.switchText}>
+          <span className={styles.switchLabel}>支持图片输入 supports_vision</span>
+          <span className={styles.switchHint}>
             开启后该模型可直接接收图片（模型本身须为多模态）；还需在「视觉」页启用图片输入
           </span>
         </div>
@@ -75,6 +75,19 @@ export function ModelForm({ model, onChange }: ModelFormProps) {
           checked={model.supports_vision}
           onChange={(checked) => patch({ supports_vision: checked })}
           aria-label={`${model.name || '当前模型'}支持图片输入`}
+        />
+      </div>
+      <div className={styles.switchRow}>
+        <div className={styles.switchText}>
+          <span className={styles.switchLabel}>工具链合并 tool_context_chain_merge</span>
+          <span className={styles.switchHint}>
+            「自动精简」（auto）仍无法满足输入硬预算时，为该模型生成历史工具链合并记录。
+          </span>
+        </div>
+        <Switch
+          checked={model.tool_context_chain_merge ?? false}
+          onChange={(checked) => patch({ tool_context_chain_merge: checked })}
+          aria-label={`${model.name || '当前模型'}工具链合并`}
         />
       </div>
     </div>

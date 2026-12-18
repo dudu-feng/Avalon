@@ -43,6 +43,7 @@ modelname = "deepseek-v4-flash"           # 实际模型名
 supports_vision = false                   # 是否支持图片输入（多模态）
 context_window = 128000                   # 上下文窗口（token），省略则回退 [session_memory]
 max_output_tokens = 8192                  # 单次请求预留的最大输出 token，省略同上
+tool_context_chain_merge = false          # 仅在 auto 模式且超出输入硬预算时允许合并工具链
 
 # ============================================================
 #  LLM 全局行为参数（所有模型共享）
@@ -536,6 +537,7 @@ pub(crate) fn migrate_legacy_llm(content: &str, config: &mut AppConfig) -> Resul
                 supports_vision: false,
                 context_window: None,
                 max_output_tokens: None,
+                tool_context_chain_merge: false,
             });
             config.active_model = "default".to_string();
             log::info!(target: "config", "检测到旧版单模型配置，已迁移为模型列表（name=default）");
@@ -608,6 +610,22 @@ mod tests {
             let saved: toml::Table = toml::to_string(&cfg).unwrap().parse().unwrap();
             assert_eq!(saved["tool_context_mode"].as_str(), Some(value));
         }
+    }
+
+    #[test]
+    fn tool_context_chain_merge_defaults_off_and_round_trips_per_model() {
+        let mut cfg: AppConfig = toml::from_str(DEFAULT_TEMPLATE).unwrap();
+        assert!(!cfg.models[0].tool_context_chain_merge);
+
+        let legacy: ModelConfig =
+            toml::from_str("name = 'legacy'\nurl = ''\nkey = ''\nmodelname = 'legacy'").unwrap();
+        assert!(!legacy.tool_context_chain_merge);
+
+        cfg.models.push(legacy);
+        cfg.models[0].tool_context_chain_merge = true;
+        let copy: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(copy.models[0].tool_context_chain_merge);
+        assert!(!copy.models[1].tool_context_chain_merge);
     }
 
     #[test]

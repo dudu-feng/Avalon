@@ -13,7 +13,14 @@ export function useModelOperations(
     if (!config) return;
     update('models', [
       ...config.models,
-      { name: '', url: '', key: '', modelname: '', supports_vision: false },
+      {
+        name: '',
+        url: '',
+        key: '',
+        modelname: '',
+        supports_vision: false,
+        tool_context_chain_merge: false,
+      },
     ]);
   }
 

@@ -126,6 +126,22 @@ pub const STEPS: &[StepDef] = &[
         apply: Some(steps::session::compact_apply),
     },
     StepDef {
+        id: "session.artifact_integrity",
+        version: 1,
+        label: "工具结果完整性",
+        description: "只读检查活跃会话、归档和原始消息中的工具结果引用，统计缺失、不匹配、重复引用和孤立文件候选。",
+        domain: Domain::Session,
+        risk: Risk::Safe,
+        action_label: None,
+        auto_at_startup: false,
+        needs_idle: false,
+        needs_backup: false,
+        advanced: false,
+        requires: &[],
+        check: steps::session::artifact_integrity_check,
+        apply: None,
+    },
+    StepDef {
         id: "vector.rebuild",
         version: 1,
         label: "重建会话向量库",
@@ -277,6 +293,18 @@ mod tests {
                 assert!(self::step(dep).is_some(), "{} -> {dep}", step.id);
             }
         }
+    }
+
+    #[test]
+    fn artifact_integrity_is_read_only() {
+        let audit = step("session.artifact_integrity").unwrap();
+        assert_eq!(audit.domain, Domain::Session);
+        assert!(audit.apply.is_none());
+        assert!(audit.action_label.is_none());
+        assert!(!audit.auto_at_startup);
+        assert!(BUNDLES
+            .iter()
+            .all(|bundle| !bundle.action_ids.contains(&audit.id)));
     }
 
     #[test]

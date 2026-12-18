@@ -72,6 +72,7 @@ impl Frozen {
 
 #[derive(Default)]
 pub(crate) struct HistoryProjection {
+    pub(super) chains: super::chain_projection::ChainProjection,
     session: String,
     frozen: HashMap<String, Frozen>,
     checkpoint: Option<Checkpoint>,

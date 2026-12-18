@@ -5,6 +5,7 @@
 
 #![allow(dead_code)] // session 模块供未来 engine/tool 引用，当前无调用方，接入后移除
 
+mod artifact_audit;
 mod compress_ops;
 mod files;
 mod history;

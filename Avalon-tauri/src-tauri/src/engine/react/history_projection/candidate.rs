@@ -211,7 +211,7 @@ pub(in crate::engine::react) fn read_entry<'a>(
     })
 }
 
-fn same_turn(user: &MessageOrigin, message: &MessageOrigin) -> bool {
+pub(in crate::engine::react) fn same_turn(user: &MessageOrigin, message: &MessageOrigin) -> bool {
     recall_origin_matches(user, message) && user.run_id == message.run_id && !message.is_stopped()
 }
 
@@ -219,7 +219,7 @@ pub(in crate::engine::react) fn normalize_reference(text: &str) -> String {
     text.replace('\\', "/").to_ascii_lowercase()
 }
 
-fn references(request: &str, path: &str, artifact_id: &str) -> bool {
+pub(in crate::engine::react) fn references(request: &str, path: &str, artifact_id: &str) -> bool {
     let path = normalize_reference(path);
     let basename = path.rsplit('/').next().unwrap_or(&path);
     let artifact_id = artifact_id.to_ascii_lowercase();
