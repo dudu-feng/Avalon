@@ -1,19 +1,23 @@
-// IPC：灵魂 / 画像条目管理。
+// IPC：灵魂 / 画像条目管理。桌面保留完整管理能力，智能体权限不限制用户。
 
 use std::sync::Arc;
 
 use tauri::State;
 
 use crate::prompt::PromptAssembler;
-use crate::soul::{EntryCategory, SoulEntry, SoulEntryDetail, SoulRegistry};
+use crate::soul::{EntryCategory, SoulEntry, SoulEntryDetail, SoulEntrySummary, SoulRegistry};
 
-/// 列出可见灵魂条目（不含 system 基本设定，前端渲染条目列表）
 #[tauri::command]
-pub fn list_soul_entries(registry: State<'_, Arc<SoulRegistry>>) -> Result<Vec<SoulEntry>, String> {
-    registry.list_visible().map_err(|e| e.to_string())
+pub async fn list_soul_entries(
+    registry: State<'_, Arc<SoulRegistry>>,
+) -> Result<Vec<SoulEntrySummary>, String> {
+    let registry = registry.inner().clone();
+    tokio::task::spawn_blocking(move || registry.list_visible_summaries())
+        .await
+        .map_err(|_| "读取核心条目失败：后台任务异常".to_string())?
+        .map_err(|e| e.to_string())
 }
 
-/// 读取单条灵魂条目 + 正文（前端模态框 / agent 查看内容）
 #[tauri::command]
 pub fn get_soul_entry(
     id: String,
@@ -22,7 +26,6 @@ pub fn get_soul_entry(
     registry.get(&id).map_err(|e| e.to_string())
 }
 
-/// 切换条目是否注入 system prompt，写后刷新提示词缓存使下一轮对话生效
 #[tauri::command]
 pub fn set_soul_entry_enabled(
     id: String,
@@ -30,32 +33,45 @@ pub fn set_soul_entry_enabled(
     registry: State<'_, Arc<SoulRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
 ) -> Result<SoulEntry, String> {
-    let entry = registry
-        .set_enabled(&id, enabled)
-        .map_err(|e| e.to_string())?;
-    prompt.refresh();
-    Ok(entry)
+    prompt
+        .apply_soul_mutation(registry.set_enabled(&id, enabled))
+        .map_err(|e| e.to_string())
 }
 
-/// 新增灵魂条目（kind=user），写后刷新提示词缓存使下一轮对话生效
+/// 智能体无此工具，编辑权限由用户决定。
+#[tauri::command]
+pub fn set_soul_entry_agent_editable(
+    id: String,
+    agent_editable: bool,
+    registry: State<'_, Arc<SoulRegistry>>,
+    prompt: State<'_, Arc<PromptAssembler>>,
+) -> Result<SoulEntry, String> {
+    prompt
+        .apply_soul_mutation(registry.set_agent_editable(&id, agent_editable))
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn create_soul_entry(
     category: String,
     title: String,
     content: String,
+    agent_editable: Option<bool>,
     registry: State<'_, Arc<SoulRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
 ) -> Result<SoulEntry, String> {
     let category = EntryCategory::parse(&category)
         .ok_or_else(|| "category 应为 soul 或 profile".to_string())?;
-    let entry = registry
-        .create(category, &title, &content)
-        .map_err(|e| e.to_string())?;
-    prompt.refresh();
-    Ok(entry)
+    prompt
+        .apply_soul_mutation(registry.create(
+            category,
+            &title,
+            &content,
+            agent_editable.unwrap_or(false),
+        ))
+        .map_err(|e| e.to_string())
 }
 
-/// 编辑灵魂条目（title/content 至少一个；system 只读），写后刷新提示词缓存
 #[tauri::command]
 pub fn update_soul_entry(
     id: String,
@@ -64,21 +80,18 @@ pub fn update_soul_entry(
     registry: State<'_, Arc<SoulRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
 ) -> Result<SoulEntry, String> {
-    let entry = registry
-        .update(&id, title.as_deref(), content.as_deref())
-        .map_err(|e| e.to_string())?;
-    prompt.refresh();
-    Ok(entry)
+    prompt
+        .apply_soul_mutation(registry.update(&id, title.as_deref(), content.as_deref()))
+        .map_err(|e| e.to_string())
 }
 
-/// 删除灵魂条目（system 与 seed 不可删），写后刷新提示词缓存
 #[tauri::command]
 pub fn delete_soul_entry(
     id: String,
     registry: State<'_, Arc<SoulRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
 ) -> Result<(), String> {
-    registry.delete(&id).map_err(|e| e.to_string())?;
-    prompt.refresh();
-    Ok(())
+    prompt
+        .apply_soul_mutation(registry.delete(&id))
+        .map_err(|e| e.to_string())
 }

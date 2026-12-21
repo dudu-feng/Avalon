@@ -12,8 +12,8 @@
 // 设计要点（条目化取代分节 markdown）：
 //   - kind 分层：system 系统注入（完全只读，且不在前后端展示，仅作默认注入）、
 //     seed 初始化推荐（可编辑不可删）、user 用户或 agent 新增（可增删改）。
-//   - enabled 控制是否注入 system prompt（前端 switch、agent 工具 set_soul_entry_enabled）。
-//   - 自进化：agent 通过 list/get/create/update/delete/set_enabled 工具维护条目；前端可查看编辑。
+//   - enabled 控制是否注入，agent_editable 控制模型能否修改；用户不受模型编辑权限限制。
+//   - 模型仅使用局部替换/追加维护已有核心，经历记录到独立日记；结构管理仅对桌面用户开放。
 //   - PromptAssembler 读本注册表拼 system prompt（含 system 基本设定），不扫目录 .md、不硬编码。
 //   - 首次启动从旧分节 .md（soul.md / user_profile.md）迁移 seed 条目并删除旧文件；
 //     旧版 registry.json（内嵌 content）也会自动迁移为「索引 + 独立 md」。
@@ -87,7 +87,8 @@ impl EntryCategory {
 }
 
 /// 一条灵魂/画像条目（索引，不含正文）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredSoulEntry")]
 pub struct SoulEntry {
     pub id: String,
     pub kind: EntryKind,
@@ -97,6 +98,79 @@ pub struct SoulEntry {
     pub content_file: String,
     pub order: u32,
     pub enabled: bool,
+    pub agent_editable: bool,
+}
+
+/// 兼容旧索引：没有权限字段时，种子可编辑，自定义条目默认锁定。
+#[derive(Deserialize)]
+struct StoredSoulEntry {
+    id: String,
+    kind: EntryKind,
+    category: EntryCategory,
+    title: String,
+    content_file: String,
+    order: u32,
+    enabled: bool,
+    agent_editable: Option<bool>,
+}
+
+impl From<StoredSoulEntry> for SoulEntry {
+    fn from(e: StoredSoulEntry) -> Self {
+        Self {
+            agent_editable: e.kind != EntryKind::System
+                && e.agent_editable.unwrap_or(e.kind == EntryKind::Seed),
+            id: e.id,
+            kind: e.kind,
+            category: e.category,
+            title: e.title,
+            content_file: e.content_file,
+            order: e.order,
+            enabled: e.enabled,
+        }
+    }
+}
+
+/// 写入结果独立于工具文案，桌面和模型共用缓存失效判断。
+#[derive(Debug)]
+pub struct SoulMutation<T> {
+    pub value: T,
+    pub changed: bool,
+    pub affects_prompt: bool,
+}
+
+impl<T> SoulMutation<T> {
+    fn new(value: T, changed: bool, visible: bool) -> Self {
+        Self {
+            value,
+            changed,
+            affects_prompt: changed && visible,
+        }
+    }
+
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> SoulMutation<U> {
+        SoulMutation {
+            value: f(self.value),
+            changed: self.changed,
+            affects_prompt: self.affects_prompt,
+        }
+    }
+}
+
+/// 桌面列表只返回长度，不传正文；缺失正文时长度为 None。
+#[derive(Debug, Serialize)]
+pub struct SoulEntrySummary {
+    #[serde(flatten)]
+    pub entry: SoulEntry,
+    pub char_count: Option<usize>,
+}
+
+impl EntryCategory {
+    pub fn soft_char_budget(self) -> usize {
+        match self {
+            Self::Soul => 4_000,
+            Self::Profile => 3_000,
+        }
+    }
 }
 
 /// 单条条目 + 正文（get 接口返回，供前端模态框 / agent 查看内容）
@@ -163,6 +237,30 @@ impl SoulRegistry {
         Ok(())
     }
 
+    // 跨库迁移固定先取灵魂写锁，再取日记写锁。
+    pub(crate) fn migration_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.write_lock
+            .lock()
+            .map_err(|_| anyhow!("灵魂写锁不可用"))
+    }
+
+    pub(crate) fn migration_index_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn migration_content_path(&self, entry: &SoulEntry) -> Result<PathBuf> {
+        if entry.id.is_empty()
+            || !entry
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || entry.content_file != Self::content_file_for(&entry.id)
+        {
+            anyhow::bail!("迁移条目的正文路径不合法");
+        }
+        Ok(self.content_path(&entry.content_file))
+    }
+
     /// 读取全部条目（按 order 排序，含 system）；文件不存在返回空列表
     pub fn list(&self) -> Result<Vec<SoulEntry>> {
         if !self.path.exists() {
@@ -186,6 +284,25 @@ impl SoulRegistry {
             .collect())
     }
 
+    /// 与模型软预算使用同一口径：已知种子占位符计为零。
+    pub fn list_visible_summaries(&self) -> Result<Vec<SoulEntrySummary>> {
+        let _guard = self.write_lock.lock().unwrap();
+        Ok(self
+            .list_visible()?
+            .into_iter()
+            .map(|entry| {
+                let char_count = self.read_content(&entry.content_file).ok().map(|content| {
+                    if entry.kind == EntryKind::Seed && is_seed_placeholder(&content) {
+                        0
+                    } else {
+                        content.chars().count()
+                    }
+                });
+                SoulEntrySummary { entry, char_count }
+            })
+            .collect())
+    }
+
     /// 读取单条条目 + 正文
     pub fn get(&self, id: &str) -> Result<SoulEntryDetail> {
         let entries = self.list()?;
@@ -203,13 +320,34 @@ impl SoulRegistry {
         category: EntryCategory,
         title: &str,
         content: &str,
-    ) -> Result<SoulEntry> {
+        agent_editable: bool,
+    ) -> Result<SoulMutation<SoulEntry>> {
+        self.create_user_entry(category, title, content.trim(), true, agent_editable)
+    }
+
+    /// 复制日记原文。首次写入索引时就停用且锁定，不经过短暂启用状态。
+    pub fn create_disabled_copy(
+        &self,
+        category: EntryCategory,
+        title: &str,
+        content: &str,
+    ) -> Result<SoulMutation<SoulEntry>> {
+        self.create_user_entry(category, title, content, false, false)
+    }
+
+    fn create_user_entry(
+        &self,
+        category: EntryCategory,
+        title: &str,
+        content: &str,
+        enabled: bool,
+        agent_editable: bool,
+    ) -> Result<SoulMutation<SoulEntry>> {
         let title = title.trim();
-        let content = content.trim();
         if title.is_empty() {
             return Err(anyhow!("缺少 title（条目标题）"));
         }
-        if content.is_empty() {
+        if content.trim().is_empty() {
             return Err(anyhow!("缺少 content（条目内容）"));
         }
 
@@ -217,20 +355,29 @@ impl SoulRegistry {
         let mut entries = self.list()?;
         let next_order = entries.iter().map(|e| e.order).max().map_or(0, |o| o + 1);
         let id = self.new_id(category);
+        let content_file = Self::content_file_for(&id);
+        if entries
+            .iter()
+            .any(|entry| entry.id == id || entry.content_file.eq_ignore_ascii_case(&content_file))
+            || self.prompt_dir.join(&content_file).try_exists()?
+        {
+            return Err(anyhow!("新条目 ID 或正文路径已存在，请重试"));
+        }
         let entry = SoulEntry {
-            id: id.clone(),
+            id,
             kind: EntryKind::User,
             category,
             title: title.to_string(),
-            content_file: Self::content_file_for(&id),
+            content_file,
             order: next_order,
-            enabled: true,
+            enabled,
+            agent_editable,
         };
         self.write_content(&entry.content_file, content)?;
         entries.push(entry.clone());
         self.write_all(&entries)?;
         self.record(&format!("新增「{}」", entry.title), content, None);
-        Ok(entry)
+        Ok(SoulMutation::new(entry, true, enabled))
     }
 
     /// 编辑条目（title/content 至少传一个），system 只读；改正文只动 md 文件
@@ -239,7 +386,15 @@ impl SoulRegistry {
         id: &str,
         title: Option<&str>,
         content: Option<&str>,
-    ) -> Result<SoulEntry> {
+    ) -> Result<SoulMutation<SoulEntry>> {
+        if title.is_none() && content.is_none() {
+            return Err(anyhow!("title 与 content 至少传一个"));
+        }
+        let title = title.map(str::trim);
+        let content = content.map(str::trim);
+        if title == Some("") || content == Some("") {
+            return Err(anyhow!("title 和 content 不能为空"));
+        }
         let _guard = self.write_lock.lock().unwrap();
         let mut entries = self.list()?;
         let entry = entries
@@ -249,41 +404,148 @@ impl SoulRegistry {
         if entry.kind == EntryKind::System {
             return Err(anyhow!("系统条目只读，不可修改"));
         }
-
-        let mut old_content: Option<String> = None;
-        let mut new_content: Option<String> = None;
-        if let Some(t) = title {
-            let t = t.trim();
-            if t.is_empty() {
-                return Err(anyhow!("title 不能为空"));
-            }
-            entry.title = t.to_string();
+        let title_changed = title.is_some_and(|t| t != entry.title);
+        let old = content
+            .map(|_| self.read_content(&entry.content_file))
+            .transpose()?;
+        let content_changed = content
+            .zip(old.as_deref())
+            .is_some_and(|(new, old)| new != old);
+        if !title_changed && !content_changed {
+            return Ok(SoulMutation::new(entry.clone(), false, entry.enabled));
         }
-        if let Some(c) = content {
-            let c = c.trim();
-            if c.is_empty() {
-                return Err(anyhow!("content 不能为空"));
-            }
-            old_content = Some(self.read_content(&entry.content_file)?);
-            self.write_content(&entry.content_file, c)?;
-            new_content = Some(c.to_string());
+        if title_changed {
+            entry.title = title.unwrap().to_string();
         }
-
         let updated = entry.clone();
-        self.write_all(&entries)?;
-        let new_for_history = new_content
-            .or(old_content)
-            .unwrap_or_else(|| self.read_content(&updated.content_file).unwrap_or_default());
+        if content_changed {
+            self.write_content(&updated.content_file, content.unwrap())?;
+        }
+        if title_changed {
+            self.write_all(&entries)?;
+        }
         self.record(
             &format!("更新「{}」", updated.title),
-            &new_for_history,
-            None,
+            content.unwrap_or(""),
+            old.as_deref(),
         );
-        Ok(updated)
+        Ok(SoulMutation::new(updated.clone(), true, updated.enabled))
+    }
+
+    fn check_agent_editable(entry: &SoulEntry) -> Result<()> {
+        if entry.kind == EntryKind::System || !entry.enabled || !entry.agent_editable {
+            return Err(anyhow!("条目只读、已停用或未允许智能体编辑"));
+        }
+        Ok(())
+    }
+
+    /// 原文必须非空且唯一匹配；在同一写锁内校验与写入，避免覆盖并发修改。
+    pub fn edit_by_agent(
+        &self,
+        id: &str,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<SoulMutation<SoulEntry>> {
+        if old_text.is_empty() {
+            return Err(anyhow!("old_text 不能为空，请读取当前条目后重试"));
+        }
+        self.change_agent_content(id, |_, old| {
+            // 逐字符起点检查，包含重叠匹配（例如 aaa 中的 aa）。
+            let matches = old
+                .char_indices()
+                .filter(|(i, _)| old[*i..].starts_with(old_text))
+                .count();
+            if matches != 1 {
+                return Err(anyhow!(
+                    "old_text 必须唯一匹配（当前匹配 {matches} 处），请读取当前条目后重试"
+                ));
+            }
+            let new = old.replacen(old_text, new_text, 1);
+            if new.trim().is_empty() {
+                return Err(anyhow!("不能清空整个核心条目"));
+            }
+            Ok(new)
+        })
+    }
+
+    /// 初始化占位符在首次追加时替换；完整段落重复时不写盘。
+    pub fn append_by_agent(&self, id: &str, text: &str) -> Result<SoulMutation<SoulEntry>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(anyhow!("text 不能为空"));
+        }
+        self.change_agent_content(id, |entry, old| {
+            if entry.kind == EntryKind::Seed && is_seed_placeholder(old) {
+                return Ok(text.to_string());
+            }
+            // 比较时兼容 Windows 换行，但不改写已有正文。
+            let normalized_old = old.replace("\r\n", "\n");
+            let normalized_text = text.replace("\r\n", "\n");
+            let paragraphs: Vec<&str> =
+                normalized_old.trim().split("\n\n").map(str::trim).collect();
+            let added: Vec<&str> = normalized_text.split("\n\n").map(str::trim).collect();
+            if paragraphs
+                .windows(added.len())
+                .any(|parts| parts == added.as_slice())
+            {
+                return Ok(old.to_string());
+            }
+            Ok(format!("{}\n\n{text}", old.trim_end()))
+        })
+    }
+
+    fn change_agent_content(
+        &self,
+        id: &str,
+        change: impl FnOnce(&SoulEntry, &str) -> Result<String>,
+    ) -> Result<SoulMutation<SoulEntry>> {
+        let _guard = self.write_lock.lock().unwrap();
+        let detail = self.get(id)?;
+        Self::check_agent_editable(&detail.entry)?;
+        let new = change(&detail.entry, &detail.content)?;
+        let changed = new != detail.content;
+        if changed {
+            self.write_content(&detail.entry.content_file, &new)?;
+            self.record(
+                &format!("更新「{}」", detail.entry.title),
+                &new,
+                Some(&detail.content),
+            );
+        }
+        Ok(SoulMutation::new(detail.entry, changed, true))
+    }
+
+    /// 仅桌面管理入口开放此权限开关。
+    pub fn set_agent_editable(&self, id: &str, editable: bool) -> Result<SoulMutation<SoulEntry>> {
+        let _guard = self.write_lock.lock().unwrap();
+        let mut entries = self.list()?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| anyhow!("条目 '{id}' 不存在"))?;
+        if entry.kind == EntryKind::System {
+            return Err(anyhow!("系统条目只读，不可修改编辑权限"));
+        }
+        let changed = entry.agent_editable != editable;
+        entry.agent_editable = editable;
+        let updated = entry.clone();
+        if changed {
+            self.write_all(&entries)?;
+            self.record(
+                &format!(
+                    "{}「{}」的智能体编辑",
+                    if editable { "允许" } else { "锁定" },
+                    updated.title
+                ),
+                "",
+                None,
+            );
+        }
+        Ok(SoulMutation::new(updated.clone(), changed, updated.enabled))
     }
 
     /// 删除条目，system 与 seed 不可删；先删索引再删正文（孤儿 md 无害，best-effort）
-    pub fn delete(&self, id: &str) -> Result<()> {
+    pub fn delete(&self, id: &str) -> Result<SoulMutation<()>> {
         let _guard = self.write_lock.lock().unwrap();
         let mut entries = self.list()?;
         let idx = entries
@@ -300,11 +562,11 @@ impl SoulRegistry {
         let content = self.read_content(&removed.content_file).unwrap_or_default();
         let _ = std::fs::remove_file(self.content_path(&removed.content_file));
         self.record(&format!("删除「{}」", removed.title), &content, None);
-        Ok(())
+        Ok(SoulMutation::new((), true, removed.enabled))
     }
 
     /// 切换条目是否注入 system prompt（enabled），system 只读
-    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<SoulEntry> {
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<SoulMutation<SoulEntry>> {
         let _guard = self.write_lock.lock().unwrap();
         let mut entries = self.list()?;
         let entry = entries
@@ -314,15 +576,22 @@ impl SoulRegistry {
         if entry.kind == EntryKind::System {
             return Err(anyhow!("系统条目只读，不可修改注入状态"));
         }
+        if entry.enabled == enabled {
+            return Ok(SoulMutation::new(entry.clone(), false, true));
+        }
         entry.enabled = enabled;
         let updated = entry.clone();
         self.write_all(&entries)?;
         self.record(
-            &format!("{}「{}」的注入", if enabled { "启用" } else { "停用" }, updated.title),
+            &format!(
+                "{}「{}」的注入",
+                if enabled { "启用" } else { "停用" },
+                updated.title
+            ),
             "",
             None,
         );
-        Ok(updated)
+        Ok(SoulMutation::new(updated, true, true))
     }
 
     /// 组装注入片段：按 order 排序、跳过 disabled，统一渲染为 `## {title}\n{content}`
@@ -332,7 +601,28 @@ impl SoulRegistry {
         for e in entries.into_iter().filter(|e| e.enabled) {
             // 单条正文缺失只跳过该条：不能让一个误删的 .md 拖垮整段 system prompt
             match self.read_content(&e.content_file) {
-                Ok(content) => parts.push(format!("## {}\n{}", e.title, content)),
+                Ok(content) => {
+                    if e.kind == EntryKind::System {
+                        parts.push(format!("## {}\n{}", e.title, content));
+                    } else {
+                        let body = if e.kind == EntryKind::Seed && is_seed_placeholder(&content) {
+                            "（尚未填写）"
+                        } else {
+                            &content
+                        };
+                        parts.push(format!(
+                            "## {} [{}] [{}]\n{}",
+                            e.title,
+                            e.id,
+                            if e.agent_editable {
+                                "可编辑"
+                            } else {
+                                "只读"
+                            },
+                            body
+                        ));
+                    }
+                }
                 Err(err) => log::warn!(
                     target: "soul",
                     "跳过无法读取的灵魂条目「{}」（{}）: {err:#}",
@@ -359,6 +649,7 @@ impl SoulRegistry {
                 content_file: Self::content_file_for(&basic_id),
                 order,
                 enabled: true,
+                agent_editable: false,
             },
             SYSTEM_BASIC_CONTENT.to_string(),
         ));
@@ -375,6 +666,7 @@ impl SoulRegistry {
                     content_file: Self::content_file_for(&id),
                     order,
                     enabled: true,
+                    agent_editable: true,
                 },
                 content,
             ));
@@ -392,6 +684,7 @@ impl SoulRegistry {
                     content_file: Self::content_file_for(&id),
                     order,
                     enabled: true,
+                    agent_editable: true,
                 },
                 content,
             ));
@@ -454,8 +747,10 @@ impl SoulRegistry {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建灵魂条目正文目录失败: {}", parent.display()))?;
         }
-        std::fs::write(&p, content)
-            .with_context(|| format!("写入灵魂条目正文失败: {}", p.display()))
+        let tmp = p.with_extension("md.tmp");
+        std::fs::write(&tmp, content)
+            .with_context(|| format!("写入灵魂条目临时正文失败: {}", tmp.display()))?;
+        std::fs::rename(&tmp, &p).with_context(|| format!("替换灵魂条目正文失败: {}", p.display()))
     }
 
     /// 检测 registry.json 是否为旧版（内嵌 content 字段）。
@@ -470,7 +765,9 @@ impl SoulRegistry {
         };
         let legacy = value.as_array().is_some_and(|arr| {
             arr.iter().any(|e| {
-                e.get("content").and_then(serde_json::Value::as_str).is_some()
+                e.get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
                     && e.get("content_file").is_none()
             })
         });
@@ -496,6 +793,8 @@ impl SoulRegistry {
                 content_file,
                 order: e.order,
                 enabled: e.enabled,
+                agent_editable: e.kind != EntryKind::System
+                    && e.agent_editable.unwrap_or(e.kind == EntryKind::Seed),
             });
         }
         self.write_all(&entries)?;
@@ -507,8 +806,7 @@ impl SoulRegistry {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建灵魂注册表目录失败: {}", parent.display()))?;
         }
-        let json =
-            serde_json::to_string_pretty(entries).context("序列化灵魂注册表失败")?;
+        let json = serde_json::to_string_pretty(entries).context("序列化灵魂注册表失败")?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, json)
             .with_context(|| format!("写入灵魂注册表临时文件失败: {}", tmp.display()))?;
@@ -559,6 +857,15 @@ struct LegacyEntry {
     order: u32,
     #[serde(default = "default_true")]
     enabled: bool,
+    agent_editable: Option<bool>,
+}
+
+/// 仅识别内置完整模板，用户自己的 HTML 注释仍属于正文。
+pub(crate) fn is_seed_placeholder(content: &str) -> bool {
+    SOUL_SEED
+        .iter()
+        .chain(PROFILE_SEED)
+        .any(|(_, template)| content.trim() == *template)
 }
 
 fn default_true() -> bool {
@@ -596,11 +903,8 @@ mod tests {
     use super::*;
 
     fn temp_registry(name: &str) -> SoulRegistry {
-        let dir = std::env::temp_dir().join(format!(
-            "avalon_soul_test_{}_{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("avalon_soul_test_{}_{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         SoulRegistry::new(dir)
@@ -632,10 +936,8 @@ mod tests {
 
     #[test]
     fn init迁移旧md并删除旧文件() {
-        let dir = std::env::temp_dir().join(format!(
-            "avalon_soul_test_{}_migrate",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("avalon_soul_test_{}_migrate", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // 预写旧分节 soul.md（模拟上一版数据结构）
@@ -692,7 +994,10 @@ mod tests {
         let r = temp_registry("create");
         r.init().unwrap();
         let before = r.list().unwrap().len();
-        let e = r.create(EntryCategory::Profile, "新条目", "内容").unwrap();
+        let e = r
+            .create(EntryCategory::Profile, "新条目", "内容", false)
+            .unwrap()
+            .value;
         assert_eq!(e.kind, EntryKind::User);
         let after = r.list().unwrap();
         assert_eq!(after.len(), before + 1);
@@ -721,7 +1026,10 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        let updated = r.update(&seed_id, Some("新标题"), Some("新内容")).unwrap();
+        let updated = r
+            .update(&seed_id, Some("新标题"), Some("新内容"))
+            .unwrap()
+            .value;
         assert_eq!(updated.title, "新标题");
         assert_eq!(r.get(&seed_id).unwrap().content, "新内容");
         assert!(r.delete(&seed_id).is_err());
@@ -731,7 +1039,10 @@ mod tests {
     fn user可删除() {
         let r = temp_registry("user");
         r.init().unwrap();
-        let e = r.create(EntryCategory::Soul, "临时", "内容").unwrap();
+        let e = r
+            .create(EntryCategory::Soul, "临时", "内容", false)
+            .unwrap()
+            .value;
         assert!(r.delete(&e.id).is_ok());
         // 删除后正文文件一并清理
         let content_file = e.content_file.clone();
@@ -764,12 +1075,12 @@ mod tests {
         let seed = r.list_visible().unwrap()[0].clone();
         let title = seed.title.clone();
 
-        let e = r.set_enabled(&seed.id, false).unwrap();
+        let e = r.set_enabled(&seed.id, false).unwrap().value;
         assert!(!e.enabled);
         let parts = r.assemble().unwrap();
         assert!(!parts.iter().any(|p| p.starts_with(&format!("## {title}"))));
 
-        let e = r.set_enabled(&seed.id, true).unwrap();
+        let e = r.set_enabled(&seed.id, true).unwrap().value;
         assert!(e.enabled);
         let parts = r.assemble().unwrap();
         assert!(parts.iter().any(|p| p.starts_with(&format!("## {title}"))));
@@ -783,5 +1094,168 @@ mod tests {
             .id
             .clone();
         assert!(r.set_enabled(&system_id, false).is_err());
+    }
+
+    #[test]
+    fn 旧索引按保护级别补编辑权限并保留显式设置() {
+        let r = temp_registry("permissions_legacy");
+        r.init().unwrap();
+        let user = r
+            .create(EntryCategory::Profile, "旧自定义", "旧正文", false)
+            .unwrap()
+            .value;
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&r.path).unwrap()).unwrap();
+        for entry in raw.as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("agent_editable");
+        }
+        std::fs::write(&r.path, raw.to_string()).unwrap();
+        r.init().unwrap();
+        for entry in r.list().unwrap() {
+            assert_eq!(entry.agent_editable, entry.kind == EntryKind::Seed);
+        }
+        let seed = r.list_visible().unwrap()[0].clone();
+        r.set_agent_editable(&seed.id, false).unwrap();
+        r.set_agent_editable(&user.id, true).unwrap();
+        r.init().unwrap();
+        assert!(!r.get(&seed.id).unwrap().entry.agent_editable);
+        assert!(r.get(&user.id).unwrap().entry.agent_editable);
+        assert_eq!(r.get(&user.id).unwrap().content, "旧正文");
+    }
+
+    #[test]
+    fn 局部替换校验唯一匹配且允许删局部() {
+        let r = temp_registry("edit_exact");
+        r.init().unwrap();
+        let id = &r.list_visible().unwrap()[0].id;
+        r.update(id, None, Some("重复 重复\n\naaa\n\n你好🌟，尾段"))
+            .unwrap();
+        for old in ["", "缺失", "重复", "aa"] {
+            assert!(r.edit_by_agent(id, old, "新").is_err());
+        }
+        assert!(!r.edit_by_agent(id, "你好🌟", "你好🌟").unwrap().changed);
+        assert!(
+            r.edit_by_agent(id, "你好🌟", "欢迎✨")
+                .unwrap()
+                .affects_prompt
+        );
+        assert!(r.edit_by_agent(id, "，尾段", "").unwrap().changed);
+        let before = r.get(id).unwrap().content;
+        assert!(r.edit_by_agent(id, &before, " ").is_err());
+        assert_eq!(r.get(id).unwrap().content, before);
+    }
+
+    #[test]
+    fn 追加替换种子占位并跳过重复完整段落() {
+        let r = temp_registry("append_dedup");
+        r.init().unwrap();
+        let id = &r.list_visible().unwrap()[0].id;
+        assert!(r.append_by_agent(id, "第一段\n\n第二段").unwrap().changed);
+        assert_eq!(r.get(id).unwrap().content, "第一段\n\n第二段");
+        assert!(!r.append_by_agent(id, "第一段").unwrap().changed);
+        assert!(!r.append_by_agent(id, "第一段\n\n第二段").unwrap().changed);
+        assert!(r.append_by_agent(id, "第二").unwrap().changed);
+        assert!(r.append_by_agent(id, " ").is_err());
+        r.update(id, None, Some("首段\r\n\r\n尾段")).unwrap();
+        assert!(!r.append_by_agent(id, "首段\n\n尾段").unwrap().changed);
+        assert!(!r.append_by_agent(id, "尾段").unwrap().changed);
+        assert_eq!(r.get(id).unwrap().content, "首段\r\n\r\n尾段");
+        r.update(id, None, Some("<!-- 用户自己的注释 -->")).unwrap();
+        r.append_by_agent(id, "新正文").unwrap();
+        assert_eq!(
+            r.get(id).unwrap().content,
+            "<!-- 用户自己的注释 -->\n\n新正文"
+        );
+    }
+
+    #[test]
+    fn 并发追加不丢内容且相同段落只写一次() {
+        let r = std::sync::Arc::new(temp_registry("append_concurrent"));
+        r.init().unwrap();
+        let id = r.list_visible().unwrap()[0].id.clone();
+        let workers: Vec<_> = ["相同偏好", "相同偏好", "另一偏好"]
+            .into_iter()
+            .map(|text| {
+                let registry = r.clone();
+                let id = id.clone();
+                std::thread::spawn(move || registry.append_by_agent(&id, text).unwrap().changed)
+            })
+            .collect();
+        let changes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|changed| *changed)
+            .count();
+        assert_eq!(changes, 2);
+        let content = r.get(&id).unwrap().content;
+        assert_eq!(content.matches("相同偏好").count(), 1);
+        assert_eq!(content.matches("另一偏好").count(), 1);
+    }
+
+    #[test]
+    fn 所有模型写入口遵守锁定且桌面仍可编辑() {
+        let r = temp_registry("agent_locked");
+        r.init().unwrap();
+        let id = r
+            .create(EntryCategory::Soul, "用户设定", "原文", false)
+            .unwrap()
+            .value
+            .id;
+        assert!(r.edit_by_agent(&id, "原文", "变更").is_err());
+        assert!(r.append_by_agent(&id, "变更").is_err());
+        assert_eq!(r.get(&id).unwrap().content, "原文");
+        r.update(&id, None, Some("用户修改")).unwrap();
+        r.set_agent_editable(&id, true).unwrap();
+        r.set_enabled(&id, false).unwrap();
+        assert!(r.append_by_agent(&id, "变更").is_err());
+        assert!(r.edit_by_agent(&id, "用户修改", "变更").is_err());
+        r.set_enabled(&id, true).unwrap();
+        assert!(r.append_by_agent(&id, "新段落").unwrap().changed);
+        assert!(r.set_agent_editable("system-basic", true).is_err());
+        assert!(r.append_by_agent("system-basic", "新段落").is_err());
+    }
+
+    #[test]
+    fn 变更结果只标记有效注入变化() {
+        let r = temp_registry("mutation_state");
+        r.init().unwrap();
+        let id = &r.list_visible().unwrap()[0].id;
+        let old = r.get(id).unwrap().content;
+        assert!(!r.update(id, None, Some(&old)).unwrap().changed);
+        assert!(!r.set_enabled(id, true).unwrap().affects_prompt);
+        assert!(!r.set_agent_editable(id, true).unwrap().affects_prompt);
+        assert!(r.set_agent_editable(id, false).unwrap().affects_prompt);
+        assert!(r.set_enabled(id, false).unwrap().affects_prompt);
+        let mutation = r
+            .update(id, Some("停用时改名"), Some("停用时改文"))
+            .unwrap();
+        assert!(mutation.changed);
+        assert!(!mutation.affects_prompt);
+        assert!(!r.set_agent_editable(id, true).unwrap().affects_prompt);
+        let user = r
+            .create(EntryCategory::Soul, "待删除", "正文", false)
+            .unwrap()
+            .value;
+        r.set_enabled(&user.id, false).unwrap();
+        assert!(!r.delete(&user.id).unwrap().affects_prompt);
+    }
+
+    #[test]
+    fn 提示词标注权限且不改磁盘占位符() {
+        let r = temp_registry("render_permission");
+        r.init().unwrap();
+        let seed = &r.list_visible().unwrap()[0];
+        let before = r.get(&seed.id).unwrap().content;
+        let prompt = r.assemble().unwrap().join("\n");
+        assert!(prompt.starts_with(&format!("## {SYSTEM_BASIC_TITLE}\n{SYSTEM_BASIC_CONTENT}")));
+        assert!(prompt.contains(&format!("[{}] [可编辑]\n（尚未填写）", seed.id)));
+        assert!(!prompt.contains(&before));
+        assert_eq!(r.get(&seed.id).unwrap().content, before);
+        r.set_agent_editable(&seed.id, false).unwrap();
+        assert!(r
+            .assemble()
+            .unwrap()
+            .join("\n")
+            .contains(&format!("[{}] [只读]", seed.id)));
     }
 }

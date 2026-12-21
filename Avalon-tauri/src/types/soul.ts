@@ -16,6 +16,12 @@ export interface SoulEntry {
   content_file: string;
   order: number;
   enabled: boolean;
+  /** 是否允许智能体修改；停用时不允许写入，用户仍可编辑 */
+  agent_editable: boolean;
+}
+
+export interface SoulEntrySummary extends SoulEntry {
+  char_count: number | null;
 }
 
 /** 单条条目 + 正文（get_soul_entry 返回，供详情/编辑模态框） */

@@ -1,11 +1,4 @@
-// 「灵魂」页面：查看 / 编辑智能体灵魂与用户画像的条目注册表。
-//
-// 两级展示：
-//   一级 —— 条目列表总览（title + 编辑/删除 + 注入 switch），只读 registry.json 索引，不含正文；
-//   二级 —— 查看 / 编辑均走模态框，正文存独立 md，打开时按需拉取（get_soul_entry）。
-// system 基本设定不在此展示（后端已过滤），仅作默认系统注入。
-// 灵魂（自我设定）与用户画像统一为「条目」管理：seed 可编辑不可删、user 可增删改。
-// agent 在对话中自主维护（list/get/create/update/delete/set_enabled 工具），这里提供人工入口。
+// 核心提示词默认注入已启用的条目；日记在切换到对应页签后才加载。
 
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -25,8 +18,11 @@ import {
   updateSoulEntry,
   deleteSoulEntry,
   setSoulEntryEnabled,
+  setSoulEntryAgentEditable,
 } from '../../lib/soulApi';
-import type { EntryCategory, EntryKind, SoulEntry, SoulEntryDetail } from '../../types/soul';
+import type { EntryCategory, EntryKind, SoulEntry, SoulEntryDetail, SoulEntrySummary } from '../../types/soul';
+import { DiaryPanel } from './DiaryPanel';
+import { DiaryMigrationModal } from './DiaryMigrationModal';
 import styles from './SoulPage.module.css';
 
 type Tab = EntryCategory;
@@ -48,9 +44,25 @@ const KIND_VARIANT: Record<EntryKind, 'muted' | 'outline' | 'filled'> = {
   user: 'filled',
 };
 
+const SECTIONS = [
+  { value: 'core', label: '核心提示词' },
+  { value: 'diary', label: '日记' },
+];
+
 export function SoulPage() {
+  const [section, setSection] = useState('core');
+  return (
+    <PageContainer title="灵魂与日记" description="核心保存长期设定，日记记录值得回顾的经历。">
+      <Tabs options={SECTIONS} value={section} onChange={setSection} />
+      {section === 'core' ? <CorePanel /> : <DiaryPanel />}
+    </PageContainer>
+  );
+}
+
+function CorePanel() {
   const [tab, setTab] = useState<Tab>('soul');
-  const [entries, setEntries] = useState<SoulEntry[]>([]);
+  const [entries, setEntries] = useState<SoulEntrySummary[]>([]);
+  const [migrationOpen, setMigrationOpen] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -59,6 +71,7 @@ export function SoulPage() {
   const [editing, setEditing] = useState<SoulEntryDetail | null>(null);
   const [creating, setCreating] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<SoulEntry | null>(null);
+  const [changingPermission, setChangingPermission] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -78,6 +91,9 @@ export function SoulPage() {
   }, [refresh]);
 
   const visible = entries.filter((e) => e.category === tab);
+  const enabled = visible.filter((entry) => entry.enabled);
+  const usedChars = enabled.reduce((sum, entry) => sum + (entry.char_count ?? 0), 0);
+  const charBudget = tab === 'soul' ? 4_000 : 3_000;
 
   const openView = async (entry: SoulEntry) => {
     setError('');
@@ -124,11 +140,27 @@ export function SoulPage() {
     }
   };
 
-  const submitForm = async (title: string, content: string) => {
+  const toggleAgentEditable = async (entry: SoulEntry) => {
+    if (changingPermission) return;
+    setError('');
+    setChangingPermission(entry.id);
+    try {
+      const updated = await setSoulEntryAgentEditable(entry.id, !entry.agent_editable);
+      setEntries((current) => current.map((item) => item.id === updated.id
+        ? { ...item, agent_editable: updated.agent_editable }
+        : item));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setChangingPermission(null);
+    }
+  };
+
+  const submitForm = async (title: string, content: string, agentEditable: boolean) => {
     if (editing) {
       await updateSoulEntry(editing.id, title, content);
     } else {
-      await createSoulEntry(tab, title, content);
+      await createSoulEntry(tab, title, content, agentEditable);
     }
     closeAll();
     await refresh();
@@ -143,19 +175,20 @@ export function SoulPage() {
   };
 
   return (
-    <PageContainer
-      title="灵魂"
-      description="智能体的自我设定与关于你的长期记忆 —— Avalon 会在对话中自主完善，你也能随时查看与编辑。"
-    >
+    <section aria-label="核心提示词" className={styles.corePanel}>
+      <p className={styles.diaryMeta}>启用的条目会进入提示词；编辑权限可逐条设置。</p>
       <Tabs options={TABS} value={tab} onChange={(v) => setTab(v as Tab)} />
 
       <div className={styles.toolbar}>
         <span className={styles.summary}>
-          {loading && !loaded ? '加载中…' : `${visible.length} 条`}
+          {loading && !loaded ? '加载中…' : `${visible.length} 条；启用正文 ${usedChars.toLocaleString()} / 建议 ${charBudget.toLocaleString()} 字符`}
+          {usedChars > charBudget && '（超出建议）'}
+          {enabled.some((entry) => entry.char_count == null) && '（部分正文不可读）'}
         </span>
-        <Button variant="primary" size="sm" onClick={openCreate}>
-          ＋ 新增条目
-        </Button>
+        <div className={styles.inlineActions}>
+          <Button variant="secondary" size="sm" onClick={() => setMigrationOpen(true)}>迁移旧条目</Button>
+          <Button variant="primary" size="sm" onClick={openCreate}>新增条目</Button>
+        </div>
       </div>
 
       {error && <p className={styles.error}>{error}</p>}
@@ -163,7 +196,7 @@ export function SoulPage() {
       {loaded && visible.length === 0 ? (
         <div className={styles.empty}>
           <p className={styles.emptyTitle}>还没有条目</p>
-          <p className={styles.emptyHint}>点右上角「新增条目」，或让 Avalon 在对话中为你积累。</p>
+          <p className={styles.emptyHint}>通过「新增条目」添加长期设定。经历和进展可记录在日记。</p>
         </div>
       ) : (
         <div className={styles.list}>
@@ -172,8 +205,19 @@ export function SoulPage() {
               <button type="button" className={styles.rowMain} onClick={() => openView(entry)}>
                 <span className={styles.rowTitle}>{entry.title}</span>
                 <Badge variant={KIND_VARIANT[entry.kind]}>{KIND_LABEL[entry.kind]}</Badge>
+                <span className={styles.summary}>{entry.char_count == null ? '正文不可读' : `${entry.char_count} 字符`}</span>
               </button>
               <div className={styles.rowActions}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={changingPermission !== null}
+                  onClick={() => toggleAgentEditable(entry)}
+                  aria-label={`${entry.agent_editable ? '锁定' : '允许智能体编辑'}「${entry.title}」`}
+                  title={entry.enabled ? '点击切换智能体编辑权限' : '停用时智能体无法修改；点击设置重新启用后的编辑权限'}
+                >
+                  {entry.agent_editable ? (entry.enabled ? '智能体可编辑' : '启用后可编辑') : '智能体只读'}
+                </Button>
                 <Button variant="secondary" size="sm" onClick={() => openEdit(entry)}>
                   编辑
                 </Button>
@@ -223,7 +267,8 @@ export function SoulPage() {
         onConfirm={doDelete}
         onCancel={() => setConfirmDelete(null)}
       />
-    </PageContainer>
+      {migrationOpen && <DiaryMigrationModal onClose={() => setMigrationOpen(false)} onChanged={() => void refresh()} />}
+    </section>
   );
 }
 
@@ -268,11 +313,12 @@ function EntryFormModal({
 }: {
   title: string;
   initial?: SoulEntryDetail;
-  onSubmit: (title: string, content: string) => Promise<void>;
+  onSubmit: (title: string, content: string, agentEditable: boolean) => Promise<void>;
   onClose: () => void;
 }) {
   const [titleValue, setTitleValue] = useState(initial?.title ?? '');
   const [contentValue, setContentValue] = useState(initial?.content ?? '');
+  const [agentEditable, setAgentEditable] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -288,7 +334,7 @@ function EntryFormModal({
     }
     setSubmitting(true);
     try {
-      await onSubmit(titleValue.trim(), contentValue.trim());
+      await onSubmit(titleValue.trim(), contentValue.trim(), agentEditable);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -331,6 +377,12 @@ function EntryFormModal({
           placeholder="描述这条内容"
           onChange={(e) => setContentValue(e.currentTarget.value)}
         />
+        {!initial && (
+          <label className={styles.fieldLabel}>
+            <input type="checkbox" checked={agentEditable} onChange={(e) => setAgentEditable(e.currentTarget.checked)} />
+            {' '}允许智能体编辑此条目
+          </label>
+        )}
         {error && <p className={styles.error}>{error}</p>}
       </div>
     </Modal>

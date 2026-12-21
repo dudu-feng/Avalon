@@ -8,6 +8,7 @@
 #![allow(dead_code)] // tool 模块部分工具供未来 engine 引用，接入后逐步移除
 
 pub mod contact_tools;
+pub mod diary_tools;
 pub mod feishu_tools;
 pub mod fs_tools;
 pub mod history_tools;
@@ -85,6 +86,24 @@ impl ToolContext {
             is_owner: origin.trust == TrustLevel::Owner,
             recall_origin: Some(origin.clone()),
             recall_session_id: None,
+        }
+    }
+
+    /// 私人记忆只允许主人桌面、后台任务或已确认的渠道私聊使用。
+    /// 外部来源缺失会话类型时拒绝，避免主人在群内触发私人资料回读。
+    pub(crate) fn private_memory_allowed(&self) -> bool {
+        if !self.is_owner {
+            return false;
+        }
+        match self.channel.as_str() {
+            "desktop" | "scheduler" => true,
+            "feishu" => self.recall_origin.as_ref().is_some_and(|origin| {
+                origin.source == MessageSource::Feishu && origin.chat_type.as_deref() == Some("p2p")
+            }),
+            "qq" => self.recall_origin.as_ref().is_some_and(|origin| {
+                origin.source == MessageSource::Qq && origin.chat_type.as_deref() == Some("c2c")
+            }),
+            _ => false,
         }
     }
 

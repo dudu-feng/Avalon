@@ -13,14 +13,16 @@ use serde_json::{json, Value};
 use crate::channel::contact::ContactStore;
 use crate::channel::{FeishuHandle, QqHandle};
 use crate::config::{ConfigStore, SearchMode};
+use crate::diary::DiaryRegistry;
 use crate::prompt::PromptAssembler;
 use crate::scheduler::TaskStore;
 use crate::session::SessionStore;
 use crate::skill::SkillRegistry;
-use crate::soul::SoulRegistry;
+use crate::soul::{SoulMutation, SoulRegistry};
 use crate::vector::MemoryIndex;
 
 use super::contact_tools;
+use super::diary_tools;
 use super::feishu_tools;
 use super::fs_tools;
 use super::history_tools;
@@ -29,8 +31,8 @@ use super::qq_tools;
 use super::sandbox::Sandbox;
 use super::scheduler_tools;
 use super::schema::{
-    contact_tool_defs, feishu_tool_defs, history_tool_defs, memory_tool_def, ocr_tool_def,
-    qq_tool_defs, read_memory_chunk_def, read_tool_result_def, scheduler_tool_defs,
+    contact_tool_defs, diary_tool_defs, feishu_tool_defs, history_tool_defs, memory_tool_def,
+    ocr_tool_def, qq_tool_defs, read_memory_chunk_def, read_tool_result_def, scheduler_tool_defs,
     skill_tool_defs, soul_tool_defs, tool_defs, vision_tool_def, web_tool_defs, ToolDef,
 };
 use super::skill_tools;
@@ -63,6 +65,8 @@ pub struct ToolSet {
     qq: Option<Arc<QqHandle>>,
     /// 灵魂注册表（None 则不暴露灵魂条目工具）
     soul: Option<Arc<SoulRegistry>>,
+    /// 日记独立存储，不持有提示词组装器。
+    diary: Option<Arc<DiaryRegistry>>,
     /// 技能注册表（None 则不暴露 use_skill 工具）
     skill: Option<Arc<SkillRegistry>>,
     /// 提示词组装器（条目变更后 refresh 缓存，下一轮对话生效）
@@ -85,6 +89,7 @@ impl ToolSet {
             feishu: None,
             qq: None,
             soul: None,
+            diary: None,
             skill: None,
             prompt: None,
             vision: None,
@@ -148,7 +153,13 @@ impl ToolSet {
         self
     }
 
-    /// 注入灵魂注册表，启用 list/create/update/delete_soul_entry 工具
+    /// 注入日记，启用按需查阅与记录工具。
+    pub fn with_diary(mut self, diary: Arc<DiaryRegistry>) -> Self {
+        self.diary = Some(diary);
+        self
+    }
+
+    /// 注入核心注册表，仅启用查看与局部维护工具
     pub fn with_soul(mut self, soul: Arc<SoulRegistry>) -> Self {
         self.soul = Some(soul);
         self
@@ -220,8 +231,11 @@ impl ToolSet {
         if self.qq.is_some() {
             defs.extend(qq_tool_defs());
         }
-        if self.soul.is_some() {
+        if self.soul.is_some() && ctx.private_memory_allowed() {
             defs.extend(soul_tool_defs());
+        }
+        if self.diary.is_some() && ctx.private_memory_allowed() {
+            defs.extend(diary_tool_defs());
         }
         if self.skill.is_some() {
             defs.extend(skill_tool_defs());
@@ -258,19 +272,22 @@ impl ToolSet {
             .collect()
     }
 
-    /// 调用灵魂条目变更工具（create/update/delete），成功后刷新提示词缓存（下一轮对话即生效）。
-    /// 错误（参数错误 / 灵魂条目失败）不刷新 —— 没改动就不该刷缓存。
-    fn invoke_soul_mutation(&self, f: impl Fn(&SoulRegistry) -> String) -> String {
-        let Some(soul) = &self.soul else {
-            return "灵魂注册表未配置".to_string();
+    /// 变更状态来自注册表，不通过工具返回文案猜测是否刷新缓存。
+    fn invoke_soul_mutation(
+        &self,
+        f: impl Fn(&SoulRegistry) -> anyhow::Result<SoulMutation<String>>,
+    ) -> Result<String, String> {
+        let soul = self
+            .soul
+            .as_ref()
+            .ok_or_else(|| "灵魂注册表未配置".to_string())?;
+        let result = f(soul);
+        let output = if let Some(asm) = &self.prompt {
+            asm.apply_soul_mutation(result)
+        } else {
+            result.map(|mutation| mutation.value)
         };
-        let out = f(soul);
-        if !out.starts_with("参数错误") && !out.starts_with("灵魂条目") {
-            if let Some(asm) = &self.prompt {
-                asm.refresh();
-            }
-        }
-        out
+        output.map_err(|e| format!("灵魂条目更新失败: {e}"))
     }
 
     async fn invoke_scheduled_file_read(
@@ -342,11 +359,26 @@ fn check_tool_permission(
     ctx: &ToolContext,
     name: &str,
 ) -> Result<(), String> {
+    // 即使旧白名单或历史工具调用仍存在，私人记忆也不对群聊和未知来源开放。
+    if (diary_tools::is_diary_tool(name)
+        || matches!(
+            name,
+            "list_soul_entries" | "get_soul_entry" | "edit_soul_entry" | "append_soul_entry"
+        ))
+        && !ctx.private_memory_allowed()
+    {
+        return Err("权限不足: 私人记忆仅对主人桌面、后台任务及确认的私聊开放".to_string());
+    }
     // 实际执行时复核，非主人白名单只能放行 NonOwnerSafe 工具。
     if ctx.is_owner
         || (tool_scope(name) == ToolScope::NonOwnerSafe
             && config.is_some_and(|config| {
-                config.get().tools.non_owner_allowlist.iter().any(|allowed| allowed == name)
+                config
+                    .get()
+                    .tools
+                    .non_owner_allowlist
+                    .iter()
+                    .any(|allowed| allowed == name)
             }))
     {
         return Ok(());
@@ -426,6 +458,17 @@ impl ToolRegistry for ToolSet {
         args: &Value,
     ) -> Result<String, String> {
         check_tool_permission(self.config.as_ref(), ctx, name)?;
+        if diary_tools::is_diary_tool(name) {
+            let registry = self.diary.clone().ok_or_else(|| "日记未配置".to_string())?;
+            let name = name.to_string();
+            let args = args.clone();
+            return tokio::task::spawn_blocking(move || {
+                diary_tools::invoke(&name, &args, &registry)
+            })
+            .await
+            .map_err(|_| "日记操作失败: 后台任务异常".to_string())?
+            .map_err(|e| format!("日记操作失败: {e}"));
+        }
 
         let output = match name {
             "record_user" => match &self.contacts {
@@ -470,7 +513,10 @@ impl ToolRegistry for ToolSet {
                     args,
                     m.as_ref(),
                     self.default_search_mode(),
-                    self.config.as_ref().map(|c| c.get().session_path()).as_deref(),
+                    self.config
+                        .as_ref()
+                        .map(|c| c.get().session_path())
+                        .as_deref(),
                 ),
                 None => "记忆检索未配置".to_string(),
             },
@@ -478,7 +524,10 @@ impl ToolRegistry for ToolSet {
                 Some(m) => memory_tools::read_memory_chunk(
                     args,
                     m.as_ref(),
-                    self.config.as_ref().map(|c| c.get().session_path()).as_deref(),
+                    self.config
+                        .as_ref()
+                        .map(|c| c.get().session_path())
+                        .as_deref(),
                 ),
                 None => "记忆详情未配置".to_string(),
             },
@@ -515,7 +564,7 @@ impl ToolRegistry for ToolSet {
                     }
                     None => "读取工具结果失败: 会话历史未配置".into(),
                 }
-            },
+            }
             "create_scheduled_task" => match &self.scheduler {
                 Some(s) => scheduler_tools::create_scheduled_task(args, s),
                 None => "定时任务未配置".to_string(),
@@ -584,17 +633,11 @@ impl ToolRegistry for ToolSet {
                 Some(s) => soul_tools::get_soul_entry(args, s),
                 None => "灵魂注册表未配置".to_string(),
             },
-            "create_soul_entry" => {
-                self.invoke_soul_mutation(|s| soul_tools::create_soul_entry(args, s))
+            "edit_soul_entry" => {
+                self.invoke_soul_mutation(|s| soul_tools::edit_soul_entry(args, s))?
             }
-            "update_soul_entry" => {
-                self.invoke_soul_mutation(|s| soul_tools::update_soul_entry(args, s))
-            }
-            "delete_soul_entry" => {
-                self.invoke_soul_mutation(|s| soul_tools::delete_soul_entry(args, s))
-            }
-            "set_soul_entry_enabled" => {
-                self.invoke_soul_mutation(|s| soul_tools::set_soul_entry_enabled(args, s))
+            "append_soul_entry" => {
+                self.invoke_soul_mutation(|s| soul_tools::append_soul_entry(args, s))?
             }
             _ => format!("未找到工具: {name}"),
         };
@@ -713,6 +756,305 @@ mod tests {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn 核心局部工具接通权限缓存且旧工具不可执行() {
+        let root = std::env::temp_dir().join(format!("avalon-soul-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let registry = Arc::new(SoulRegistry::new(root.clone()));
+        registry.init().unwrap();
+        let prompt = Arc::new(PromptAssembler::new(registry.clone()));
+        let mut cfg = crate::config::default_config();
+        cfg.tools.non_owner_allowlist = vec![
+            "edit_soul_entry".into(),
+            "append_soul_entry".into(),
+            "update_soul_entry".into(),
+        ];
+        let set = ToolSet::new()
+            .with_soul(registry.clone())
+            .with_prompt(prompt.clone())
+            .with_config(ConfigStore::from_config(cfg));
+        let owner = ToolContext::owner_desktop();
+        let mut guest = owner.clone();
+        guest.is_owner = false;
+        let names = tool_names(&set, &owner);
+        assert!(names.contains(&"edit_soul_entry".to_string()));
+        assert!(names.contains(&"append_soul_entry".to_string()));
+        for name in [
+            "create_soul_entry",
+            "update_soul_entry",
+            "delete_soul_entry",
+            "set_soul_entry_enabled",
+        ] {
+            assert!(!names.contains(&name.to_string()));
+            assert!(set
+                .invoke_tool_result(
+                    &owner,
+                    name,
+                    &json!({"category":"profile","title":"旧调用","content":"不得写入"})
+                )
+                .await
+                .unwrap_err()
+                .starts_with("未找到工具"));
+        }
+        assert!(!names.contains(&"set_soul_entry_agent_editable".to_string()));
+        assert!(tool_names(&set, &guest).is_empty());
+        let id = registry.list_visible().unwrap()[0].id.clone();
+        let index_before = std::fs::read(root.join("registry.json")).unwrap();
+        let body_before = registry.get(&id).unwrap().content;
+        for name in [
+            "create_soul_entry",
+            "update_soul_entry",
+            "delete_soul_entry",
+            "set_soul_entry_enabled",
+        ] {
+            assert!(set.invoke_tool_result(&owner, name, &json!({"id":id,"category":"profile","title":"旧新增","content":"覆盖","enabled":false})).await.unwrap_err().starts_with("未找到工具"));
+        }
+        assert_eq!(
+            std::fs::read(root.join("registry.json")).unwrap(),
+            index_before
+        );
+        assert_eq!(registry.get(&id).unwrap().content, body_before);
+        let args = json!({"id": id, "text": "回答先说结论"});
+        let before = prompt.assemble_stable_prompt().unwrap();
+        assert!(set
+            .invoke_tool_result(&guest, "append_soul_entry", &args)
+            .await
+            .unwrap_err()
+            .starts_with("权限不足"));
+        assert_eq!(prompt.assemble_stable_prompt().unwrap(), before);
+        let result = set
+            .invoke_tool_result(&owner, "append_soul_entry", &args)
+            .await
+            .unwrap();
+        assert!(result.starts_with("changed:"));
+        assert!(!result.contains("回答先说结论"));
+        assert!(prompt
+            .assemble_stable_prompt()
+            .unwrap()
+            .contains("回答先说结论"));
+        assert!(set
+            .invoke_tool_result(&owner, "append_soul_entry", &args)
+            .await
+            .unwrap()
+            .starts_with("unchanged:"));
+        prompt
+            .apply_soul_mutation(registry.set_agent_editable(&id, false))
+            .unwrap();
+        let locked = prompt.assemble_stable_prompt().unwrap();
+        for (name, args) in [
+            (
+                "edit_soul_entry",
+                json!({"id": id, "old_text": "回答先说结论", "new_text": "覆盖"}),
+            ),
+            ("append_soul_entry", json!({"id": id, "text": "覆盖"})),
+            ("update_soul_entry", json!({"id": id, "content": "覆盖"})),
+            (
+                "set_soul_entry_enabled",
+                json!({"id": id, "enabled": false}),
+            ),
+        ] {
+            assert!(set.invoke_tool_result(&owner, name, &args).await.is_err());
+        }
+        assert_eq!(prompt.assemble_stable_prompt().unwrap(), locked);
+        assert_eq!(registry.get(&id).unwrap().content, "回答先说结论");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 日记工具完成读写检索且不改变核心提示词() {
+        let root =
+            std::env::temp_dir().join(format!("avalon-diary-integration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let soul = Arc::new(SoulRegistry::new(root.join("prompt")));
+        soul.init().unwrap();
+        let diary = Arc::new(DiaryRegistry::new(root.join("diary")));
+        diary.init().unwrap();
+        let prompt = Arc::new(PromptAssembler::new(soul.clone()));
+        let set = ToolSet::new()
+            .with_soul(soul.clone())
+            .with_diary(diary)
+            .with_prompt(prompt.clone());
+        let owner = ToolContext::owner_desktop();
+        let before = prompt.assemble_stable_prompt().unwrap();
+        let invoke = |name, args: Value| {
+            let set = &set;
+            let owner = &owner;
+            async move {
+                serde_json::from_str::<Value>(
+                    &set.invoke_tool_result(owner, name, &args).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        let created = invoke(
+            "create_diary_entry",
+            json!({"title":"工作流经历","content":"甲🌟乙\n\n曾经跑通过 ComfyUI"}),
+        )
+        .await;
+        let id = created["entry"]["id"].as_str().unwrap();
+        assert!(created["entry"].get("content").is_none());
+        let list = invoke("list_diary_entries", json!({})).await;
+        assert_eq!(list["total"], 1);
+        let found = invoke("search_diary_entries", json!({"query":"comfyui 跑通"})).await;
+        assert_eq!(found["total"], 1);
+        let detail = invoke("get_diary_entry", json!({"id":id,"limit":2})).await;
+        assert_eq!(detail["content"], "甲🌟");
+        assert_eq!(detail["next_offset"], 2);
+        let next = invoke("get_diary_entry", json!({"id":id,"offset":2,"revision":1})).await;
+        assert!(next["content"].as_str().unwrap().starts_with("乙"));
+        let appended = invoke(
+            "append_diary_entry",
+            json!({"id":id,"revision":1,"text":"补充进展"}),
+        )
+        .await;
+        assert_eq!(appended["entry"]["revision"], 2);
+        let duplicate = invoke(
+            "append_diary_entry",
+            json!({"id":id,"revision":2,"text":"补充进展"}),
+        )
+        .await;
+        assert_eq!(duplicate["status"], "unchanged");
+        assert!(set
+            .invoke_tool_result(
+                &owner,
+                "update_diary_entry",
+                &json!({"id":id,"revision":1,"title":"冲突"})
+            )
+            .await
+            .unwrap_err()
+            .contains("conflict"));
+        let updated = invoke(
+            "update_diary_entry",
+            json!({"id":id,"revision":2,"title":"修订标题"}),
+        )
+        .await;
+        assert_eq!(updated["entry"]["revision"], 3);
+        invoke("delete_diary_entry", json!({"id":id,"revision":3})).await;
+        assert_eq!(invoke("list_diary_entries", json!({})).await["total"], 0);
+        assert_eq!(prompt.assemble_stable_prompt().unwrap(), before);
+        // 桌面管理使用注册表原接口，不因模型旧工具下线而失效。
+        let entry = prompt
+            .apply_soul_mutation(soul.create(
+                crate::soul::EntryCategory::Soul,
+                "用户核心",
+                "设定正文",
+                false,
+            ))
+            .unwrap();
+        prompt
+            .apply_soul_mutation(soul.update(&entry.id, Some("用户修订"), None))
+            .unwrap();
+        prompt
+            .apply_soul_mutation(soul.set_enabled(&entry.id, false))
+            .unwrap();
+        prompt.apply_soul_mutation(soul.delete(&entry.id)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 私人记忆在群聊未知外部来源和非主人白名单下均拒绝() {
+        let root =
+            std::env::temp_dir().join(format!("avalon-diary-permission-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let soul = Arc::new(SoulRegistry::new(root.join("prompt")));
+        let diary = Arc::new(DiaryRegistry::new(root.join("diary")));
+        soul.init().unwrap();
+        diary.init().unwrap();
+        let mut cfg = crate::config::default_config();
+        let private: Vec<_> = diary_tool_defs()
+            .into_iter()
+            .chain(soul_tool_defs())
+            .map(|d| d.name)
+            .collect();
+        cfg.tools.non_owner_allowlist = private.iter().map(|n| n.to_string()).collect();
+        let set = ToolSet::new()
+            .with_soul(soul.clone())
+            .with_diary(diary)
+            .with_config(ConfigStore::from_config(cfg));
+        let owner = ToolContext::owner_desktop();
+        let mut denied = vec![];
+        let mut guest = owner.clone();
+        guest.is_owner = false;
+        denied.push(guest);
+        for channel in ["unknown", "feishu", "qq"] {
+            let mut ctx = owner.clone();
+            ctx.channel = channel.into();
+            ctx.recall_origin = None;
+            denied.push(ctx);
+        }
+        let task = ToolContext::from_origin(&crate::session::MessageOrigin {
+            source: crate::session::MessageSource::Task,
+            trust: crate::session::TrustLevel::Owner,
+            ..Default::default()
+        });
+        assert!(set
+            .invoke_tool_result(&task, "list_diary_entries", &json!({}))
+            .await
+            .is_ok());
+        for (channel, source) in [
+            ("feishu", crate::session::MessageSource::Feishu),
+            ("qq", crate::session::MessageSource::Qq),
+        ] {
+            for chat_type in [None, Some("group"), Some("unknown")] {
+                let origin = crate::session::MessageOrigin {
+                    source,
+                    trust: crate::session::TrustLevel::Owner,
+                    chat_type: chat_type.map(str::to_string),
+                    ..Default::default()
+                };
+                let mut ctx = ToolContext::from_origin(&origin);
+                ctx.channel = channel.to_string();
+                denied.push(ctx);
+            }
+            let origin = crate::session::MessageOrigin {
+                source,
+                trust: crate::session::TrustLevel::Owner,
+                chat_type: Some(if channel == "feishu" { "p2p" } else { "c2c" }.into()),
+                ..Default::default()
+            };
+            let ctx = ToolContext::from_origin(&origin);
+            for name in &private {
+                assert!(tool_names(&set, &ctx).contains(&name.to_string()));
+            }
+            assert!(set
+                .invoke_tool_result(&ctx, "list_diary_entries", &json!({}))
+                .await
+                .is_ok());
+        }
+        for ctx in denied {
+            let names = tool_names(&set, &ctx);
+            for name in &private {
+                assert!(!names.contains(&name.to_string()));
+                assert!(set
+                    .invoke_tool_result(&ctx, name, &json!({}))
+                    .await
+                    .unwrap_err()
+                    .starts_with("权限不足"));
+            }
+        }
+        let hidden = soul
+            .create(
+                crate::soul::EntryCategory::Soul,
+                "停用设定",
+                "停用正文",
+                true,
+            )
+            .unwrap()
+            .value;
+        soul.set_enabled(&hidden.id, false).unwrap();
+        assert!(!set
+            .invoke_tool_result(&owner, "list_soul_entries", &json!({}))
+            .await
+            .unwrap()
+            .contains("停用设定"));
+        assert!(set
+            .invoke_tool_result(&owner, "get_soul_entry", &json!({"id":hidden.id}))
+            .await
+            .unwrap_err()
+            .contains("停用条目不对工具展示"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

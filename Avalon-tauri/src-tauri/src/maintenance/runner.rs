@@ -289,6 +289,21 @@ impl MaintenanceService {
 
     // ============ 执行 ============
 
+    /// 桌面专项迁移复用运维独占队列，但用自己的细粒度恢复记录。
+    pub(crate) async fn run_exclusive<T, F>(self: &Arc<Self>, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let this = self.clone();
+        self.engine
+            .run_maintenance(move || {
+                let _guard = this.begin_run()?;
+                work()
+            })
+            .await
+    }
+
     /// 独占执行。回调会被移动到阻塞线程，因此必须是 `'static`。
     pub async fn run<F>(
         self: &Arc<Self>,

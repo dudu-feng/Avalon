@@ -8,6 +8,7 @@ pub mod journal;
 pub mod registry;
 pub mod runner;
 pub mod scan;
+pub mod soul_diary;
 pub mod steps;
 pub mod types;
 

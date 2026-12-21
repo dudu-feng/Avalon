@@ -87,6 +87,21 @@
   flex-shrink: 0;
 }
 
+@media (max-width: 680px) {
+  .row {
+    flex-wrap: wrap;
+  }
+
+  .rowMain {
+    flex-basis: 100%;
+  }
+
+  .rowActions {
+    flex-wrap: wrap;
+    margin-left: auto;
+  }
+}
+
 /* 二级：查看模态框正文 */
 .viewContent {
   margin: 0;
@@ -133,4 +148,139 @@
   margin: 0;
   font: 400 12px/1.5 var(--font-sans);
   color: var(--error);
+}
+
+.corePanel { margin-block-start: 16px; }
+
+.inlineActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diaryHeading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin: 24px 0 16px;
+}
+
+.diaryHeading h2 {
+  margin: 0 0 4px;
+  font: 500 24px/1.2 var(--font-display);
+}
+
+.diaryHeading p, .diaryMeta {
+  margin: 0 0 8px;
+  color: var(--muted-foreground);
+  font: 400 13px/1.6 var(--font-sans);
+}
+
+.diaryFilters {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) repeat(2, minmax(125px, max-content)) auto;
+  align-items: end;
+  gap: 10px;
+  padding-block-end: 16px;
+}
+
+.diaryIndex, .migrationIndex {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  border-block-start: 1px solid var(--border);
+}
+
+.diaryRow {
+  display: grid;
+  grid-template-columns: 116px 1fr;
+  align-items: stretch;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-block-end: 1px solid var(--border);
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+  cursor: pointer;
+}
+
+.diaryRow:hover { background: var(--card); }
+.diaryRow:focus-visible, .categorySelect:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+
+.diaryDate {
+  padding: 14px 10px 14px 0;
+  border-inline-end: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font: 500 12px/1.6 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.diaryRowText {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  overflow-wrap: anywhere;
+}
+
+.diaryRowText strong { font: 600 15px/1.55 var(--font-sans); }
+.diaryRowText span { color: var(--muted-foreground); font-size: 13px; line-height: 1.55; }
+
+.diaryEmpty {
+  margin: 0;
+  padding: 20px 0;
+  border-block-start: 1px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.diaryMarkdown, .diaryRaw {
+  max-width: 74ch;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+
+.diaryMarkdown pre, .diaryMarkdown table { max-width: 100%; overflow: auto; }
+.diaryMarkdown table { display: block; border-collapse: collapse; }
+.diaryMarkdown td, .diaryMarkdown th { padding: 4px 8px; border: 1px solid var(--border); }
+.diaryRaw { max-height: 40vh; overflow: auto; white-space: pre-wrap; }
+
+.categorySelect {
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px;
+  font: inherit;
+}
+
+.migrationRow, .backupRow {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px 0;
+  border-block-end: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.migrationRow > span { display: grid; gap: 3px; }
+.migrationRow > span > span, .backupRow { font-size: 13px; color: var(--muted-foreground); }
+.backupRow { justify-content: space-between; flex-wrap: wrap; }
+.backupHeading { font: 600 15px/1.5 var(--font-sans); margin-block: 16px 6px; }
+
+.migrationWarning {
+  display: block;
+  margin-block: 10px;
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--primary);
+  background: var(--card);
+}
+
+@media (max-width: 700px) {
+  .diaryFilters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diaryFilters > :first-child { grid-column: 1 / -1; }
+  .diaryFilters > :last-child { grid-column: 1 / -1; }
+  .diaryRow { grid-template-columns: minmax(82px, 27%) 1fr; }
+  .toolbar { flex-wrap: wrap; }
 }

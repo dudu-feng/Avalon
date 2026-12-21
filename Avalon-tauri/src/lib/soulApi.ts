@@ -4,11 +4,11 @@
 // 条目变更写后端后会刷新提示词缓存，下一轮对话即生效。
 
 import { invoke } from '@tauri-apps/api/core';
-import type { EntryCategory, SoulEntry, SoulEntryDetail } from '../types/soul';
+import type { EntryCategory, SoulEntry, SoulEntryDetail, SoulEntrySummary } from '../types/soul';
 
 /** 列出可见灵魂条目（不含 system 基本设定，按 order 排序） */
-export async function listSoulEntries(): Promise<SoulEntry[]> {
-  return invoke<SoulEntry[]>('list_soul_entries');
+export async function listSoulEntries(): Promise<SoulEntrySummary[]> {
+  return invoke<SoulEntrySummary[]>('list_soul_entries');
 }
 
 /** 读取单条灵魂条目 + 正文（详情/编辑模态框用） */
@@ -21,8 +21,9 @@ export async function createSoulEntry(
   category: EntryCategory,
   title: string,
   content: string,
+  agentEditable = false,
 ): Promise<SoulEntry> {
-  return invoke<SoulEntry>('create_soul_entry', { category, title, content });
+  return invoke<SoulEntry>('create_soul_entry', { category, title, content, agentEditable });
 }
 
 /** 编辑灵魂条目（title/content 至少一个；system 只读） */
@@ -45,4 +46,9 @@ export async function deleteSoulEntry(id: string): Promise<void> {
 /** 切换条目是否注入 system prompt（system 只读） */
 export async function setSoulEntryEnabled(id: string, enabled: boolean): Promise<SoulEntry> {
   return invoke<SoulEntry>('set_soul_entry_enabled', { id, enabled });
+}
+
+/** 用户控制智能体对核心条目的编辑权限 */
+export async function setSoulEntryAgentEditable(id: string, agentEditable: boolean): Promise<SoulEntry> {
+  return invoke<SoulEntry>('set_soul_entry_agent_editable', { id, agentEditable });
 }

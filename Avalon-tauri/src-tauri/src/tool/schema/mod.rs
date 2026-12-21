@@ -2,27 +2,29 @@
 
 use serde_json::Value;
 
-mod fs;
-mod memory;
-mod history;
+mod channel;
 mod contact;
+mod diary;
+mod fs;
+mod history;
+mod memory;
 mod scheduler;
 mod skill;
 mod soul;
-mod web;
-mod channel;
 mod vision;
+mod web;
 
-pub(crate) use fs::{tool_defs};
-pub(crate) use memory::{memory_tool_def, read_memory_chunk_def};
-pub(crate) use history::{history_tool_defs, read_tool_result_def};
-pub(crate) use contact::{contact_tool_defs};
-pub(crate) use scheduler::{scheduler_tool_defs};
-pub(crate) use skill::{skill_tool_defs};
-pub(crate) use soul::{soul_tool_defs};
-pub(crate) use web::{web_tool_defs};
 pub(crate) use channel::{feishu_tool_defs, qq_tool_defs};
-pub(crate) use vision::{vision_tool_def, ocr_tool_def};
+pub(crate) use contact::contact_tool_defs;
+pub(crate) use diary::diary_tool_defs;
+pub(crate) use fs::tool_defs;
+pub(crate) use history::{history_tool_defs, read_tool_result_def};
+pub(crate) use memory::{memory_tool_def, read_memory_chunk_def};
+pub(crate) use scheduler::scheduler_tool_defs;
+pub(crate) use skill::skill_tool_defs;
+pub(crate) use soul::soul_tool_defs;
+pub(crate) use vision::{ocr_tool_def, vision_tool_def};
+pub(crate) use web::web_tool_defs;
 
 /// 工具元数据（名字 + 描述 + 参数 JSON Schema，供 get_tools_schema 使用）
 pub(crate) struct ToolDef {

@@ -5,6 +5,7 @@
 mod channel;
 mod commands;
 mod config;
+mod diary;
 mod dream;
 mod embedding;
 mod engine;
@@ -128,16 +129,12 @@ pub fn run() {
         match (outcome.step.id, outcome.result) {
             ("session.toolchain_cleanup", Ok(apply)) if apply.changed > 0 => boot_log.push((
                 log::Level::Info,
-                format!(
-                    "已清理旧会话中的 {} 条不完整/孤立工具链消息",
-                    apply.changed
-                ),
+                format!("已清理旧会话中的 {} 条不完整/孤立工具链消息", apply.changed),
             )),
             ("session.toolchain_cleanup", Ok(_)) => {}
-            ("session.toolchain_cleanup", Err(e)) => boot_log.push((
-                log::Level::Warn,
-                format!("清理旧会话工具链失败: {e:#}"),
-            )),
+            ("session.toolchain_cleanup", Err(e)) => {
+                boot_log.push((log::Level::Warn, format!("清理旧会话工具链失败: {e:#}")))
+            }
             ("session.unified_main", Ok(apply)) if !apply.errors.is_empty() => boot_log.push((
                 log::Level::Warn,
                 format!(
@@ -145,9 +142,7 @@ pub fn run() {
                     apply.errors.join("；")
                 ),
             )),
-            ("session.unified_main", Ok(apply))
-                if apply.processed > 0 || apply.changed > 0 =>
-            {
+            ("session.unified_main", Ok(apply)) if apply.processed > 0 || apply.changed > 0 => {
                 boot_log.push((
                     log::Level::Info,
                     format!(
@@ -157,18 +152,14 @@ pub fn run() {
                 ))
             }
             ("session.unified_main", Ok(_)) => {}
-            ("session.unified_main", Err(e)) => boot_log.push((
-                log::Level::Warn,
-                format!("统一会话迁移失败: {e:#}"),
-            )),
+            ("session.unified_main", Err(e)) => {
+                boot_log.push((log::Level::Warn, format!("统一会话迁移失败: {e:#}")))
+            }
             (id, Ok(apply)) => boot_log.push((
                 log::Level::Info,
                 format!("启动维护 {id} 完成：变更 {} 项", apply.changed),
             )),
-            (id, Err(e)) => boot_log.push((
-                log::Level::Warn,
-                format!("启动维护 {id} 失败: {e:#}"),
-            )),
+            (id, Err(e)) => boot_log.push((log::Level::Warn, format!("启动维护 {id} 失败: {e:#}"))),
         }
     }
     let session_store: Arc<dyn session::SessionStore> = file_session_store.clone();
@@ -179,6 +170,11 @@ pub fn run() {
     );
     if let Err(e) = soul_registry.init() {
         boot_log.push((log::Level::Error, format!("初始化灵魂注册表失败: {e}")));
+    }
+    // 日记与核心提示词隔离；初始化失败记录故障，不中断其他功能。
+    let diary_registry = Arc::new(diary::DiaryRegistry::new(cfg.diary_path()));
+    if let Err(e) = diary_registry.init() {
+        boot_log.push((log::Level::Error, format!("初始化日记失败: {e}")));
     }
     // 技能注册表：data/skills/<name>/SKILL.md，可复用流程知识，按需加载
     let skill_registry: Arc<skill::SkillRegistry> =
@@ -251,6 +247,7 @@ pub fn run() {
         .with_feishu(feishu_handle.clone())
         .with_qq(qq_handle.clone())
         .with_soul(soul_registry.clone())
+        .with_diary(diary_registry.clone())
         .with_skill(skill_registry.clone())
         .with_prompt(prompt_asm.clone())
         // view_image 是否暴露由 [vision].enabled 实时决定，支持设置页热开关
@@ -334,13 +331,20 @@ pub fn run() {
         .manage(task_store)
         .manage(contact_store)
         .manage(soul_registry)
+        .manage(diary_registry)
         .manage(skill_registry)
         .manage(prompt_asm)
         .manage(channels)
         .manage(heart)
         .manage(maintenance_service)
+        .manage(maintenance::soul_diary::SoulDiaryMigration::new(cfg.data_root()))
         .invoke_handler(tauri::generate_handler![
-            dream::dream_start, dream::dream_stop, dream::dream_status, dream::dream_logs, dream::dream_log_details, dream::dream_undo,
+            dream::dream_start,
+            dream::dream_stop,
+            dream::dream_status,
+            dream::dream_logs,
+            dream::dream_log_details,
+            dream::dream_undo,
             commands::heart::get_heart_state,
             commands::config::get_config,
             commands::config::save_config,
@@ -405,6 +409,21 @@ pub fn run() {
             commands::soul::update_soul_entry,
             commands::soul::delete_soul_entry,
             commands::soul::set_soul_entry_enabled,
+            commands::soul::set_soul_entry_agent_editable,
+            commands::soul_migration::preview_soul_diary_migration,
+            commands::soul_migration::execute_soul_diary_migration,
+            commands::soul_migration::list_soul_diary_migration_backups,
+            commands::soul_migration::recover_soul_diary_migration,
+            commands::soul_migration::restore_soul_diary_migration,
+            commands::diary::list_diary_entries,
+            commands::diary::search_diary_entries,
+            commands::diary::get_diary_entry,
+            commands::diary::get_diary_entry_for_edit,
+            commands::diary::copy_diary_entry_to_soul,
+            commands::diary::create_diary_entry,
+            commands::diary::append_diary_entry,
+            commands::diary::update_diary_entry,
+            commands::diary::delete_diary_entry,
             commands::skill::list_skills,
             commands::skill::get_skill,
             commands::skill::create_skill,
@@ -678,8 +697,8 @@ pub fn run() {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                    let result = tokio::task::spawn_blocking(move || maintenance.startup_reminder())
-                        .await;
+                    let result =
+                        tokio::task::spawn_blocking(move || maintenance.startup_reminder()).await;
                     match result {
                         Ok(Ok(Some(count))) => {
                             if let Err(e) = app_handle

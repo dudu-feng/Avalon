@@ -1,91 +1,39 @@
-// 灵魂条目工具 schema。
-
-use serde_json::json;
+// 核心条目的模型工具只允许查看与局部修改，结构管理保留在桌面 IPC。
 
 use super::ToolDef;
+use serde_json::json;
 
-/// 灵魂注册表工具定义（仅注入 SoulRegistry 时暴露，6 个）
 pub(crate) fn soul_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_soul_entries",
-            description:
-                "列出灵魂注册表中的可见条目（id、类别、保护级别、标题，不含系统基本设定），\
-                          用于查看当前灵魂结构与已有画像，增删改前先查 id"
-                    .to_string(),
-            parameters: json!({ "type": "object", "properties": {} }),
-        },
-        ToolDef {
-            name: "create_soul_entry",
-            description: "向灵魂注册表新增一条条目（category 为 soul=灵魂 / profile=用户画像）。\
-                          当出现值得长期记住的新信息、而现有条目无法容纳时调用。\
-                          title 为条目标题，content 为条目内容"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "category": {"type": "string", "enum": ["soul", "profile"], "description": "soul=灵魂（自我设定），profile=用户画像（关于主人的长期记忆）"},
-                    "title": {"type": "string", "description": "条目标题，如「偏好与习惯」"},
-                    "content": {"type": "string", "description": "条目内容"}
-                },
-                "required": ["category", "title", "content"]
-            }),
-        },
-        ToolDef {
-            name: "update_soul_entry",
-            description: "编辑灵魂注册表中的一条条目（title 与 content 至少传一个）。\
-                          用户画像的稳定信息积累用本工具追加到已有条目；\
-                          系统注入条目（kind=system）只读，不可修改"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "条目 id，用 list_soul_entries 查得"},
-                    "title": {"type": "string", "description": "新标题（可选，不传则不修改）"},
-                    "content": {"type": "string", "description": "新内容（可选，不传则不修改）"}
-                },
-                "required": ["id"]
-            }),
-        },
-        ToolDef {
-            name: "delete_soul_entry",
-            description: "删除灵魂注册表中的一条 user 条目。系统注入与种子条目（kind=system/seed）\
-                          不可删除。仅删除确已过时、错误的条目"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "条目 id，用 list_soul_entries 查得"}
-                },
-                "required": ["id"]
-            }),
+            description: "列出已启用的可见核心条目（id、类别、保护级别、标题、编辑权限、正文字符数）。已有提示词包含 ID 时直接使用，无需例行列举。".to_string(),
+            parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
         ToolDef {
             name: "get_soul_entry",
-            description: "读取灵魂注册表中某一条目的完整内容（标题 + 正文）。\
-                          list_soul_entries 只返回元数据，需要看某条的具体内容时用本工具"
-                .to_string(),
+            description: "读取已启用的可见核心条目全文。仅在正文缺失或修改冲突时读取，已知 ID 和原文时直接局部修改。".to_string(),
+            parameters: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
+        },
+        ToolDef {
+            name: "edit_soul_entry",
+            description: "局部修订已启用且允许智能体编辑的核心条目正文。old_text 必须非空且唯一匹配，失败时读取最新内容后重试。new_text 可为空以删除局部，但不可清空整篇。".to_string(),
             parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "条目 id，用 list_soul_entries 查得"}
-                },
-                "required": ["id"]
+                "type":"object", "properties":{
+                    "id":{"type":"string","description":"核心标题标注的条目 ID"},
+                    "old_text":{"type":"string","minLength":1},
+                    "new_text":{"type":"string"}
+                }, "required":["id","old_text","new_text"], "additionalProperties":false
             }),
         },
         ToolDef {
-            name: "set_soul_entry_enabled",
-            description: "切换灵魂注册表中某条目是否注入 system prompt（enabled）。\
-                          停用后该条目不再拼进系统提示词，可再次启用恢复；\
-                          系统注入条目（基本设定）不可切换"
-                .to_string(),
+            name: "append_soul_entry",
+            description: "向已启用且允许智能体编辑的核心条目追加稳定结论，完整段落重复时不写入。初始化占位符首次填写时会被替换。经历和阶段性进展记录到日记。".to_string(),
             parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "条目 id，用 list_soul_entries 查得"},
-                    "enabled": {"type": "boolean", "description": "true=注入，false=停用"}
-                },
-                "required": ["id", "enabled"]
+                "type":"object", "properties":{
+                    "id":{"type":"string","description":"核心标题标注的条目 ID"},
+                    "text":{"type":"string","minLength":1}
+                }, "required":["id","text"], "additionalProperties":false
             }),
         },
     ]

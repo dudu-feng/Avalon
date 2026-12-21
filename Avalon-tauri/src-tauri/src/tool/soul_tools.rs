@@ -1,12 +1,9 @@
-// 灵魂注册表工具实现
-//
-// list/get/create/update/delete/set_enabled 灵魂条目：让智能体自主维护「自身灵魂」与「用户画像」，
-// 实现自进化。走 SoulRegistry（registry.json 索引 + entries/*.md 正文），不碰沙箱文件工具。
-// 权限边界（system 完全只读且不展示、seed 可编辑不可删、user 可增删改）由 registry 层保证。
+// 模型仅查看已启用核心，并局部维护允许编辑的正文；桌面保留结构管理。
 
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 
-use crate::soul::{EntryCategory, EntryKind, SoulRegistry};
+use crate::soul::{EntryCategory, EntryKind, SoulEntry, SoulMutation, SoulRegistry};
 
 fn kind_str(kind: EntryKind) -> &'static str {
     match kind {
@@ -23,109 +20,113 @@ fn cat_str(cat: EntryCategory) -> &'static str {
     }
 }
 
-/// 列出可见灵魂条目（不含 system，含 kind/category/title/id），供 agent 查看当前灵魂结构
+fn permission(entry: &SoulEntry) -> &'static str {
+    if !entry.enabled {
+        "已停用"
+    } else if entry.agent_editable {
+        "可编辑"
+    } else {
+        "只读"
+    }
+}
+
 pub fn list_soul_entries(registry: &SoulRegistry) -> String {
     match registry.list_visible() {
         Ok(entries) => {
-            if entries.is_empty() {
-                return "灵魂注册表为空".to_string();
-            }
-            let mut lines = Vec::new();
-            for e in &entries {
-                lines.push(format!(
-                    "- [{}|{}] {} (id: {})",
-                    kind_str(e.kind),
-                    cat_str(e.category),
-                    e.title,
-                    e.id
-                ));
-            }
+            let lines: Vec<_> = entries
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| {
+                    let count = registry
+                        .get(&e.id)
+                        .map(|d| d.content.chars().count().to_string())
+                        .unwrap_or_else(|_| "正文不可读".to_string());
+                    format!(
+                        "- [{}|{}|{}] {} (id: {}, {}字符)",
+                        kind_str(e.kind),
+                        cat_str(e.category),
+                        permission(e),
+                        e.title,
+                        e.id,
+                        count
+                    )
+                })
+                .collect();
             format!("当前灵魂条目：\n{}", lines.join("\n"))
         }
         Err(e) => format!("灵魂条目读取失败: {e}"),
     }
 }
 
-/// 读取单条灵魂条目 + 正文（查看某条目内容用）
 pub fn get_soul_entry(args: &Value, registry: &SoulRegistry) -> String {
     let Some(id) = args.get("id").and_then(Value::as_str) else {
         return "参数错误: 缺少 id".to_string();
     };
     match registry.get(id) {
-        Ok(d) => format!(
+        Ok(d) if d.entry.kind != EntryKind::System && d.entry.enabled => format!(
             "条目「{}」[{}|{}]（id: {}）：\n{}",
             d.entry.title,
-            kind_str(d.entry.kind),
             cat_str(d.entry.category),
+            permission(&d.entry),
             d.entry.id,
             d.content
         ),
+        Ok(_) => "灵魂条目读取失败: 系统或停用条目不对工具展示".to_string(),
         Err(e) => format!("灵魂条目读取失败: {e}"),
     }
 }
 
-/// 新增灵魂条目（kind=user）
-pub fn create_soul_entry(args: &Value, registry: &SoulRegistry) -> String {
-    let Some(category) = args
-        .get("category")
+fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
         .and_then(Value::as_str)
-        .and_then(EntryCategory::parse)
-    else {
-        return "参数错误: category 应为 soul 或 profile".to_string();
-    };
-    let Some(title) = args.get("title").and_then(Value::as_str) else {
-        return "参数错误: 缺少 title".to_string();
-    };
-    let Some(content) = args.get("content").and_then(Value::as_str) else {
-        return "参数错误: 缺少 content".to_string();
-    };
-    match registry.create(category, title, content) {
-        Ok(e) => format!("已新增条目「{}」（id: {}）", e.title, e.id),
-        Err(e) => format!("灵魂条目创建失败: {e}"),
-    }
+        .ok_or_else(|| anyhow!("缺少字符串参数 {key}"))
 }
 
-/// 编辑灵魂条目（title/content 至少一个；system 只读）
-pub fn update_soul_entry(args: &Value, registry: &SoulRegistry) -> String {
-    let Some(id) = args.get("id").and_then(Value::as_str) else {
-        return "参数错误: 缺少 id".to_string();
+/// 只回报状态和长度，不把修改后的全文重复放回上下文。
+fn summary(mutation: SoulMutation<SoulEntry>, registry: &SoulRegistry) -> SoulMutation<String> {
+    let state = if mutation.changed {
+        "changed"
+    } else {
+        "unchanged"
     };
-    let title = args.get("title").and_then(Value::as_str);
-    let content = args.get("content").and_then(Value::as_str);
-    if title.is_none() && content.is_none() {
-        return "参数错误: title 与 content 至少传一个".to_string();
-    }
-    match registry.update(id, title, content) {
-        Ok(e) => format!("已更新条目「{}」", e.title),
-        Err(e) => format!("灵魂条目更新失败: {e}"),
-    }
+    mutation.map(|entry| {
+        let count = registry.get(&entry.id).map(|d| d.content.chars().count());
+        let mut output = format!("{state}: 条目「{}」（id: {}，{}）", entry.title, entry.id, permission(&entry));
+        if let Ok(count) = count {
+            output.push_str(&format!("，当前 {count} 字符"));
+        }
+        // 软预算按启用正文总量计算；已知初始化占位符不计入。
+        if let Ok(entries) = registry.list_visible_summaries() {
+            let mut total = 0;
+            let mut complete = true;
+            for e in entries.iter().filter(|e| e.entry.enabled && e.entry.category == entry.category) {
+                match e.char_count {
+                    Some(count) => total += count,
+                    None => complete = false,
+                }
+            }
+            let budget = entry.category.soft_char_budget();
+            if total > budget {
+                output.push_str(&format!("。该分类已启用正文共 {total} 字符，超过建议的 {budget} 字符，请优先合并重复信息，保留稳定结论"));
+            }
+            if !complete {
+                output.push_str("。部分正文不可读，长度统计不完整");
+            }
+        }
+        output
+    })
 }
 
-/// 删除灵魂条目（system 与 seed 不可删）
-pub fn delete_soul_entry(args: &Value, registry: &SoulRegistry) -> String {
-    let Some(id) = args.get("id").and_then(Value::as_str) else {
-        return "参数错误: 缺少 id".to_string();
-    };
-    match registry.delete(id) {
-        Ok(()) => format!("已删除条目（id: {id}）"),
-        Err(e) => format!("灵魂条目删除失败: {e}"),
-    }
+pub fn edit_soul_entry(args: &Value, registry: &SoulRegistry) -> Result<SoulMutation<String>> {
+    let mutation = registry.edit_by_agent(
+        text(args, "id")?,
+        text(args, "old_text")?,
+        text(args, "new_text")?,
+    )?;
+    Ok(summary(mutation, registry))
 }
 
-/// 切换条目是否注入 system prompt（system 只读）
-pub fn set_soul_entry_enabled(args: &Value, registry: &SoulRegistry) -> String {
-    let Some(id) = args.get("id").and_then(Value::as_str) else {
-        return "参数错误: 缺少 id".to_string();
-    };
-    let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
-        return "参数错误: enabled 应为布尔值".to_string();
-    };
-    match registry.set_enabled(id, enabled) {
-        Ok(e) => format!(
-            "已{}条目「{}」的注入",
-            if enabled { "启用" } else { "停用" },
-            e.title
-        ),
-        Err(e) => format!("灵魂条目更新失败: {e}"),
-    }
+pub fn append_soul_entry(args: &Value, registry: &SoulRegistry) -> Result<SoulMutation<String>> {
+    let mutation = registry.append_by_agent(text(args, "id")?, text(args, "text")?)?;
+    Ok(summary(mutation, registry))
 }

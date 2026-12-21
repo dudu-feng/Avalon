@@ -749,6 +749,20 @@ async fn p22_pressure_freezes_only_old_tool_bodies_across_requests() {
     let tools = crate::tool::ToolSet::new()
         .with_config(fixture.config.clone())
         .with_session(fixture.session.clone());
+    // 根据当前固定说明与工具定义设置预算，保持高水位场景，避免文案增长将其变成硬预算测试。
+    let mut baseline = build_history_messages(&fixture.on_disk());
+    baseline.insert(
+        0,
+        json!({"role":"system","content":fixture.prompt.assemble_stable_prompt().unwrap()}),
+    );
+    baseline.push(json!({"role":"user","content":"fixture question"}));
+    let request_tokens = estimate_messages_tokens(&baseline)
+        + estimate_tools_tokens(&tools.get_tools_schema(&ToolContext::owner_desktop()));
+    let mut cfg = fixture.config.get();
+    let budget = ContextBudget::from_config(Some(&cfg.models[0]), &cfg.session_memory);
+    cfg.models[0].context_window =
+        Some(request_tokens * 10 / 9 + budget.max_output_tokens + budget.safety_margin);
+    fixture.config.save(cfg).unwrap();
     let live = fixture.root.join("live.txt");
     std::fs::write(&live, "本轮内容").unwrap();
     let (_stop, mut cancel) = watch::channel(false);
