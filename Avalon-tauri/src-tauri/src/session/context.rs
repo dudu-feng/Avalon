@@ -399,6 +399,15 @@ fn render_history_messages(
                             format!("{content}\n\n[本轮已停止，以上是部分回复]")
                         };
                         out.push(json!({"role": "assistant", "content": content}));
+                    } else if let Some(summary) =
+                        desktop_delivery_summary(origin.as_ref(), "desktop_delivery")
+                    {
+                        let content = if content.is_empty() {
+                            summary
+                        } else {
+                            format!("{content}\n\n{summary}")
+                        };
+                        out.push(json!({"role": "assistant", "content": content}));
                     } else if !content.is_empty() {
                         out.push(json!({
                             "role": "assistant",
@@ -518,7 +527,35 @@ fn render_user_content_inner(
         parts.push(attachments);
     }
 
+    if !current {
+        if let Some(summary) = desktop_delivery_summary(Some(origin), "delivery_files") {
+            parts.push(summary);
+        }
+    }
     parts.join("\n\n")
+}
+
+pub(crate) fn desktop_delivery_summary(
+    origin: Option<&MessageOrigin>,
+    key: &str,
+) -> Option<String> {
+    let origin = origin.filter(|saved| saved.trust == crate::session::TrustLevel::Owner)?;
+    let value = origin.extra.get(key)?;
+    let entries = match key {
+        "desktop_delivery" => value.get("attachments")?.as_array()?,
+        _ => value.as_array()?,
+    };
+    let descriptions: Vec<_> = entries
+        .iter()
+        .take(4)
+        .filter_map(|entry| {
+            let name = entry.get("name")?.as_str()?;
+            let mime = entry.get("mime")?.as_str()?;
+            let caption = entry.get("caption").and_then(Value::as_str);
+            Some(json!({"name": name, "mime": mime, "caption": caption}))
+        })
+        .collect();
+    (!descriptions.is_empty()).then(|| format!("[桌面附件] {}", json!(descriptions)))
 }
 
 /// 统一来源前缀，例如：

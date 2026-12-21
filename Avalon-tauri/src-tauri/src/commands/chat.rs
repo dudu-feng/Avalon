@@ -14,6 +14,7 @@ use crate::vision::ChatAttachment;
 pub async fn chat(
     user_input: String,
     attachments: Option<Vec<ChatAttachment>>,
+    delivery_files: Option<Vec<String>>,
     run_id: Option<String>,
     engine: State<'_, Arc<Engine>>,
     on_event: Channel<EngineEvent>,
@@ -22,11 +23,20 @@ pub async fn chat(
         Some(id) if !id.trim().is_empty() => RunContext::desktop(id),
         _ => RunContext::desktop(Engine::new_run_id("desktop")),
     };
+    let attachments = attachments.unwrap_or_default();
+    let delivery_files = delivery_files.unwrap_or_default();
+    let model_input =
+        if user_input.trim().is_empty() && attachments.is_empty() && !delivery_files.is_empty() {
+            "请把我为本轮选择的文件作为附件回复。"
+        } else {
+            &user_input
+        };
     let input = crate::engine::UserInput {
-        for_model: &user_input,
+        for_model: model_input,
         for_history: &user_input,
         meta: Some(run.origin.clone()),
-        attachments: attachments.unwrap_or_default(),
+        attachments,
+        delivery_files,
     };
     engine
         .run_with_input(input, run, move |ev| {

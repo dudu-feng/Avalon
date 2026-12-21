@@ -286,6 +286,8 @@ pub enum FeishuSessionMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeishuConfig {
+    /// 允许主人私聊的原生附件回复。
+    pub reply_attachments: bool,
     /// 是否启用。关闭时应用启动不建立任何连接
     pub enabled: bool,
     /// 应用 App ID（cli_ 开头）
@@ -330,6 +332,7 @@ impl Default for FeishuConfig {
             app_id: String::new(),
             app_secret: String::new(),
             domain: "https://open.feishu.cn".to_string(),
+            reply_attachments: false,
             group_require_mention: true,
             allow_users: Vec::new(),
             owner_open_id: String::new(),
@@ -392,6 +395,8 @@ pub struct QqOfficialConfig {
     pub intents: i64,
     /// C2C 是否尝试原生流式；群聊始终非流式。false 仅用于排障
     pub stream_c2c: bool,
+    /// 允许主人单聊的原生图片回复。
+    pub reply_attachments: bool,
     /// HTTP 请求超时秒数
     pub timeout_secs: u64,
 }
@@ -404,6 +409,7 @@ impl Default for QqOfficialConfig {
             sandbox: true,
             intents: 1 << 25,
             stream_c2c: true,
+            reply_attachments: false,
             timeout_secs: 30,
         }
     }

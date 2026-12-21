@@ -69,6 +69,8 @@ pub struct UserInput<'a> {
     pub meta: Option<MessageOrigin>,
     /// 本轮图片附件（只含后端相对路径）。由 VisionService 转成图片字节或观察文本
     pub attachments: Vec<ChatAttachment>,
+    /// 桌面用户选中用于本轮交付的上传文件。
+    pub delivery_files: Vec<String>,
 }
 
 impl<'a> UserInput<'a> {
@@ -79,8 +81,18 @@ impl<'a> UserInput<'a> {
             for_history: text,
             meta: None,
             attachments: Vec::new(),
+            delivery_files: Vec::new(),
         }
     }
+}
+
+/// 保守限制未投递计划的生命周期。QQ 还沿用发送器基于入站消息的本地窗口。
+fn delivery_is_fresh(origin: &MessageOrigin) -> bool {
+    origin
+        .extra
+        .get("channel_delivery_at")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|time| (0..300).contains(&chrono::Utc::now().timestamp().saturating_sub(time)))
 }
 
 /// 本次 run 的回复目标。仅由触发方持有，engine 不决定消息发往哪个渠道。
@@ -95,6 +107,7 @@ pub enum ReplyTarget {
     Qq {
         chat_id: String,
         msg_idx: Option<String>,
+        message_id: Option<String>,
     },
     /// 定时任务等不自动回复；需要通知时由任务配置主动投递
     None,
@@ -587,7 +600,137 @@ impl Engine {
     /// 读取当前会话上下文用量（供前端圆形进度条展示）
     pub fn get_context_usage(&self) -> Result<ContextUsage> {
         let session = self.session.get_current_session()?;
-        react::context_usage(&session, &self.config.get(), &self.prompt, self.tools.as_ref())
+        react::context_usage(
+            &session,
+            &self.config.get(),
+            &self.prompt,
+            self.tools.as_ref(),
+        )
+    }
+
+    /// 桌面主窗口可取回所有者已提交的附件，不论回复目标。
+    pub(crate) fn resolve_desktop_attachment(
+        &self,
+        id: &str,
+    ) -> Result<(crate::file::DesktopAttachment, String)> {
+        let (file, path, _) = self.resolve_committed_attachment(id)?;
+        Ok((file, path))
+    }
+
+    fn resolve_committed_attachment(
+        &self,
+        id: &str,
+    ) -> Result<(crate::file::DesktopAttachment, String, MessageOrigin)> {
+        use crate::file::{delivery_locator, DesktopDelivery, FileSource};
+        use crate::session::{Message, MessageSource, TrustLevel};
+
+        let (session_id, path) = delivery_locator(id)?;
+        let find = |messages: &[Message]| {
+            messages.iter().rev().find_map(|message| {
+                let Message::Assistant {
+                    origin: Some(origin),
+                    ..
+                } = message
+                else {
+                    return None;
+                };
+                if origin.trust != TrustLevel::Owner
+                    || !(origin.source == MessageSource::Desktop
+                        || (matches!(origin.source, MessageSource::Feishu | MessageSource::Qq)
+                            && origin
+                                .extra
+                                .get("channel_delivery_at")
+                                .and_then(serde_json::Value::as_i64)
+                                .is_some()))
+                {
+                    return None;
+                }
+                let delivery: DesktopDelivery =
+                    serde_json::from_value(origin.extra.get("desktop_delivery")?.clone()).ok()?;
+                let attachment = delivery
+                    .attachments
+                    .into_iter()
+                    .find(|item| item.id == id)?;
+                Some((delivery.message_id, attachment, origin.clone()))
+            })
+        };
+        let current = self.session.get_current_session()?;
+        let current_match = (current.id == session_id)
+            .then(|| find(&current.messages))
+            .flatten();
+        let (message_id, attachment, origin) = match current_match {
+            Some(found) => found,
+            None => find(&self.session.read_session_raw_messages(&session_id)?)
+                .ok_or_else(|| anyhow::anyhow!("附件不存在于已提交的助手回复"))?,
+        };
+        let sidecar = self
+            .file_store()
+            .read_sidecar(&path)?
+            .ok_or_else(|| anyhow::anyhow!("附件文件信息已丢失"))?;
+        if sidecar.source != FileSource::Generated
+            || sidecar.session_id.as_deref() != Some(session_id.as_str())
+            || sidecar.message_id.as_deref() != Some(message_id.as_str())
+            || sidecar.size != attachment.size
+            || std::fs::metadata(self.file_store().resolve(&path)?)?.len() != attachment.size
+        {
+            anyhow::bail!("附件与会话记录不一致");
+        }
+        Ok((attachment, path, origin))
+    }
+
+    pub(crate) fn authorize_channel_attachment(
+        &self,
+        target: &crate::channel::delivery::Target,
+        id: &str,
+    ) -> Result<(crate::file::DesktopAttachment, String)> {
+        let (file, path, origin) = self.resolve_committed_attachment(id)?;
+        if !target.allowed(&self.config.get(), &origin)
+            || !target.accepts(&file)
+            || !delivery_is_fresh(&origin)
+        {
+            anyhow::bail!("附件目标不匹配、渠道不可用或已超过投递期限");
+        }
+        crate::channel::delivery::verify_owner(
+            &origin,
+            self.contacts
+                .owner_open_id(origin.source.channel_prefix().unwrap_or_default()),
+        )?;
+        Ok((file, path))
+    }
+
+    pub(crate) fn matches_committed_attachment_target(
+        &self,
+        target: &crate::channel::delivery::Target,
+        id: &str,
+    ) -> bool {
+        self.resolve_committed_attachment(id)
+            .is_ok_and(|(_, _, origin)| target.matches_origin(&origin))
+    }
+
+    pub(crate) fn attachment_receipt(&self, id: &str) -> crate::channel::delivery::Receipt {
+        crate::channel::delivery::Receipt::new(
+            &self.config.get().session_path().join("attachment-delivery"),
+            id,
+        )
+    }
+
+    pub(crate) fn channel_attachment_status(
+        &self,
+        id: &str,
+    ) -> Result<crate::channel::delivery::Outcome> {
+        use crate::channel::delivery::Outcome;
+        let (_, _, origin) = self.resolve_committed_attachment(id)?;
+        if !origin.extra.contains_key("channel_delivery_at") {
+            anyhow::bail!("该附件未计划对外投递");
+        }
+        let state = self.attachment_receipt(id).status();
+        Ok(
+            if state == Outcome::Pending && !delivery_is_fresh(&origin) {
+                Outcome::Failed
+            } else {
+                state
+            },
+        )
     }
 
     /// 归档当前会话（压缩 + 移入 history）

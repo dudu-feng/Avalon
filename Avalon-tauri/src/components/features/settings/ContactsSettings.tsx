@@ -179,7 +179,7 @@ export function ContactsSettings() {
         })}
         <p className={styles.hint}>
           每个渠道分别绑定。首位符合准入条件的私聊者会自动绑定为主人，无需提前查找账号 ID。
-          私聊后点击「刷新绑定」核对结果。
+          私聊后点击「刷新绑定」核对结果；账号有误时点「更正」，缺少绑定时可手动「补填」。
         </p>
       </div>
 
@@ -276,7 +276,7 @@ export function ContactsSettings() {
         open={Boolean(editingOwner)}
         onClose={() => !savingOwner && setEditingOwner(null)}
         title={editingOwner ? `更正${editingOwner.label}主人` : '更正主人'}
-        description="填写正确的渠道账号 ID 后保存。主人权限和主动推送都将使用更新后的账号。"
+        description="填写正确的渠道账号 ID 后保存。主人权限、默认主动推送和主人私聊附件回复都将使用更新后的账号。"
         width={520}
         footer={
           <>

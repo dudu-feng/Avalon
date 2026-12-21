@@ -1,130 +1,115 @@
-// 飞书发送工具
-//
-// feishu_notify_owner → 发给配置里的主人（open_id）
-// feishu_send_to      → 发到指定会话（chat_id），可选引用某条消息
-//
-// 这两个工具补的是「产出没有出口」这个洞：定时任务跑在 task_xxx 会话上，
-// 事件回调是空的，结果只进会话文件。有了它们，无人值守的产出才能推到用户手机上。
-// 主人 id 的核对交给通讯录 get_owner_contact，不再单独维护查询工具。
-//
-// 只做发送，不做「回复当前会话」：飞书对话的正文回复由 stream.rs 自动发送，
-// 模型再调一次就会双发。工具描述里必须说清这件事。
+//! 飞书统一发送：默认给主人，也可指定会话或用户，支持正文和附件。
 
+use super::{
+    channel_send::{self, arg, Receipt},
+    sandbox::Sandbox,
+    ToolContext,
+};
+use crate::channel::contact::ContactStore;
+use crate::channel::delivery::Outcome;
+use crate::channel::{FeishuHandle, Target};
+use serde_json::Value;
 use std::sync::Arc;
 
-use serde_json::Value;
-
-use crate::channel::contact::ContactStore;
-use crate::channel::{FeishuHandle, Target};
-
-/// 取字符串参数并去空白，缺失或空串返回 None。
-///
-/// 除标准字段名外兼容常见别名：不同模型会把正文写成 content / message，
-/// 严格只认 text 会让一次本来能成功的发送变成「参数错误」。
-fn arg(args: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        args.get(*key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    })
+fn target(args: &Value, contacts: Option<&ContactStore>) -> Result<Target, String> {
+    let id = arg(args, &["chat_id", "open_id"])
+        .or_else(|| contacts.and_then(|c| c.owner_open_id("feishu")))
+        .ok_or("尚未记录飞书主人，请先私聊机器人或在设置 → 通讯录补填")?;
+    let valid = |prefix: &str| {
+        id.strip_prefix(prefix).is_some_and(|s| {
+            !s.is_empty()
+                && s.len() <= 252
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    };
+    if valid("oc_") {
+        Ok(Target::Chat(id))
+    } else if valid("ou_") {
+        Ok(Target::User(id))
+    } else {
+        Err("飞书目标 ID 格式不正确：会话应以 oc_ 开头，用户或通讯录主人应以 ou_ 开头".into())
+    }
 }
 
-fn text_arg(args: &Value) -> Option<String> {
-    arg(args, &["text", "content", "message", "msg"])
-}
-
-/// 参数错误时把「模型到底传了哪些字段」写进运行日志，便于事后定位是字段名
-/// 写错还是引擎没把参数传下来 —— 日志里只记字段名，不记正文内容。
-fn log_bad_args(tool: &str, args: &Value) {
-    let keys: Vec<&str> = args
-        .as_object()
-        .map(|o| o.keys().map(String::as_str).collect())
-        .unwrap_or_default();
-    log::warn!(target: "feishu", "{tool} 参数错误：缺少必需参数，收到字段 {keys:?}");
-}
-
-/// 读通讯录里的飞书主人裸 open_id（去掉 feishu: 前缀）
-fn owner_id(contacts: Option<&ContactStore>) -> String {
-    contacts
-        .and_then(|c| c.owner_open_id("feishu"))
-        .unwrap_or_default()
-}
-
-/// 发给主人。收件人来自通讯录，模型无法指定 —— 这是它唯一能主动打扰用户的通道
-pub async fn notify_owner(
+pub async fn send_to(
     args: &Value,
     handle: &Arc<FeishuHandle>,
     contacts: Option<&ContactStore>,
+    ctx: &ToolContext,
+    sandbox: Sandbox,
 ) -> String {
-    let Some(text) = text_arg(args) else {
-        log_bad_args("feishu_notify_owner", args);
-        return "参数错误: 缺少 text 或内容为空".to_string();
+    let message = match channel_send::prepare(args, ctx, sandbox).await {
+        Ok(message) => message,
+        Err(e) => return format!("参数错误: {e}。本次未发送。"),
     };
-
-    // owner 现读而不是缓存：渠道首次私聊会自动写入同一个 ContactStore
-    let owner = owner_id(contacts);
-    if owner.is_empty() {
-        return "尚未记录飞书主人。请先私聊一次机器人（会自动记录），\
-                也可在设置 → 通讯录里补填；还可用 get_owner_contact 核对当前记录"
-            .to_string();
+    let target = match target(args, contacts) {
+        Ok(target) => target,
+        Err(e) => return e,
+    };
+    let quote = arg(args, &["quote_message_id", "reply_to", "quote_id"]);
+    if let Some(id) = quote.as_deref() {
+        if !crate::channel::feishu::api::valid_message_id(id) {
+            return "参数错误: quote_message_id 须为 om_ 开头的有效消息 ID".into();
+        }
+        if let Err(e) = handle.validate_reply_target(&target, id).await {
+            return format!("发送失败: {e}。本次未发送。");
+        }
     }
-    if !owner.starts_with("ou_") {
+    if !handle.is_online() {
         return format!(
-            "通讯录里的飞书主人 id 格式不正确：应以 ou_ 开头（当前为 {owner}）。\
-             请在设置 → 通讯录里更正，或调用 get_owner_contact 查看"
+            "发送失败: 飞书渠道未运行，本次未发送。请在设置中启动渠道。渠道状态：{}",
+            handle.status()
         );
     }
-
-    match handle.send(&Target::User(owner), &text).await {
-        Ok(id) => {
-            log::info!(target: "feishu", "已向主人推送消息 {id}");
-            "已发送给主人".to_string()
-        }
-        Err(e) => {
-            log::warn!(target: "feishu", "向主人推送失败: {e:#}");
-            format!("发送失败: {e}\n渠道状态：{}", handle.status())
-        }
-    }
-}
-
-/// 发到指定会话。只收 chat_id：open_id 等于允许给组织里任意人发私信，
-/// 而 chat_id 限于机器人被拉进过的会话，爆炸半径小得多
-pub async fn send_to(args: &Value, handle: &Arc<FeishuHandle>) -> String {
-    let Some(chat_id) = arg(args, &["chat_id"]) else {
-        return "参数错误: 缺少 chat_id 或内容为空".to_string();
+    let run_id = ctx
+        .recall_origin
+        .as_ref()
+        .and_then(|origin| origin.run_id.as_deref())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("send-{:032x}", rand::random::<u128>()));
+    let total = usize::from(message.text.is_some()) + message.attachments.len();
+    let label = match &target {
+        Target::Chat(id) => format!("飞书会话 {id}"),
+        Target::User(id) => format!("飞书用户 {id}"),
     };
-    let Some(text) = text_arg(args) else {
-        log_bad_args("feishu_send_to", args);
-        return "参数错误: 缺少 text 或内容为空".to_string();
-    };
-    // ou_ 是用户 open_id，发到这里会被飞书当成会话 id 而失败，提前给出可读原因
-    if chat_id.starts_with("ou_") {
-        return "参数错误: chat_id 应是会话 id（oc_ 开头）。要发给某个人请用 feishu_notify_owner"
-            .to_string();
-    }
-
-    // 引用不是必填：带 quote_message_id 时走回复端点，否则普通发送
-    let quote = arg(args, &["quote_message_id", "reply_to", "quote_id"]);
-    let result = match quote.as_deref() {
-        Some(message_id) => handle.send_reply(message_id, &text).await,
-        None => handle.send(&Target::Chat(chat_id.clone()), &text).await,
-    };
-
-    match result {
-        Ok(id) => {
-            log::info!(target: "feishu", "已向会话 {chat_id} 发送消息 {id}");
-            match quote {
-                Some(message_id) => format!("已发送到会话 {chat_id}（引用消息 {message_id}）"),
-                None => format!("已发送到会话 {chat_id}"),
+    let mut receipt = Receipt::default();
+    if let Some(text) = message.text {
+        let result = match quote.as_deref() {
+            Some(id) => handle.send_reply(id, &text).await,
+            None => handle.send(&target, &text).await,
+        };
+        match result {
+            Ok(_) => {
+                receipt.record("正文", Outcome::Sent);
+            }
+            Err(e) => {
+                receipt.record("正文", Outcome::Unknown);
+                receipt
+                    .details
+                    .push(format!("发送失败或未确认: {e}；请核对渠道，勿自动重发"));
+                return receipt.finish(&label, total);
             }
         }
-        Err(e) => {
-            log::warn!(target: "feishu", "向会话 {chat_id} 发送失败: {e:#}");
-            format!("发送失败: {e}\n渠道状态：{}", handle.status())
+    }
+    for (file, bytes) in message.attachments {
+        match handle
+            .send_attachment(&target, quote.as_deref(), &run_id, &file, bytes)
+            .await
+        {
+            Ok(outcome) => {
+                if !receipt.record(&file.name, outcome) {
+                    break;
+                }
+            }
+            Err(e) => {
+                receipt.record(&file.name, Outcome::Failed);
+                receipt.details.push(e.to_string());
+                break;
+            }
         }
     }
+    receipt.finish(&label, total)
 }
 
 #[cfg(test)]
@@ -132,114 +117,143 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn handle() -> Arc<FeishuHandle> {
-        Arc::new(FeishuHandle::new())
+    #[test]
+    fn resolves_default_owner_and_explicit_user_or_chat() {
+        let path =
+            std::env::temp_dir().join(format!("avalon-send-{:032x}.json", rand::random::<u128>()));
+        let contacts = ContactStore::new(path.clone());
+        contacts.record_owner("feishu", "ou_owner", "").unwrap();
+        assert!(
+            matches!(target(&json!({}), Some(&contacts)), Ok(Target::User(id)) if id == "ou_owner")
+        );
+        assert!(matches!(
+            target(&json!({"chat_id":"oc_room"}), None),
+            Ok(Target::Chat(_))
+        ));
+        assert!(matches!(
+            target(&json!({"chat_id":"ou_other"}), None),
+            Ok(Target::User(_))
+        ));
+        assert!(target(&json!({"chat_id":"oc_/bad"}), None).is_err());
+        assert!(target(&json!({}), None).unwrap_err().contains("通讯录"));
+        std::fs::remove_file(path).unwrap();
     }
 
-    #[test]
-    fn 缺少text时不发送并说明原因() {
-        let out = tauri::async_runtime::block_on(notify_owner(&json!({}), &handle(), None));
+    #[tokio::test]
+    async fn sends_text_and_both_attachment_sources_to_owner_without_app_handle() {
+        use crate::channel::feishu::{api::FeishuApi, token::TokenProvider};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        let root =
+            std::env::temp_dir().join(format!("avalon-send-mock-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("report.json");
+        std::fs::write(&file_path, b"{\"result\":42}").unwrap();
+        let contacts = ContactStore::new(root.join("contacts.json"));
+        contacts.record_owner("feishu", "ou_owner", "").unwrap();
+        let run = Arc::new(crate::file::DesktopDeliveryRun::default());
+        let artifact: Value = serde_json::from_str(
+            &run.create_file(&json!({"name":"data.csv","content":"a,b\n1,2"}))
+                .unwrap(),
+        )
+        .unwrap();
+        let ctx = ToolContext {
+            desktop_delivery: Some(run),
+            ..ToolContext::owner_desktop()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let handle = Arc::new(FeishuHandle::new());
+        handle.set(FeishuApi::new(
+            http.clone(),
+            &base,
+            Arc::new(TokenProvider::new(http, &base, "app", "secret")),
+        ));
+        let service = async {
+            for step in 0..6 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            size = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).await.unwrap();
+                let response = match step {
+                    0 => {
+                        assert!(request.contains("tenant_access_token"));
+                        json!({"code":0,"tenant_access_token":"token"})
+                    }
+                    2 | 4 => {
+                        assert!(request.starts_with("POST /open-apis/im/v1/files "));
+                        let body = String::from_utf8(body).unwrap();
+                        assert!(body.contains(if step == 2 { "report.json" } else { "data.csv" }));
+                        json!({"code":0,"data":{"file_key":"uploaded"}})
+                    }
+                    _ => {
+                        assert!(request.starts_with(
+                            "POST /open-apis/im/v1/messages?receive_id_type=open_id "
+                        ));
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["receive_id"], "ou_owner");
+                        assert_eq!(
+                            body["msg_type"],
+                            if step == 1 { "interactive" } else { "file" }
+                        );
+                        json!({"code":0,"data":{"message_id":format!("om_sent{step}")}})
+                    }
+                }
+                .to_string();
+                reader.into_inner().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+            }
+        };
+        let args = json!({"text":"报告", "attachments":[{"file_path":file_path.to_string_lossy()},{"artifact_id":artifact["artifact_id"]}]});
+        let (out, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                send_to(
+                    &args,
+                    &handle,
+                    Some(&contacts),
+                    &ctx,
+                    Sandbox::with(vec![root.clone()], vec![])
+                ),
+                service
+            )
+        })
+        .await
+        .unwrap();
+        assert!(out.contains("已接收 3 项"), "{out}");
+        assert!(out.contains("失败 0 项"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn validates_content_and_reports_offline_without_dialog() {
+        let handle = Arc::new(FeishuHandle::new());
+        let ctx = ToolContext::owner_desktop();
+        let out = send_to(&json!({}), &handle, None, &ctx, Sandbox::deny_all()).await;
         assert!(out.contains("缺少 text"));
-    }
-
-    #[test]
-    fn 空白text视为缺失() {
-        let out = tauri::async_runtime::block_on(notify_owner(
-            &json!({ "text": "   " }),
-            &handle(),
+        let out = send_to(
+            &json!({"chat_id":"ou_user","text":"hi"}),
+            &handle,
             None,
-        ));
-        assert!(out.contains("缺少 text"));
-    }
-
-    #[test]
-    fn 兼容content别名() {
-        // 没有配置主人时也会先通过参数校验，落到 owner 检查而不是 text 检查
-        let out = tauri::async_runtime::block_on(notify_owner(
-            &json!({ "content": "hi" }),
-            &handle(),
-            None,
-        ));
-        assert!(out.contains("尚未记录飞书主人"));
-        assert!(!out.contains("缺少 text"));
-    }
-
-    #[test]
-    fn 未记录主人时提示如何设置() {
-        let out =
-            tauri::async_runtime::block_on(notify_owner(&json!({ "text": "hi" }), &handle(), None));
-        assert!(out.contains("尚未记录飞书主人"));
-        assert!(out.contains("通讯录"));
-    }
-
-    #[test]
-    fn send_to拒绝用户open_id并指引到正确工具() {
-        let args = json!({ "chat_id": "ou_abc", "text": "hi" });
-        let out = tauri::async_runtime::block_on(send_to(&args, &handle()));
-        assert!(out.contains("feishu_notify_owner"));
-    }
-
-    #[test]
-    fn send_to缺少chat_id时报参数错误() {
-        let out = tauri::async_runtime::block_on(send_to(&json!({ "text": "hi" }), &handle()));
-        assert!(out.contains("缺少 chat_id"));
-    }
-
-    #[test]
-    fn 渠道离线时返回可读错误而非panic() {
-        let args = json!({ "chat_id": "oc_abc", "text": "hi" });
-        let out = tauri::async_runtime::block_on(send_to(&args, &handle()));
-        assert!(out.contains("发送失败"));
+            &ctx,
+            Sandbox::deny_all(),
+        )
+        .await;
         assert!(out.contains("未运行"));
-    }
-
-    #[test]
-    fn send_to带引用时走回复端点并在离线时返回可读错误() {
-        let args = json!({
-            "chat_id": "oc_abc",
-            "text": "hi",
-            "quote_message_id": "om_1"
-        });
-        let out = tauri::async_runtime::block_on(send_to(&args, &handle()));
-        assert!(out.contains("发送失败"));
-        assert!(out.contains("未运行"));
-    }
-
-    fn contacts_with_owner(owner: &str) -> ContactStore {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "avalon-feishu-owner-test-{}-{stamp}.json",
-            std::process::id()
-        ));
-        let store = ContactStore::new(path);
-        store.record_owner("feishu", owner, "").unwrap();
-        store
-    }
-
-    #[test]
-    fn 有主人但渠道离线时发送返回未运行() {
-        let contacts = contacts_with_owner("ou_abc");
-        let out = tauri::async_runtime::block_on(notify_owner(
-            &json!({ "text": "hi" }),
-            &handle(),
-            Some(&contacts),
-        ));
-        assert!(out.contains("发送失败"));
-        assert!(out.contains("未运行"));
-    }
-
-    #[test]
-    fn 通讯录里的主人id格式不对时给出可读提示() {
-        let contacts = contacts_with_owner("not_an_open_id");
-        let out = tauri::async_runtime::block_on(notify_owner(
-            &json!({ "text": "hi" }),
-            &handle(),
-            Some(&contacts),
-        ));
-        assert!(out.contains("应以 ou_ 开头"));
-        assert!(out.contains("通讯录"));
+        assert!(!out.contains("确认窗口"));
     }
 }

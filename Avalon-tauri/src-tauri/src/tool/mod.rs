@@ -7,6 +7,7 @@
 
 #![allow(dead_code)] // tool 模块部分工具供未来 engine 引用，接入后逐步移除
 
+mod channel_send;
 pub mod contact_tools;
 pub mod diary_tools;
 pub mod feishu_tools;
@@ -38,7 +39,7 @@ use crate::session::{MessageOrigin, MessageSource, TrustLevel};
 ///
 /// 只回答「当前是谁、在哪个渠道说话」，不参与消息路由、不落盘、不是消息信封。
 /// 通讯录工具靠它判断非主人只能操作自己；渠道发送类工具靠它判断是否暴露。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ToolContext {
     /// 当前渠道：feishu / qq / desktop / scheduler
     pub channel: String,
@@ -51,6 +52,7 @@ pub struct ToolContext {
     /// 精准回读使用引擎解析的来源和当前会话。
     pub(crate) recall_origin: Option<MessageOrigin>,
     pub(crate) recall_session_id: Option<String>,
+    pub(crate) desktop_delivery: Option<Arc<crate::file::DesktopDeliveryRun>>,
 }
 
 impl ToolContext {
@@ -63,6 +65,7 @@ impl ToolContext {
             is_owner: true,
             recall_origin: Some(MessageOrigin::desktop_owner()),
             recall_session_id: None,
+            desktop_delivery: None,
         }
     }
 
@@ -86,7 +89,12 @@ impl ToolContext {
             is_owner: origin.trust == TrustLevel::Owner,
             recall_origin: Some(origin.clone()),
             recall_session_id: None,
+            desktop_delivery: None,
         }
+    }
+
+    pub(crate) fn desktop_delivery_allowed(&self) -> bool {
+        self.is_owner && self.channel == "desktop"
     }
 
     /// 私人记忆只允许主人桌面、后台任务或已确认的渠道私聊使用。

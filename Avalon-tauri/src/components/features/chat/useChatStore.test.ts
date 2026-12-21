@@ -1,14 +1,18 @@
 import { listen } from "@tauri-apps/api/event";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as chatApi from "../../../lib/chatApi";
-import type { EngineEvent, MessageSource, SessionEventPayload, TokenUsage } from "../../../types/chat";
+import type { DeliveryAttachment, EngineEvent, HistoryMessage, MessageSource, SessionEventPayload, TokenUsage } from "../../../types/chat";
+import { MessageBubble } from "./MessageBubble";
 import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, loadEarlier, send, switchSession, type ChatStore } from "./useChatStore";
 import { runInit } from "./store/lifecycle";
 import { mapHistoryMessages } from "./store/reducer";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock("../../../lib/chatApi");
+vi.mock("./MarkdownContent", () => ({ MarkdownContent: () => null }));
 vi.mock("../../../lib/streamPerf", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../../lib/streamPerf")>(),
   streamPerfEnabled: false,
@@ -34,7 +38,7 @@ const USAGE: TokenUsage = {
   total_tokens: 3,
 };
 
-function done(message: string): EngineEvent {
+function done(message: string): Extract<EngineEvent, { type: "done" }> {
   return {
     type: "done",
     result: {
@@ -290,6 +294,114 @@ describe("applyEvent 事件归约", () => {
       expect(msg.status).toBe("error");
       expect(msg.error).toBe("模型不可用");
     }
+  });
+});
+
+describe("桌面交付附件", () => {
+  const attachment: DeliveryAttachment = {
+    id: "attachment-1", name: "交付清单.csv", mime: "text/csv", size: 42, kind: "file",
+  };
+  const delivery = { message_id: "desktop-1", attachments: [attachment], content: "", thought: "" };
+
+  it("空文本可提交交付文件，纯附件回复进入时间线并显示另存按钮", async () => {
+    const store = createStore();
+    const path = "upload/list.csv";
+    vi.mocked(chatApi.chat).mockImplementationOnce(async (text, _runId, vision, emit, paths) => {
+      expect(text).toBe("");
+      expect(vision).toEqual([]);
+      expect(paths).toEqual([path]);
+      emit({ ...done(""), delivery });
+      emit(done("重复的终止事件"));
+    });
+
+    await send(store, "", [], [{ path, name: attachment.name }]);
+    expect(store.state.messages).toHaveLength(2);
+    const [user, assistant] = store.state.messages;
+    expect(user).toMatchObject({ role: "user", content: "", deliveryFileNames: [attachment.name] });
+    expect(assistant).toMatchObject({
+      role: "assistant", id: delivery.message_id, content: "", thought: "", deliveryAttachments: [attachment],
+    });
+    expect(store.state.streaming).toBeNull();
+    expect(renderToStaticMarkup(createElement(MessageBubble, { message: user }))).toContain(attachment.name);
+    expect(renderToStaticMarkup(createElement(MessageBubble, { message: assistant }))).toContain(`另存 ${attachment.name}`);
+  });
+
+  it("助手图片只保留查看原图入口", () => {
+    const messages = mapHistoryMessages([{
+      role: "assistant", time: "today", content: "", token_usage: USAGE,
+      origin: { source: "desktop", desktop_delivery: { message_id: "photo-message", attachments: [
+        { id: "photo", name: "原图.jpg", kind: "image", mime: "image/jpeg", size: 42, caption: "图片说明" },
+      ] } },
+    }], "session", "cur");
+    const html = renderToStaticMarkup(createElement(MessageBubble, { message: messages[0] }));
+    expect(html).toContain("查看原图 原图.jpg");
+    expect(html).not.toMatch(/另存|图片说明|42 B/);
+  });
+
+  it("同一张图片可供模型看图和原件回传，消息气泡只显示一次", async () => {
+    const store = createStore();
+    const image = {
+      path: "upload/original.png", original_name: "original.png", mime: "image/png", size: 42, sha256: "image-hash",
+    };
+    const file = { path: image.path, name: image.original_name };
+    vi.mocked(chatApi.chat).mockImplementationOnce(async (_text, _runId, vision, emit, paths) => {
+      expect(vision).toEqual([image]);
+      expect(paths).toEqual([image.path]);
+      emit(done("收到"));
+    });
+
+    await send(store, "请回传原图", [image], [file]);
+    const user = store.state.messages[0];
+    expect(user).toMatchObject({ role: "user", attachments: [image], deliveryFileNames: [file.name] });
+    expect(renderToStaticMarkup(createElement(MessageBubble, { message: user }))).not.toContain("本轮附件");
+  });
+
+  it("重复 Done 只保留一条交付消息，已有正文和最终正文各显示一次", () => {
+    const store = createStore();
+    applyEvent(store, { type: "round_start" }, "desktop");
+    applyEvent(store, { type: "message_delta", delta: "前一轮正文" }, "desktop");
+    applyEvent(store, toolCall("attach-1", "attach_file"), "desktop");
+    const event: EngineEvent = {
+      ...done("前一轮正文最终正文"),
+      delivery: { ...delivery, content: "最终正文", thought: "最终思考" },
+    };
+    applyEvent(store, event, "desktop");
+    const before = store.state;
+    applyEvent(store, event, "desktop");
+    expect(store.state).toBe(before);
+    expect(store.state.messages).toMatchObject([
+      { role: "assistant", content: "前一轮正文" },
+      { role: "tool" },
+      { role: "assistant", id: delivery.message_id, content: "最终正文", thought: "最终思考" },
+    ]);
+  });
+
+  it("历史从元数据恢复文件，复用交付消息 ID 和原有正文", async () => {
+    const store = createStore();
+    const history: HistoryMessage[] = [
+      { role: "user", time: "today", content: "", meta: { source: "desktop", delivery_files: [attachment] } },
+      {
+        role: "assistant", time: "today", content: "历史正文", reasoning_content: "历史思考", token_usage: USAGE,
+        origin: { source: "desktop", desktop_delivery: { message_id: delivery.message_id, attachments: [attachment] } },
+      },
+      { role: "assistant", time: "today", content: "旧回复", token_usage: USAGE },
+    ];
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce({
+      id: "session", status: "active", messages: history, compress_round: 1,
+    });
+    vi.mocked(chatApi.loadSessionHistory).mockResolvedValueOnce({
+      chunk: 1, messages: [history[1]], has_earlier: false,
+    });
+
+    await runInit(store);
+    expect(store.state.messages).toMatchObject([
+      { role: "user", content: "", deliveryFileNames: [attachment.name] },
+      { role: "assistant", id: delivery.message_id, content: "历史正文", thought: "历史思考", deliveryAttachments: [attachment] },
+      { role: "assistant", id: "hist-session-cur-2", content: "旧回复" },
+    ]);
+    const before = store.state;
+    applyEvent(store, { ...done(""), delivery }, "desktop");
+    expect(store.state).toBe(before);
   });
 });
 

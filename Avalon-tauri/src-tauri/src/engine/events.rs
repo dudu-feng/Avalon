@@ -50,7 +50,11 @@ pub enum EngineEvent {
         status: ToolExecutionStatus,
     },
     /// 整体结束（结果驱动前端落库展示）
-    Done { result: ChatResult },
+    Done {
+        result: ChatResult,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery: Option<crate::file::DesktopDeliveryEvent>,
+    },
     /// 用户停止了本轮，已产生的内容保留在历史中。
     Stopped,
     /// 开始压缩上下文（前端据此展示「正在压缩」提示气泡）

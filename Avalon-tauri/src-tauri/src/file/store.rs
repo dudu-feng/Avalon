@@ -353,6 +353,14 @@ impl FileStore {
         })
     }
 
+    /// 回收尚未写入会话的附件快照。
+    pub(super) fn discard_snapshot(&self, file: &StoredFile) {
+        let _ = fs::remove_file(self.root.join(&file.path));
+        if let Some(path) = &file.meta_path {
+            let _ = fs::remove_file(self.root.join(path));
+        }
+    }
+
     /// 生成不冲突的文件名。同时避开同名 sidecar，避免主文件与元数据互相覆盖
     fn unique_path(
         &self,

@@ -36,7 +36,7 @@ pub struct Contact {
     pub profile: String,
 }
 
-/// 渠道主人条目：只有 id 和昵称，没有画像。
+/// 渠道主人条目：保存身份和昵称，不维护画像。
 /// 主人的画像存在灵魂模块的 profile 条目里，避免两处各存一份慢慢走样。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerContact {
@@ -642,6 +642,15 @@ mod tests {
     fn set_owner_replaces_and_persists() {
         let (store, path) = temp_store();
         store.record_owner("feishu", "ou_old", "").unwrap();
+        assert_eq!(store.owner_open_id("feishu").as_deref(), Some("ou_old"));
+        let legacy: OwnerContact =
+            serde_json::from_str(r#"{"id":"feishu:ou_old","name":"主人"}"#).unwrap();
+        assert_eq!(legacy.id, "feishu:ou_old");
+        let previous: OwnerContact = serde_json::from_str(
+            r#"{"id":"feishu:ou_old","name":"主人","attachment_recipient_confirmed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, previous);
         let owner = store.set_owner("feishu", "ou_new", "新主人").unwrap();
         assert_eq!(owner.id, "feishu:ou_new");
         assert_eq!(
@@ -651,6 +660,7 @@ mod tests {
 
         let again = ContactStore::new(path.clone());
         assert_eq!(again.owner("feishu").unwrap().name, "新主人");
+        assert_eq!(again.owner_open_id("feishu").as_deref(), Some("ou_new"));
         cleanup(&path);
     }
 

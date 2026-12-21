@@ -293,6 +293,12 @@ export function QqSettings({ config, onChange, dirty }: QqSettingsProps) {
             onChange={(e) => patch('image_ack_text', e.currentTarget.value)}
           />
           <Dropdown
+            label="主人私聊图片回复（需账号支持）"
+            options={[{ value: 'false', label: '关闭' }, { value: 'true', label: '开启' }]}
+            value={String(config.official.reply_attachments ?? false)}
+            onChange={(v) => patchOfficial('reply_attachments', v === 'true')}
+          />
+          <Dropdown
             label="单聊输出方式 stream_c2c"
             options={STREAM_OPTIONS}
             value={String(config.official.stream_c2c)}
@@ -311,7 +317,7 @@ export function QqSettings({ config, onChange, dirty }: QqSettingsProps) {
         </p>
         <p className={styles.hint}>
           QQ 尚未绑定主人时，请先用自己的账号私聊机器人。首位符合准入条件的私聊者会自动绑定，
-          白名单留空时所有人均可通过准入。绑定后可在「设置 → 通讯录」核对或更正。
+          白名单留空时所有人均可通过准入。开启图片回复前，请在「设置 → 通讯录」核对 QQ 主人并手工保存一次。
         </p>
         <p className={styles.hint}>
           QQ 的图片和文字通常分两条消息送达。填写询问文本后，收到纯图片只会先回复这句话并把图片挂起，

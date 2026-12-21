@@ -60,6 +60,24 @@ export function getThumbnailDataUrl(path: string): Promise<string> {
   return invoke<string>('get_thumbnail_data_url', { path });
 }
 
+export function previewDesktopAttachment(attachmentId: string): Promise<string> {
+  return invoke<string>('desktop_attachment_preview', { attachmentId });
+}
+
+export function openDesktopAttachment(attachmentId: string): Promise<void> {
+  return invoke<void>('desktop_attachment_open', { attachmentId });
+}
+
+export type AttachmentDeliveryStatus = 'pending' | 'sent' | 'failed' | 'unknown';
+
+export function channelAttachmentStatus(attachmentId: string): Promise<AttachmentDeliveryStatus> {
+  return invoke<AttachmentDeliveryStatus>('channel_attachment_status', { attachmentId });
+}
+
+export function saveDesktopAttachment(attachmentId: string): Promise<boolean> {
+  return invoke<boolean>('desktop_attachment_save', { attachmentId });
+}
+
 /** 当前视觉能力状态：前端据此决定是否显示附件入口 */
 export function visionStatus(): Promise<VisionStatus> {
   return invoke<VisionStatus>('vision_status');

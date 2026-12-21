@@ -291,6 +291,7 @@ mod tests {
             is_owner: false,
             recall_origin: None,
             recall_session_id: None,
+            desktop_delivery: None,
         }
     }
 

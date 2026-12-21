@@ -140,7 +140,7 @@ pub(super) async fn execute(
                 on_event(EngineEvent::ToolCall {
                     id: call.id.clone(),
                     tool_name: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    arguments: super::visible_tool_arguments(&call.name, &call.arguments),
                 });
                 let key = failure_key(call);
                 let is_blocked = blocked(failures, &key);

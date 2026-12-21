@@ -1,15 +1,27 @@
 // IPC：聊天附件落盘、路径解析与过期文件清理。
 
 use std::sync::Arc;
+#[cfg(desktop)]
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    path::Path,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tauri::State;
+#[cfg(desktop)]
+use tauri_plugin_dialog::DialogExt;
+#[cfg(desktop)]
+use tauri_plugin_opener::OpenerExt;
 
 use crate::config::ConfigStore;
 use crate::file::{
     CleanupReport, FileSource, FileStore, SaveRequest, StoredFile, MAX_FILE_BYTES,
     QUARANTINE_TTL_DAYS, TEMP_TTL_HOURS,
 };
+#[cfg(desktop)]
+use crate::{engine::Engine, file::DesktopAttachmentKind, vision::VisionService};
 
 /// 保存聊天附件。
 ///
@@ -66,6 +78,156 @@ pub fn resolve_file_path(
         .resolve(&relative)
         .map(|path| path.to_string_lossy().to_string())
         .map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(desktop)]
+const DESKTOP_ATTACHMENT_UNAVAILABLE: &str = "桌面附件不可用";
+
+#[cfg(desktop)]
+fn resolve_desktop_image(engine: &Engine, attachment_id: &str) -> Result<String, String> {
+    let (attachment, relative) = engine
+        .resolve_desktop_attachment(attachment_id)
+        .map_err(|_| DESKTOP_ATTACHMENT_UNAVAILABLE.to_string())?;
+    if !matches!(attachment.kind, DesktopAttachmentKind::Image) {
+        return Err("仅支持预览或打开图片附件".into());
+    }
+    Ok(relative)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn desktop_attachment_preview(
+    window: tauri::WebviewWindow,
+    attachment_id: String,
+    engine: State<'_, Arc<Engine>>,
+    vision: State<'_, Arc<VisionService>>,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("权限不足".into());
+    }
+    let engine = Arc::clone(engine.inner());
+    let relative =
+        tokio::task::spawn_blocking(move || resolve_desktop_image(&engine, &attachment_id))
+            .await
+            .map_err(|e| format!("预览任务失败: {e}"))??;
+    vision
+        .thumbnail_data_url(&relative)
+        .await
+        .map_err(|_| "生成附件缩略图失败".to_string())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn desktop_attachment_open(
+    window: tauri::WebviewWindow,
+    attachment_id: String,
+    engine: State<'_, Arc<Engine>>,
+    store: State<'_, Arc<FileStore>>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("权限不足".into());
+    }
+    let engine = Arc::clone(engine.inner());
+    let store = Arc::clone(store.inner());
+    tokio::task::spawn_blocking(move || {
+        let relative = resolve_desktop_image(&engine, &attachment_id)?;
+        let path = store
+            .resolve(&relative)
+            .map_err(|_| DESKTOP_ATTACHMENT_UNAVAILABLE.to_string())?;
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "系统打开接口不支持该附件路径的编码".to_string())?;
+        window
+            .opener()
+            .open_path(path, None::<&str>)
+            .map_err(|e| format!("打开附件失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("打开任务失败: {e}"))?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn desktop_attachment_save(
+    window: tauri::WebviewWindow,
+    attachment_id: String,
+    engine: State<'_, Arc<Engine>>,
+    store: State<'_, Arc<FileStore>>,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("权限不足".into());
+    }
+    let engine = Arc::clone(engine.inner());
+    let store = Arc::clone(store.inner());
+    tokio::task::spawn_blocking(move || {
+        let (attachment, relative) = engine
+            .resolve_desktop_attachment(&attachment_id)
+            .map_err(|_| DESKTOP_ATTACHMENT_UNAVAILABLE.to_string())?;
+        let Some(target) = window
+            .dialog()
+            .file()
+            .set_title("另存附件")
+            .set_parent(&window)
+            .set_file_name(attachment.name)
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let target = target
+            .into_path()
+            .map_err(|e| format!("保存位置无效: {e}"))?;
+        let source = store
+            .resolve(&relative)
+            .map_err(|_| DESKTOP_ATTACHMENT_UNAVAILABLE.to_string())?;
+        save_desktop_attachment(&source, &target, attachment.size)
+            .map_err(|e| format!("另存附件失败: {e}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("另存任务失败: {e}"))?
+}
+
+#[cfg(desktop)]
+fn save_desktop_attachment(source: &Path, target: &Path, size: u64) -> io::Result<()> {
+    let source = File::open(source)?;
+    let parent = target.parent().filter(|path| !path.as_os_str().is_empty());
+    let parent = parent.ok_or_else(|| io::Error::other("保存位置缺少父目录"))?;
+    let temporary_path = parent.join(format!(".avalon-{:032x}.tmp", rand::random::<u128>()));
+    let mut temporary = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)?;
+
+    let staged = (|| {
+        let written = io::copy(&mut source.take(size.saturating_add(1)), &mut temporary)?;
+        if written != size {
+            return Err(io::Error::other("附件大小与记录不符"));
+        }
+        temporary.sync_all()
+    })();
+    drop(temporary);
+
+    // 对话框确认目标后才落盘，写完整后再替换目标。
+    let result = staged.and_then(|()| fs::rename(&temporary_path, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn channel_attachment_status(
+    window: tauri::WebviewWindow,
+    attachment_id: String,
+    engine: State<'_, Arc<Engine>>,
+) -> Result<crate::channel::delivery::Outcome, String> {
+    if window.label() != "main" { return Err("权限不足".into()); }
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.channel_attachment_status(&attachment_id))
+        .await.map_err(|_| "读取投递状态失败".to_string())?
+        .map_err(|_| "未找到投递状态".to_string())
 }
 
 /// 清理过期 temp / quarantine / 视觉缓存。TTL 不传时用默认值或配置值

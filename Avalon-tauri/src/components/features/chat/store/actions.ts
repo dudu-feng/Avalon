@@ -2,6 +2,7 @@
 
 import type {
   ChatMessage,
+  DeliveryFileSelection,
   HistoryMessage,
   MessageAttachment,
 } from '../../../../types/chat';
@@ -24,7 +25,7 @@ import {
   refreshUsage,
   runInit,
 } from './lifecycle';
-import { applyEvent, mapHistoryMessages, newStream, streamToMessage } from './reducer';
+import { applyEvent, mapHistoryMessages, newStream, prependHistoryMessages, streamToMessage } from './reducer';
 import { newRunId, rememberDesktopRun } from './runs';
 import { enqueueDesktopEvent, flushStreams } from './streaming';
 import type { ChatStore } from './types';
@@ -108,7 +109,9 @@ export async function loadEarlier(store: ChatStore) {
       earliestChunk: hist.chunk,
       hasEarlier: hist.has_earlier,
       messages: hist.messages.length > 0
-        ? [...mapHistoryMessages(hist.messages, sessionId, String(hist.chunk ?? 'cur')), ...current.messages]
+        ? prependHistoryMessages(
+          mapHistoryMessages(hist.messages, sessionId, String(hist.chunk ?? 'cur')), current.messages,
+        )
         : current.messages,
     });
   } catch (e) {
@@ -178,13 +181,14 @@ export async function send(
   store: ChatStore,
   text: string,
   attachments: MessageAttachment[] = [],
+  deliveryFiles: DeliveryFileSelection[] = [],
 ) {
   const st = store.state;
   const trimmed = text.trim();
   // activeSource ≠ null：后台来源（飞书/QQ/定时任务）正在占用流式槽位，
   // 此时发桌面消息会和后台流写同一个 streaming 对象，双方内容会互相穿插。
   if (
-    (!trimmed && attachments.length === 0) ||
+    (!trimmed && attachments.length === 0 && deliveryFiles.length === 0) ||
     st.isBusy ||
     st.activeSource !== null ||
     st.compressing ||
@@ -203,6 +207,7 @@ export async function send(
     content: trimmed,
     status: 'done',
     attachments: attachments.length > 0 ? attachments : undefined,
+    deliveryFileNames: deliveryFiles.length > 0 ? deliveryFiles.map((file) => file.name) : undefined,
   };
   const assistantId = nextId(store);
 
@@ -233,12 +238,12 @@ export async function send(
       attachments.map((a) => ({ path: a.path })),
       (ev) => {
         // 停止请求发出后仍接收已启动工具的结果，直到收到终止事件。
-        if (finalized || (receivedTerminal && ev.type === 'tool_result')) return;
-        if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
-          receivedTerminal = true;
-        }
+        const terminal = ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error';
+        if (finalized || (receivedTerminal && (terminal || ev.type === 'tool_result'))) return;
+        if (terminal) receivedTerminal = true;
         enqueueDesktopEvent(store, runEpoch, runId, ev);
       },
+      deliveryFiles.map((file) => file.path),
     );
     saved = true;
   } catch (error) {
@@ -252,7 +257,7 @@ export async function send(
         ],
         streaming: null,
       });
-    } else if (store.stopRequested) {
+    } else if (store.stopRequested || (deliveryFiles.length > 0 && !receivedTerminal)) {
       applyEvent(store, { type: 'error', code: 1, message: String(error) }, 'desktop', runId);
     }
   } finally {

@@ -236,6 +236,12 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
             onChange={(v) => patch('group_require_mention', v === 'true')}
           />
           <Dropdown
+            label="当前会话自动附件回复 reply_attachments"
+            options={[{ value: 'false', label: '关闭' }, { value: 'true', label: '开启' }]}
+            value={String(config.reply_attachments ?? false)}
+            onChange={(v) => patch('reply_attachments', v === 'true')}
+          />
+          <Dropdown
             label="消息排队"
             options={SESSION_MODES}
             value={config.session_mode}
@@ -257,7 +263,15 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
         </div>
         <p className={styles.hint}>
           飞书尚未绑定主人时，请先用自己的账号私聊机器人。首位符合准入条件的私聊者会自动绑定，
-          白名单留空时所有人均可通过准入。绑定后可在「设置 → 通讯录」核对或更正。
+          白名单留空时所有人均可通过准入。绑定后可在「设置 → 通讯录」核对、更正或补填。
+        </p>
+        <p className={styles.hint}>
+          此开关仅控制当前主人私聊会话的自动附件回复。主动发送使用 feishu_send_to，依赖渠道运行状态，不受此开关控制。
+          未指定目标时默认发给通讯录主人，也可指定 oc_ 会话或 ou_ 用户；文字和附件可组合发送，无需逐件审批或桌面确认。
+        </p>
+        <p className={styles.hint}>
+          附件上传需要飞书开放平台的 im:resource 应用权限，开通后请发布应用新版本。
+          主动发送支持工作区内常见图片、Office/PDF、文本/JSON、归档及音视频文件，每份最多 10 MiB，每次最多 4 份。
         </p>
         <p className={styles.hint}>
           飞书的图片和文字是两条消息。填写询问文本后，收到图片只会先回复这句话并把图片挂起，

@@ -7,11 +7,67 @@
 // 必须查 code。token 过期（99991663 等）会自动清缓存重试一次。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use reqwest::multipart::{Form, Part};
+use reqwest::StatusCode;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::token::TokenProvider;
+use crate::channel::delivery::Outcome;
+use crate::file::{DesktopAttachment, DesktopAttachmentKind};
+
+pub(crate) fn valid_message_id(id: &str) -> bool {
+    id.len() <= 256
+        && id.strip_prefix("om_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
+/// 飞书 reply 的 uuid 最长 50 字符，同值一小时内至多成功回复一次。
+/// 以原消息和已提交附件为身份，不使用每次上传都会变的资源 key。
+fn attachment_uuid(message_id: &str, id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(message_id);
+    hash.update([0]);
+    hash.update(id);
+    hash.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 线上成功必须同时有 HTTP、业务码和资源/消息回执；响应缺失不等于拒绝。
+fn attachment_receipt(status: StatusCode, body: &Value, field: &str) -> Result<String, Outcome> {
+    let code = body.get("code").and_then(Value::as_i64);
+    if let Some(code) = code.filter(|&code| code != 0) {
+        log::warn!(target: "feishu", "附件接口响应：HTTP {status}, code={code}, expected={field}");
+        if code == 99991672 && matches!(field, "image_key" | "file_key") {
+            log::warn!(target: "feishu", "附件上传缺少应用权限：在飞书开放平台为当前机器人开通「获取与上传图片或文件资源」（im:resource），并发布新版使权限生效。");
+        }
+        // 正在发送（230049）或服务端异常并不能确认消息没有送达。
+        if code != 230049 && (status.is_success() || status.is_client_error()) {
+            return Err(Outcome::Failed);
+        }
+    }
+    if status.is_success() && code == Some(0) {
+        if let Some(receipt) = body
+            .get("data")
+            .and_then(|data| data.get(field))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+            .filter(|s| field != "message_id" || valid_message_id(s))
+        {
+            return Ok(receipt.to_owned());
+        }
+    }
+    Err(Outcome::Unknown)
+}
 
 /// token 失效类错误码，遇到就刷新重试
 fn is_token_error(code: i64) -> bool {
@@ -131,17 +187,31 @@ fn markdown_card_content(text: &str) -> Result<String> {
     serde_json::to_string(&card).context("序列化正文卡片失败")
 }
 
+enum AttachmentTarget<'a> {
+    Reply(&'a str),
+    To { target: &'a Target, run_id: &'a str },
+}
+
 #[derive(Clone)]
 pub struct FeishuApi {
     http: reqwest::Client,
+    attachment_http: Option<reqwest::Client>,
     base_url: String,
     token: Arc<TokenProvider>,
 }
 
 impl FeishuApi {
     pub fn new(http: reqwest::Client, base_url: &str, token: Arc<TokenProvider>) -> Self {
+        let attachment_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|e| log::warn!(target: "feishu", "初始化附件 HTTP 客户端失败: {e}"))
+            .ok();
         Self {
             http,
+            attachment_http,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
         }
@@ -246,6 +316,187 @@ impl FeishuApi {
         let content =
             serde_json::to_string(&json!({ "text": text })).context("序列化文本回复内容失败")?;
         self.reply_message(message_id, "text", &content).await
+    }
+
+    /// 上传快照后，原生回复到对应消息。
+    pub(super) async fn reply_attachment(
+        &self,
+        message_id: &str,
+        file: &DesktopAttachment,
+        bytes: Vec<u8>,
+    ) -> Outcome {
+        if !valid_message_id(message_id) {
+            return Outcome::Failed;
+        }
+        self.send_attachment(AttachmentTarget::Reply(message_id), file, bytes)
+            .await
+    }
+
+    pub(crate) async fn validate_reply_target(
+        &self,
+        target: &Target,
+        message_id: &str,
+    ) -> Result<()> {
+        if !valid_message_id(message_id) {
+            bail!("引用消息 ID 无效");
+        }
+        let Target::Chat(chat_id) = target else {
+            bail!("引用消息时请指定 oc_ 开头的会话 ID");
+        };
+        let data = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/open-apis/im/v1/messages/{message_id}"),
+                None,
+            )
+            .await?;
+        if data.pointer("/items/0/chat_id").and_then(Value::as_str) != Some(chat_id.as_str()) {
+            bail!("引用消息不属于指定的飞书会话，未发送");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send_to_attachment(
+        &self,
+        target: &Target,
+        quote: Option<&str>,
+        run_id: &str,
+        file: &DesktopAttachment,
+        bytes: Vec<u8>,
+    ) -> Outcome {
+        if let Some(message_id) = quote {
+            // 主动引用的去重键使用文件内容，避免重新解析路径时随机引用变化。
+            let mut file = file.clone();
+            file.id = attachment_uuid(
+                &format!("{run_id}:{}", target.id()),
+                &format!("{}:{}", file.name, hex::encode(Sha256::digest(&bytes))),
+            );
+            return self.reply_attachment(message_id, &file, bytes).await;
+        }
+        self.send_attachment(AttachmentTarget::To { target, run_id }, file, bytes)
+            .await
+    }
+
+    async fn send_attachment(
+        &self,
+        target: AttachmentTarget<'_>,
+        file: &DesktopAttachment,
+        bytes: Vec<u8>,
+    ) -> Outcome {
+        let Some(http) = self.attachment_http.as_ref() else {
+            return Outcome::Failed;
+        };
+        let (message_path, uuid, receive_id) = match target {
+            AttachmentTarget::Reply(message_id) => (
+                format!("/open-apis/im/v1/messages/{message_id}/reply"),
+                attachment_uuid(message_id, &file.id),
+                None,
+            ),
+            AttachmentTarget::To { target, run_id } => {
+                let digest = hex::encode(Sha256::digest(&bytes));
+                (
+                    format!(
+                        "/open-apis/im/v1/messages?receive_id_type={}",
+                        target.id_type()
+                    ),
+                    attachment_uuid(
+                        &format!("{run_id}:{}:{}", target.id_type(), target.id()),
+                        &format!("{}:{digest}", file.name),
+                    ),
+                    Some(target.id()),
+                )
+            }
+        };
+        let part = match Part::bytes(bytes)
+            .file_name(file.name.clone())
+            .mime_str(&file.mime)
+        {
+            Ok(part) => part,
+            Err(e) => {
+                log::warn!(target: "feishu", "附件 MIME 无效: {e}");
+                return Outcome::Failed;
+            }
+        };
+        let (path, msg_type, key_field, form) = match file.kind {
+            DesktopAttachmentKind::Image => (
+                "/open-apis/im/v1/images",
+                "image",
+                "image_key",
+                Form::new()
+                    .text("image_type", "message")
+                    .part("image", part),
+            ),
+            DesktopAttachmentKind::File => (
+                "/open-apis/im/v1/files",
+                "file",
+                "file_key",
+                Form::new()
+                    .text("file_type", "stream")
+                    .text("file_name", file.name.clone())
+                    .part("file", part),
+            ),
+        };
+        let token = match self.token.get().await {
+            Ok(token) => token,
+            Err(e) => {
+                log::warn!(target: "feishu", "获取附件发送凭证失败: {e}");
+                return Outcome::Failed;
+            }
+        };
+        let upload = http
+            .post(format!("{}{}", self.base_url, path))
+            .bearer_auth(&token)
+            .multipart(form);
+        let key = match self.send_attachment_request(upload, key_field).await {
+            Ok(key) => key,
+            // 上传没有可用回执就不能进入 reply；无论平台是否存了资源，都没有发送消息。
+            Err(_) => return Outcome::Failed,
+        };
+
+        let mut body = json!({
+            "msg_type": msg_type,
+            "content": json!({ (key_field): key }).to_string(),
+            "uuid": uuid,
+        });
+        if let Some(open_id) = receive_id {
+            body["receive_id"] = json!(open_id);
+        }
+        let reply = http
+            .post(format!("{}{}", self.base_url, message_path))
+            .bearer_auth(&token)
+            .json(&body);
+        match self.send_attachment_request(reply, "message_id").await {
+            Ok(_) => Outcome::Sent,
+            Err(outcome) => outcome,
+        }
+    }
+
+    async fn send_attachment_request(
+        &self,
+        req: reqwest::RequestBuilder,
+        field: &str,
+    ) -> Result<String, Outcome> {
+        let resp = req.send().await.map_err(|e| {
+            log::warn!(target: "feishu", "附件请求未取得响应：expected={field}, {e}");
+            Outcome::Unknown
+        })?;
+        let status = resp.status();
+        let body = resp.json::<Value>().await.map_err(|e| {
+            log::warn!(target: "feishu", "附件响应不可读：HTTP {status}, expected={field}, {e}");
+            Outcome::Unknown
+        })?;
+        if body
+            .get("code")
+            .and_then(Value::as_i64)
+            .is_some_and(is_token_error)
+        {
+            self.token.invalidate();
+        }
+        let receipt = attachment_receipt(status, &body, field);
+        if matches!(receipt, Err(Outcome::Unknown)) {
+            log::warn!(target: "feishu", "附件请求缺少有效回执：HTTP {status}, expected={field}");
+        }
+        receipt
     }
 
     /// 下载消息里的图片资源。
@@ -524,6 +775,287 @@ impl FeishuApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    async fn read_request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(key, value)| {
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        (reader.into_inner(), headers, body)
+    }
+
+    async fn respond(mut socket: TcpStream, body: Value) {
+        let body = body.to_string();
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachment_uses_official_multipart_and_native_reply() {
+        for (kind, path, msg_type, key, name, mime, acknowledge, proactive) in [
+            (
+                DesktopAttachmentKind::File,
+                "files",
+                "file",
+                "file_key",
+                "report.txt",
+                "text/plain",
+                true,
+                None,
+            ),
+            (
+                DesktopAttachmentKind::Image,
+                "images",
+                "image",
+                "image_key",
+                "photo.png",
+                "image/png",
+                false,
+                None,
+            ),
+            (
+                DesktopAttachmentKind::Image,
+                "images",
+                "image",
+                "image_key",
+                "photo.png",
+                "image/png",
+                true,
+                Some("ou_confirmed"),
+            ),
+            (
+                DesktopAttachmentKind::File,
+                "files",
+                "file",
+                "file_key",
+                "report.txt",
+                "text/plain",
+                true,
+                Some("oc_target"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let http = reqwest::Client::new();
+            let token = Arc::new(TokenProvider::new(http.clone(), &base, "test", "test"));
+            let api = FeishuApi::new(http, &base, token);
+            let file = DesktopAttachment {
+                id: "committed-attachment".into(),
+                name: name.into(),
+                mime: mime.into(),
+                kind,
+                size: 7,
+                caption: None,
+            };
+            let service =
+                async {
+                    let (socket, headers, _) = read_request(&listener).await;
+                    assert!(headers
+                        .starts_with("POST /open-apis/auth/v3/tenant_access_token/internal "));
+                    respond(
+                        socket,
+                        json!({"code": 0, "tenant_access_token": "test-token"}),
+                    )
+                    .await;
+
+                    let (socket, headers, data) = read_request(&listener).await;
+                    assert!(headers.starts_with(&format!("POST /open-apis/im/v1/{path} ")));
+                    let headers = headers.to_ascii_lowercase();
+                    assert!(headers.contains("content-type: multipart/form-data; boundary="));
+                    assert!(headers.contains("authorization: bearer test-token"));
+                    let body = String::from_utf8(data).unwrap();
+                    assert!(body.contains(&format!("name=\"{msg_type}\"; filename=\"{name}\"")));
+                    assert!(body.contains("\r\n\r\npayload\r\n"));
+                    match kind {
+                        DesktopAttachmentKind::Image => {
+                            assert!(body.contains("name=\"image_type\"\r\n\r\nmessage\r\n"))
+                        }
+                        DesktopAttachmentKind::File => {
+                            assert!(body.contains("name=\"file_type\"\r\n\r\nstream\r\n"));
+                            assert!(body.contains("name=\"file_name\"\r\n\r\nreport.txt\r\n"));
+                        }
+                    }
+                    respond(
+                        socket,
+                        json!({"code": 0, "data": { (key): "resource-key" }}),
+                    )
+                    .await;
+
+                    let (socket, headers, data) = read_request(&listener).await;
+                    let reply: Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(reply["msg_type"], msg_type);
+                    if let Some(id) = proactive {
+                        let id_type = if id.starts_with("ou_") {
+                            "open_id"
+                        } else {
+                            "chat_id"
+                        };
+                        assert!(headers.starts_with(&format!(
+                            "POST /open-apis/im/v1/messages?receive_id_type={id_type} "
+                        )));
+                        assert_eq!(reply["receive_id"], id);
+                        let digest = hex::encode(Sha256::digest(b"payload"));
+                        assert_eq!(
+                            reply["uuid"],
+                            attachment_uuid(
+                                &format!("run-test:{id_type}:{id}"),
+                                &format!("{name}:{digest}")
+                            )
+                        );
+                    } else {
+                        assert!(headers
+                            .starts_with("POST /open-apis/im/v1/messages/om_original/reply "));
+                        assert!(reply.get("receive_id").is_none());
+                        assert_eq!(reply["uuid"], attachment_uuid("om_original", &file.id));
+                    }
+                    let content: Value =
+                        serde_json::from_str(reply["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(content, json!({(key): "resource-key"}));
+                    if acknowledge {
+                        respond(
+                            socket,
+                            json!({"code": 0, "data": {"message_id": "om_reply"}}),
+                        )
+                        .await;
+                    }
+                    // 否则关闭连接不返回任何回执；客户端不能再提交一次 reply。
+                };
+            let (outcome, _) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        if let Some(id) = proactive {
+                            let target = if id.starts_with("ou_") {
+                                Target::User(id.into())
+                            } else {
+                                Target::Chat(id.into())
+                            };
+                            api.send_to_attachment(
+                                &target,
+                                None,
+                                "run-test",
+                                &file,
+                                b"payload".to_vec(),
+                            )
+                            .await
+                        } else {
+                            api.reply_attachment("om_original", &file, b"payload".to_vec())
+                                .await
+                        }
+                    },
+                    service
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                if acknowledge {
+                    Outcome::Sent
+                } else {
+                    Outcome::Unknown
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quoted_message_must_belong_to_explicit_target_chat() {
+        for matches in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let api = FeishuApi::new(
+                http.clone(),
+                &base,
+                Arc::new(TokenProvider::new(http, &base, "test", "test")),
+            );
+            let target = Target::Chat("oc_target".into());
+            let service = async {
+                let (socket, _, _) = read_request(&listener).await;
+                respond(socket, json!({"code":0,"tenant_access_token":"token"})).await;
+                let (socket, headers, _) = read_request(&listener).await;
+                assert!(headers.starts_with("GET /open-apis/im/v1/messages/om_quote "));
+                respond(socket, json!({"code":0,"data":{"items":[{"chat_id":if matches {"oc_target"} else {"oc_other"}}]}})).await;
+            };
+            let (result, _) = timeout(Duration::from_secs(5), async {
+                tokio::join!(api.validate_reply_target(&target, "om_quote"), service)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), matches);
+            assert!(api
+                .validate_reply_target(&Target::User("ou_owner".into()), "om_quote")
+                .await
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn receipt_distinguishes_platform_rejection_from_missing_ack() {
+        let check = |status, body| attachment_receipt(status, &body, "message_id");
+        assert_eq!(
+            check(StatusCode::BAD_REQUEST, json!({"code": 230027})),
+            Err(Outcome::Failed)
+        );
+        assert_eq!(
+            check(StatusCode::OK, json!({"code": 230027})),
+            Err(Outcome::Failed)
+        );
+        assert_eq!(
+            check(StatusCode::BAD_REQUEST, json!({"code": 230049})),
+            Err(Outcome::Unknown)
+        );
+        assert_eq!(
+            check(StatusCode::BAD_GATEWAY, json!({"code": 230027})),
+            Err(Outcome::Unknown)
+        );
+        assert_eq!(
+            check(StatusCode::OK, json!({"code": 0})),
+            Err(Outcome::Unknown)
+        );
+        assert_eq!(
+            check(
+                StatusCode::OK,
+                json!({"code": 0, "data": {"message_id": " "}})
+            ),
+            Err(Outcome::Unknown)
+        );
+        assert_eq!(
+            check(StatusCode::OK, json!({"data": {"message_id": "om_reply"}})),
+            Err(Outcome::Unknown)
+        );
+    }
+
+    #[test]
+    fn reply_uuid_fits_limit_and_is_scoped_to_attachment_and_anchor() {
+        let uuid = attachment_uuid("om_original", "file-a");
+        assert!(uuid.len() <= 50);
+        assert_eq!(uuid, attachment_uuid("om_original", "file-a"));
+        assert_ne!(uuid, attachment_uuid("om_original", "file-b"));
+        assert_ne!(uuid, attachment_uuid("om_other", "file-a"));
+    }
 
     #[test]
     fn 常见发送错误码有可操作提示() {

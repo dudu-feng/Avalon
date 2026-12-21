@@ -17,7 +17,7 @@ mod web;
 pub(crate) use channel::{feishu_tool_defs, qq_tool_defs};
 pub(crate) use contact::contact_tool_defs;
 pub(crate) use diary::diary_tool_defs;
-pub(crate) use fs::tool_defs;
+pub(crate) use fs::{desktop_delivery_defs, import_reply_image_def, tool_defs};
 pub(crate) use history::{history_tool_defs, read_tool_result_def};
 pub(crate) use memory::{memory_tool_def, read_memory_chunk_def};
 pub(crate) use scheduler::scheduler_tool_defs;

@@ -95,8 +95,39 @@ impl IncomingMessage {
         self.chat_type.is_group()
     }
 
-    /// 待合并图片的分组 key。始终按聊天局部化，与 session_mode 无关
+    /// 只从真实入站 C2C 消息构造被动附件锚点，不能用 REFIDX 或群聊目标替代。
+    pub(super) fn attachment_target(
+        &self,
+        enabled: bool,
+    ) -> Option<crate::channel::delivery::Target> {
+        (enabled
+            && self.chat_type == ChatType::C2c
+            && self.chat_id == self.sender_open_id
+            && !self.chat_id.is_empty()
+            && self.chat_id.len() <= 256
+            && self
+                .chat_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && !self.message_id.trim().is_empty()
+            && self.message_id.len() <= 512
+            && !self.message_id.chars().any(char::is_control))
+        .then(|| crate::channel::delivery::Target::Qq {
+            chat_id: self.chat_id.clone(),
+            message_id: self.message_id.clone(),
+        })
+    }
+
+    /// 私聊按精确的 (chat_id, sender_open_id) 隔离挂起图片，不做字符折叠。
     pub fn pending_key(&self) -> String {
+        if self.chat_type == ChatType::C2c {
+            return format!(
+                "qq_c2c:{}:{}{}",
+                self.chat_id.len(),
+                self.chat_id,
+                self.sender_open_id
+            );
+        }
         crate::channel::common::sanitize_channel(&format!(
             "qq_chat_{}_{}",
             self.chat_type.as_str(),
@@ -374,6 +405,44 @@ mod tests {
         assert_eq!(msg.chat_id, "USER2");
         assert_eq!(msg.text, "你好");
         assert!(msg.mentioned_bot);
+    }
+
+    #[test]
+    fn attachment_anchor_requires_opted_in_real_private_message() {
+        let d = serde_json::json!({
+            "id": "ROBOT1.0_+a/b=", "content": "你好", "author": { "user_openid": "USER2" },
+            "message_scene": { "ext": ["msg_idx=REFIDX_ref"] }
+        });
+        let mut msg = parse_message(C2C_MESSAGE_CREATE, &d).unwrap();
+        assert_eq!(msg.attachment_target(false), None);
+        assert_eq!(
+            msg.attachment_target(true),
+            Some(crate::channel::delivery::Target::Qq {
+                chat_id: "USER2".into(),
+                message_id: "ROBOT1.0_+a/b=".into(),
+            })
+        );
+        msg.message_id.clear();
+        assert_eq!(msg.attachment_target(true), None);
+        assert_eq!(
+            parse_message(GROUP_AT_MESSAGE_CREATE, &group_at_event())
+                .unwrap()
+                .attachment_target(true),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_private_images_are_bound_to_exact_chat_and_sender() {
+        let d = serde_json::json!({"id": "M1", "author": {"user_openid": "A-B"}});
+        let msg = parse_message(C2C_MESSAGE_CREATE, &d).unwrap();
+        let mut other = msg.clone();
+        other.chat_id = "A_B".into();
+        assert_ne!(msg.pending_key(), other.pending_key());
+        other.chat_id = msg.chat_id.clone();
+        other.sender_open_id = "SomeoneElse".into();
+        assert_ne!(msg.pending_key(), other.pending_key());
+        assert_eq!(other.attachment_target(true), None);
     }
 
     #[test]

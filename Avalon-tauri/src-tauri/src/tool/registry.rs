@@ -137,7 +137,7 @@ impl ToolSet {
         self
     }
 
-    /// 注入飞书发送句柄，启用 feishu_notify_owner / feishu_send_to 工具。
+    /// 注入飞书发送句柄，启用 feishu_send_to 工具。
     ///
     /// 与搜索工具不同，这里不按配置开关判断：渠道能在运行期随时启停，
     /// 启动那一刻的 enabled 说明不了运行期的状态。在线与否由句柄在调用时回答。
@@ -146,7 +146,7 @@ impl ToolSet {
         self
     }
 
-    /// 注入 QQ 发送句柄，启用 qq_notify_owner / qq_send_to 工具。
+    /// 注入 QQ 发送句柄，启用 qq_send_to 工具。
     /// 与飞书一致：在线与否由句柄在调用时回答，不按配置开关静态隐藏
     pub fn with_qq(mut self, qq: Arc<QqHandle>) -> Self {
         self.qq = Some(qq);
@@ -206,7 +206,25 @@ impl ToolSet {
 
     /// 当前暴露的全部工具定义（基础工具 + 可选记忆检索 + 通讯录）
     fn defs(&self, ctx: &ToolContext) -> Vec<ToolDef> {
-        let mut defs = tool_defs(&self.sandbox());
+        let sandbox = self.sandbox();
+        let mut defs = tool_defs(&sandbox);
+        if ctx.is_owner && ctx.channel == "feishu" && ctx.desktop_delivery.is_some() {
+            defs.push(super::schema::import_reply_image_def(&sandbox));
+        }
+        if ctx.desktop_delivery_allowed()
+            || (ctx.is_owner
+                && ctx
+                    .desktop_delivery
+                    .as_ref()
+                    .is_some_and(|run| run.reply_allowed()))
+        {
+            let reply_files = ctx.channel != "qq";
+            defs.extend(
+                super::schema::desktop_delivery_defs()
+                    .into_iter()
+                    .filter(|tool| tool.name != "create_reply_file" || reply_files),
+            );
+        }
         if self.memory.is_some() {
             defs.push(memory_tool_def());
             defs.push(read_memory_chunk_def());
@@ -458,6 +476,93 @@ impl ToolRegistry for ToolSet {
         args: &Value,
     ) -> Result<String, String> {
         check_tool_permission(self.config.as_ref(), ctx, name)?;
+        if matches!(
+            name,
+            "feishu_send_to"
+                | "qq_send_to"
+                | "feishu_notify_owner"
+                | "qq_notify_owner"
+                | "feishu_send_attachment_to_owner"
+        ) {
+            // 旧工具只兼容已保存的调用；新的 schema 仅提供两个 send_to。
+            let mut args = args.clone();
+            if matches!(
+                name,
+                "feishu_notify_owner" | "qq_notify_owner" | "feishu_send_attachment_to_owner"
+            ) {
+                if let Some(object) = args.as_object_mut() {
+                    object.remove("chat_id");
+                    object.remove("open_id");
+                    object.remove("chat_type");
+                }
+            }
+            if name == "feishu_send_attachment_to_owner" {
+                args = json!({"attachments":[args]});
+            }
+            return Ok(if name.starts_with("feishu_") {
+                match &self.feishu {
+                    Some(handle) => {
+                        feishu_tools::send_to(
+                            &args,
+                            handle,
+                            self.contacts.as_deref(),
+                            ctx,
+                            self.sandbox(),
+                        )
+                        .await
+                    }
+                    None => "飞书工具未配置".to_owned(),
+                }
+            } else {
+                match &self.qq {
+                    Some(handle) => {
+                        qq_tools::send_to(
+                            &args,
+                            handle,
+                            self.contacts.as_deref(),
+                            ctx,
+                            self.sandbox(),
+                        )
+                        .await
+                    }
+                    None => "QQ 工具未配置".to_owned(),
+                }
+            });
+        }
+        if name == "import_reply_image" {
+            let delivery = ctx
+                .desktop_delivery
+                .clone()
+                .filter(|_| ctx.is_owner && ctx.channel == "feishu")
+                .ok_or_else(|| "仅已启用附件回复的飞书主人私聊可导入图片".to_string())?;
+            let requested = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .ok_or_else(|| "请提供图片的 file_path".to_string())?;
+            let path = self.sandbox().resolve(requested)?;
+            return tokio::task::spawn_blocking(move || delivery.import_image(&path))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string());
+        }
+        if matches!(name, "attach_file" | "create_reply_file") {
+            let delivery = ctx
+                .desktop_delivery
+                .as_ref()
+                .filter(|run| {
+                    run.reply_allowed()
+                        && ctx.is_owner
+                        && (name != "create_reply_file" || ctx.channel != "qq")
+                })
+                .ok_or_else(|| "当前会话未启用该附件操作".to_string())?;
+            return if name == "attach_file" {
+                delivery.attach(args)
+            } else {
+                delivery.create_file(args)
+            }
+            .map_err(|error| error.to_string());
+        }
         if diary_tools::is_diary_tool(name) {
             let registry = self.diary.clone().ok_or_else(|| "日记未配置".to_string())?;
             let name = name.to_string();
@@ -589,22 +694,6 @@ impl ToolRegistry for ToolSet {
                 Some(s) => s.extract(args).await,
                 None => "联网搜索未启用（配置 [search] enabled = true 后重启）".to_string(),
             },
-            "feishu_notify_owner" => match &self.feishu {
-                Some(h) => feishu_tools::notify_owner(args, h, self.contacts.as_deref()).await,
-                None => "飞书工具未配置".to_string(),
-            },
-            "feishu_send_to" => match &self.feishu {
-                Some(h) => feishu_tools::send_to(args, h).await,
-                None => "飞书工具未配置".to_string(),
-            },
-            "qq_notify_owner" => match &self.qq {
-                Some(h) => qq_tools::notify_owner(args, h, self.contacts.as_deref()).await,
-                None => "QQ 工具未配置".to_string(),
-            },
-            "qq_send_to" => match &self.qq {
-                Some(h) => qq_tools::send_to(args, h).await,
-                None => "QQ 工具未配置".to_string(),
-            },
             "list_soul_entries" => match &self.soul {
                 Some(s) => soul_tools::list_soul_entries(s),
                 None => "灵魂注册表未配置".to_string(),
@@ -702,6 +791,7 @@ mod tests {
             is_owner: false,
             recall_origin: None,
             recall_session_id: None,
+            desktop_delivery: None,
             ..owner.clone()
         };
         let (_stop, cancel) = tokio::sync::watch::channel(false);
@@ -1063,13 +1153,44 @@ mod tests {
             .with_feishu(Arc::new(FeishuHandle::new()))
             .with_qq(Arc::new(QqHandle::new()));
         let names = tool_names(&set, &ToolContext::owner_desktop());
-        assert!(names.contains(&"feishu_notify_owner".to_string()));
+        assert!(!names.contains(&"feishu_notify_owner".to_string()));
+        assert!(!names.contains(&"feishu_send_attachment_to_owner".to_string()));
         assert!(names.contains(&"feishu_send_to".to_string()));
-        assert!(names.contains(&"qq_notify_owner".to_string()));
+        assert!(!names.contains(&"qq_notify_owner".to_string()));
         assert!(names.contains(&"qq_send_to".to_string()));
         // 主人信息改由通讯录 get_owner_contact 提供，渠道侧不再暴露查询工具
         assert!(!names.contains(&"feishu_get_owner".to_string()));
         assert!(!names.contains(&"qq_get_owner".to_string()));
+    }
+
+    #[tokio::test]
+    async fn unified_send_defaults_to_automatically_recorded_owner() {
+        let root = std::env::temp_dir().join(format!(
+            "avalon-unified-send-{:032x}",
+            rand::random::<u128>()
+        ));
+        let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
+        contacts.record_owner("feishu", "ou_owner", "主人").unwrap();
+        contacts.record_owner("qq", "qq_owner", "主人").unwrap();
+        let set = ToolSet::new()
+            .with_contacts(contacts)
+            .with_feishu(Arc::new(FeishuHandle::new()))
+            .with_qq(Arc::new(QqHandle::new()));
+        let ctx = ToolContext::owner_desktop();
+        for tool in [
+            "feishu_send_to",
+            "qq_send_to",
+            "feishu_notify_owner",
+            "qq_notify_owner",
+        ] {
+            let out = set
+                .invoke_tool_result(&ctx, tool, &json!({"text":"hi"}))
+                .await
+                .unwrap();
+            assert!(out.contains("未运行"), "{tool}: {out}");
+            assert!(!out.contains("确认主人"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1122,6 +1243,7 @@ mod tests {
             is_owner: false,
             recall_origin: None,
             recall_session_id: None,
+            desktop_delivery: None,
         };
         assert!(tool_names(&set, &ctx).is_empty());
     }
@@ -1144,6 +1266,7 @@ mod tests {
             is_owner: false,
             recall_origin: None,
             recall_session_id: None,
+            desktop_delivery: None,
         };
         let names = tool_names(&set, &ctx);
         assert!(names.contains(&"web_search".to_string()));

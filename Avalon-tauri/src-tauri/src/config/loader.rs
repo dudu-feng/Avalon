@@ -103,6 +103,7 @@ backend = "memory"                        # memory（自研轻量）| sqlite（�
 #  飞书渠道（仅支持企业自建应用，商店应用无法使用长连接）
 # ============================================================
 [feishu]
+reply_attachments = false                 # 允许主人私聊接收机器人附件
 enabled = false                           # 开关，关闭时启动不建立任何连接
 app_id = ""                               # cli_ 开头
 app_secret = ""                           # 敏感（支持环境变量 AVALON_FEISHU_APP_SECRET 覆盖）
@@ -139,6 +140,7 @@ allow_users = []                          # openid 白名单，留空 = 不限�
 image_ack_text = "已收到图片，请问需要我做什么？可以直接回复你的问题，我会结合这张图回答。"
 
 [qq.official]
+reply_attachments = false                 # 允许主人单聊接收机器人图片
 app_id = ""                               # 开放平台 AppID
 app_secret = ""                           # 敏感（支持环境变量 AVALON_QQ_APP_SECRET 覆盖）
 sandbox = true                            # true = sandbox.api.sgroup.qq.com；false = api.bot.qq.com

@@ -5,7 +5,7 @@
 //   过程 → 流式卡片（思考 + 工具调用），跑完折叠成 collapsible_panel 默认收起
 //
 // EngineEvent 由同步闭包发出（on_event 是 FnMut，里面不能 await），
-// 所以全部 HTTP 都挪进本模块的 pump 任务，闭包只负责往 mpsc 里塞。
+// 所以正文和过程卡片 HTTP 挪进 pump 任务，闭包只负责往 mpsc 里塞。
 //
 // 过程卡片是 lazy 创建的：纯聊天（无思考、无工具）根本不会产生卡片，
 // 不然每句「你好」后面都跟一张空卡片。
@@ -19,6 +19,7 @@ use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use super::api::FeishuApi;
 use crate::engine::{EngineEvent, ToolExecutionStatus};
+use crate::file::DesktopDelivery;
 
 /// 过程卡片里那个 markdown 元素的 id，流式更新都打在它身上。
 /// 由我们自己指定 —— CardKit 不会自动生成，不写就没法定位元素
@@ -355,6 +356,8 @@ pub struct PumpResult {
     pub renderer: ProcessRenderer,
     /// 是否发出过正文消息。一条都没发时调用方要兜底回一句
     pub sent_any: bool,
+    /// 仅来自 Done 的已提交交付元数据；handler 负责按本轮目标投递。
+    pub delivery: Option<DesktopDelivery>,
 }
 
 /// 消费 EngineEvent：正文攒够一轮就发消息，过程节流推卡片。
@@ -369,6 +372,7 @@ pub async fn pump(
     let mut card = ProcessCard::new(api.clone(), chat_id.clone());
     let mut message = String::new();
     let mut sent_any = false;
+    let mut delivery = None;
     let mut dirty = false;
 
     // interval 的首个 tick 会立即触发，用 interval_at 推迟一整个周期，
@@ -405,11 +409,15 @@ pub async fn pump(
                             renderer.push_error(&m);
                             dirty = true;
                         }
-                        EngineEvent::Done { result } => {
-                            // 兜底：模型不走流式增量、只在结束时一次性给全文的情况
+                        EngineEvent::Done { result, delivery: committed } => {
+                            // 附件轮使用最终助手正文，避免把先前已发送的轮次正文重复发送。
                             if message.trim().is_empty() {
-                                message = result.message;
+                                message = match committed.as_ref() {
+                                    Some(event) => event.content.clone(),
+                                    None => result.message,
+                                };
                             }
+                            delivery = committed.map(|event| event.metadata);
                         }
                         EngineEvent::Stopped => {
                             if !message.is_empty() {
@@ -443,6 +451,7 @@ pub async fn pump(
         card,
         renderer,
         sent_any,
+        delivery,
     }
 }
 
@@ -463,6 +472,57 @@ async fn flush(api: &FeishuApi, chat_id: &str, buf: &mut String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::feishu::token::TokenProvider;
+    use crate::file::{DesktopAttachment, DesktopAttachmentKind, DesktopDeliveryEvent};
+    use crate::llm::ChatResult;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn attachment_only_done_returns_metadata_without_sending_stale_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let http = reqwest::Client::new();
+        let token = Arc::new(TokenProvider::new(http.clone(), &base, "test", "test"));
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(EngineEvent::Done {
+            result: ChatResult {
+                message: "先前轮次的累计正文".into(),
+                thought: String::new(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                model: String::new(),
+            },
+            delivery: Some(DesktopDeliveryEvent {
+                metadata: DesktopDelivery {
+                    message_id: "committed-message".into(),
+                    attachments: vec![DesktopAttachment {
+                        id: "committed-file".into(),
+                        name: "report.txt".into(),
+                        mime: "text/plain".into(),
+                        size: 7,
+                        kind: DesktopAttachmentKind::File,
+                        caption: None,
+                    }],
+                },
+                content: String::new(),
+                thought: String::new(),
+            }),
+        })
+        .unwrap();
+        drop(tx);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            pump(FeishuApi::new(http, &base, token), "oc_private".into(), rx),
+        )
+        .await
+        .expect("没有最终正文，pump 不应访问监听地址");
+        assert!(!result.sent_any);
+        let delivery = result.delivery.unwrap();
+        assert_eq!(delivery.message_id, "committed-message");
+        assert_eq!(delivery.attachments[0].id, "committed-file");
+    }
 
     #[test]
     fn pairs_out_of_order_results_with_same_name_calls_by_id() {

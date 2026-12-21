@@ -353,6 +353,14 @@ pub fn run() {
             commands::config::get_config_path,
             commands::config::init_app,
             commands::files::save_attachment,
+            #[cfg(desktop)]
+            commands::files::desktop_attachment_preview,
+            #[cfg(desktop)]
+            commands::files::desktop_attachment_open,
+            #[cfg(desktop)]
+            commands::files::desktop_attachment_save,
+            #[cfg(desktop)]
+            commands::files::channel_attachment_status,
             commands::files::resolve_file_path,
             commands::files::cleanup_files,
             commands::vision::vision_status,

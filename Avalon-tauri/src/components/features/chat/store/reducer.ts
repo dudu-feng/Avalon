@@ -29,13 +29,17 @@ export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, ke
         status: 'done',
         content: m.content,
         attachments: m.meta?.attachments,
+        deliveryFileNames: m.meta?.delivery_files?.map((file) => file.name),
         origin: m.meta ?? null,
         time: m.time,
       });
     } else if (m.role === 'assistant') {
+      const delivery = m.origin?.desktop_delivery;
+      const historyId = `${idPrefix}-${idx++}`;
       out.push({
-        id: `${idPrefix}-${idx++}`,
+        id: delivery?.message_id ?? historyId,
         role: 'assistant',
+        deliveryAttachments: delivery?.attachments,
         status: m.origin?.run_status === 'stopped' ? 'stopped' : 'done',
         thought: m.reasoning_content ?? '',
         content: m.content,
@@ -63,6 +67,14 @@ export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, ke
     }
   }
   return out;
+}
+
+/** 压缩块可能包含时间线中已出现的交付消息，按持久化 ID 保留一份。 */
+export function prependHistoryMessages(older: ChatMessage[], current: ChatMessage[]): ChatMessage[] {
+  const deliveredIds = new Set(current.filter((message) =>
+    message.role === 'assistant' && message.deliveryAttachments,
+  ).map((message) => message.id));
+  return [...older.filter((message) => !deliveredIds.has(message.id)), ...current];
 }
 
 /** 新建一个空的流式气泡（首轮由 send 预创建，后续轮由 round_start 触发） */
@@ -204,6 +216,20 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
   }
 
   if (ev.type === 'done') {
+    const delivery = ev.delivery;
+    if (delivery) {
+      if (st.messages.some((message) => message.id === delivery.message_id)) return;
+      // 交付事件携带已提交的最后一条消息，避免回放 result.message 的跨轮正文。
+      const message: AssistantMessage = {
+        ...streamToMessage(newStream(delivery.message_id, source), { usage: ev.result.usage }),
+        content: delivery.content,
+        thought: delivery.thought,
+        deliveryAttachments: delivery.attachments,
+      };
+      setState(store, { messages: [...st.messages, message], streaming: null });
+      return;
+    }
+
     const stream = st.streaming;
     if (!stream) {
       // 异常路径（未收到任何流式事件）：用最终结果兜底；空结果不落空气泡

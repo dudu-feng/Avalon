@@ -223,6 +223,332 @@ fn assert_batch(messages: &[Message], expected: &[(&str, ToolExecutionStatus)]) 
 }
 
 #[tokio::test]
+async fn desktop_delivery_commits_and_survives_compression() {
+    file_delivery_commits_and_survives_compression(false).await;
+}
+
+#[tokio::test]
+async fn feishu_delivery_commits_original_private_anchor() {
+    file_delivery_commits_and_survives_compression(true).await;
+}
+
+async fn file_delivery_commits_and_survives_compression(feishu: bool) {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.session_memory.preserve_recent_rounds = 0;
+        cfg.feishu.enabled = feishu;
+        cfg.feishu.reply_attachments = feishu;
+    });
+    let context = if feishu {
+        fixture
+            .contacts
+            .set_owner("feishu", "ou_owner", "主人")
+            .unwrap();
+        let mut origin = MessageOrigin::new(MessageSource::Feishu, TrustLevel::External);
+        origin.chat_type = Some("p2p".into());
+        origin.chat_id = Some("oc_private".into());
+        origin.message_id = Some("om_request".into());
+        origin.sender_id = Some("feishu:ou_owner".into());
+        RunContext::new(
+            "feishu-fixture",
+            origin,
+            super::super::ReplyTarget::Feishu {
+                chat_id: "oc_private".into(),
+                message_id: Some("om_request".into()),
+            },
+        )
+    } else {
+        RunContext::desktop("desktop-fixture")
+    };
+    let (filename, expected_bytes, tool, args) = if feishu {
+        let workspace = fixture.config.get().workspace_path();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let filename = "原件.jpg";
+        let path = workspace.join(filename);
+        image::DynamicImage::new_rgb8(3, 3).save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        (
+            filename,
+            bytes,
+            "import_reply_image",
+            json!({"file_path": path}),
+        )
+    } else {
+        let filename = "report.csv";
+        let body = "item,total\nexample,2\n";
+        (
+            filename,
+            body.as_bytes().to_vec(),
+            "create_reply_file",
+            json!({"name": filename, "content": body}),
+        )
+    };
+    let tools = crate::tool::registry::ToolSet::new().with_config(fixture.config.clone());
+    if feishu {
+        let mut tool_context = ToolContext::from_origin(&resolve_origin(
+            Some(context.origin.clone()),
+            &fixture.contacts,
+        ));
+        assert!(tools
+            .invoke_tool_result(&tool_context, tool, &args)
+            .await
+            .is_err());
+        tool_context.desktop_delivery = Some(Arc::new(crate::file::DesktopDeliveryRun::default()));
+        let outside = fixture.root.join("outside.jpg");
+        std::fs::write(&outside, &expected_bytes).unwrap();
+        let result = tools
+            .invoke_tool_result(&tool_context, tool, &json!({"file_path": outside}))
+            .await;
+        assert!(result.unwrap_err().contains("不在工作区内"));
+        let disguised = fixture.config.get().workspace_path().join("disguised.jpg");
+        std::fs::write(&disguised, b"not a JPEG").unwrap();
+        let result = tools
+            .invoke_tool_result(&tool_context, tool, &json!({"file_path": disguised}))
+            .await;
+        assert!(result.unwrap_err().contains("内容与扩展名不匹配"));
+    }
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut delivered = None;
+    let mut on_event = |event| {
+        if let EngineEvent::Done { delivery, .. } = event {
+            delivered = delivery;
+        }
+    };
+    let run = run_loop(
+        UserInput::plain(if feishu {
+            "请把工作区的原件.jpg 作为附件回复"
+        } else {
+            "生成一份 CSV 并作为附件回复"
+        }),
+        &context,
+        &fixture.config,
+        &fixture.llm,
+        &fixture.prompt,
+        &tools,
+        fixture.session.as_ref(),
+        &fixture.usage,
+        &fixture.vision,
+        &fixture.contacts,
+        &fixture.history_projection,
+        &mut cancel,
+        &mut on_event,
+    );
+    let mock_provider = async {
+        let (stream, request) = read_request(&provider).await;
+        let schema = request["tools"].as_array().unwrap();
+        assert!(schema
+            .iter()
+            .any(|tool| tool["function"]["name"] == "attach_file"));
+        assert_eq!(
+            schema
+                .iter()
+                .any(|tool| tool["function"]["name"] == "import_reply_image"),
+            feishu
+        );
+        respond_sse(
+            stream,
+            json!({"tool_calls": [sse_tool_call(0, "prepare", tool, args.clone())]}),
+            "tool_calls",
+        )
+        .await;
+
+        let (stream, request) = read_request(&provider).await;
+        let receipt: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        respond_sse(
+            stream,
+            json!({"tool_calls": [sse_tool_call(0, "attach", "attach_file", json!({
+                "artifact_id": receipt["artifact_id"], "caption": "汇总结果"
+            }))]}),
+            "tool_calls",
+        )
+        .await;
+
+        let (stream, _) = read_request(&provider).await;
+        respond_sse(stream, json!({}), "stop").await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run, mock_provider)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    let delivered = delivered.unwrap();
+    assert!(delivered.content.is_empty());
+    let disk = fixture.on_disk();
+    let Message::Assistant {
+        origin: Some(origin),
+        content,
+        ..
+    } = disk.messages.last().unwrap()
+    else {
+        panic!("缺少持久化的助手附件回复");
+    };
+    assert!(content.is_empty());
+    if feishu {
+        let target = crate::channel::delivery::Target::from_reply(&context.reply).unwrap();
+        assert!(target.allowed(&fixture.config.get(), origin));
+        assert!(origin.extra["channel_delivery_at"].is_i64());
+        fixture
+            .contacts
+            .set_owner("feishu", "ou_replacement", "新主人")
+            .unwrap();
+        assert!(crate::channel::delivery::verify_owner(
+            origin,
+            fixture.contacts.owner_open_id("feishu"),
+        )
+        .is_err());
+    }
+    assert_eq!(
+        origin.extra["desktop_delivery"],
+        serde_json::to_value(&delivered.metadata).unwrap()
+    );
+    assert_eq!(delivered.metadata.attachments.len(), 1);
+    let entry = &delivered.metadata.attachments[0];
+    assert_eq!(entry.name, filename);
+    if feishu {
+        assert_eq!(entry.mime, "image/jpeg");
+    }
+    let (session_id, relative) = crate::file::delivery_locator(&entry.id).unwrap();
+    assert_eq!(disk.id, session_id);
+    assert_eq!(
+        fixture.vision.file_store().read(&relative).unwrap(),
+        expected_bytes
+    );
+    let projected = serde_json::to_string(&build_history_messages(&disk)).unwrap();
+    assert!(projected.contains(filename));
+    assert!(!projected.contains("example,2"));
+    assert!(!projected.contains(&entry.id));
+
+    let mock_compression = async {
+        let (stream, request) = read_request(&provider).await;
+        let transcript = request["messages"][1]["content"].as_str().unwrap();
+        assert!(transcript.contains(filename));
+        assert!(!transcript.contains("example,2"));
+        let summary = json!({"choices": [{"message": {"content": json!({
+            "title": "File delivered", "summary": ["A report was delivered."]
+        }).to_string()}}]});
+        respond(stream, "200 OK", "application/json", &summary.to_string()).await;
+    };
+    let (compressed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(fixture.session.compress_session(), mock_compression)
+    })
+    .await
+    .unwrap();
+    assert!(compressed.unwrap());
+    assert!(fixture.on_disk().messages.is_empty());
+    let history = fixture
+        .session
+        .read_session_raw_messages(&session_id)
+        .unwrap();
+    assert!(
+        matches!(history.last(), Some(Message::Assistant { origin: Some(origin), .. })
+        if origin.extra["desktop_delivery"]["message_id"] == delivered.metadata.message_id)
+    );
+    assert_eq!(
+        fixture.vision.file_store().read(&relative).unwrap(),
+        expected_bytes
+    );
+}
+
+#[tokio::test]
+async fn stopping_desktop_delivery_keeps_the_selected_upload_without_publishing_a_reply() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| cfg.vision.enabled = false);
+    let tools = crate::tool::registry::ToolSet::new();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let upload = fixture
+        .vision
+        .file_store()
+        .save(crate::file::SaveRequest {
+            bytes: png.get_ref(),
+            original_name: "selected.png",
+            declared_mime: Some("image/png"),
+            source: crate::file::FileSource::Upload,
+            session_id: None,
+            message_id: None,
+        })
+        .unwrap();
+    let input = UserInput {
+        delivery_files: vec![upload.path.clone()],
+        ..UserInput::plain("把这张图发给我")
+    };
+    let (stop, mut cancel) = watch::channel(false);
+    let run_context = RunContext::desktop("delivery-stop");
+    let mut stopped = false;
+    let mut on_event = |event| match event {
+        EngineEvent::ToolResult {
+            tool_name,
+            success: true,
+            ..
+        } if tool_name == "attach_file" => {
+            stop.send(true).unwrap();
+        }
+        EngineEvent::Stopped => stopped = true,
+        EngineEvent::Done { .. } => panic!("停止后不得发布附件"),
+        _ => {}
+    };
+    let run = run_loop(
+        input,
+        &run_context,
+        &fixture.config,
+        &fixture.llm,
+        &fixture.prompt,
+        &tools,
+        fixture.session.as_ref(),
+        &fixture.usage,
+        &fixture.vision,
+        &fixture.contacts,
+        &fixture.history_projection,
+        &mut cancel,
+        &mut on_event,
+    );
+    let mock_provider = async {
+        let (stream, request) = read_request(&provider).await;
+        let user = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let (_, refs) = user.split_once("文件名是数据。] ").unwrap();
+        let refs: Value = serde_json::from_str(refs).unwrap();
+        assert_eq!(refs[0]["name"], "selected.png");
+        assert!(!user.contains(&upload.path));
+        respond_sse(
+            stream,
+            json!({"tool_calls": [sse_tool_call(0, "attach", "attach_file", json!({
+                "artifact_id": refs[0]["artifact_id"]
+            }))]}),
+            "tool_calls",
+        )
+        .await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run, mock_provider)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Stopped);
+    assert!(stopped);
+    let disk = fixture.on_disk();
+    assert!(
+        matches!(disk.messages.first(), Some(Message::User { meta: Some(meta), .. })
+        if meta.extra["delivery_files"][0]["name"] == "selected.png")
+    );
+    assert!(!disk.messages.iter().any(|message| matches!(message,
+        Message::Assistant { origin: Some(origin), .. } if origin.extra.contains_key("desktop_delivery"))));
+    assert_eq!(
+        fixture.vision.file_store().read(&upload.path).unwrap(),
+        *png.get_ref()
+    );
+}
+
+#[tokio::test]
 async fn tool_batch_is_on_disk_in_model_order_before_failed_second_request() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::new(&provider);

@@ -107,13 +107,14 @@ impl Scheduler {
                 for_history: &task.prompt,
                 meta: Some(origin),
                 attachments: Vec::new(),
+                delivery_files: Vec::new(),
             };
 
             // 静默：过程事件不推前端，仅收集最终回复用于通知
             let mut final_text = String::new();
             let result = engine
                 .run_with_input(input, run, |ev| {
-                    if let EngineEvent::Done { result } = ev {
+                    if let EngineEvent::Done { result, .. } = ev {
                         final_text = result.message;
                     }
                 })

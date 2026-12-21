@@ -1,7 +1,16 @@
 import { memo, useEffect, useState } from 'react';
 import { openPath } from '@tauri-apps/plugin-opener';
-import type { ChatMessage, MessageAttachment, MessageOrigin } from '../../../types/chat';
-import { getThumbnailDataUrl, resolveFilePath } from '../../../lib/fileApi';
+import type { ChatMessage, DeliveryAttachment, MessageAttachment, MessageOrigin } from '../../../types/chat';
+import {
+  getThumbnailDataUrl,
+  openDesktopAttachment,
+  channelAttachmentStatus,
+  type AttachmentDeliveryStatus,
+  previewDesktopAttachment,
+  resolveFilePath,
+  saveDesktopAttachment,
+} from '../../../lib/fileApi';
+import { Button } from '../../ui';
 import { ThinkingBlock } from './ThinkingBlock';
 import { ActionStepItem } from './ActionStepItem';
 import { MarkdownContent } from './MarkdownContent';
@@ -98,6 +107,122 @@ function AttachmentThumb({ attachment }: { attachment: MessageAttachment }) {
   );
 }
 
+const DELIVERY_STATUS: Record<AttachmentDeliveryStatus, string> = {
+  pending: '等待渠道发送',
+  sent: '渠道已接收',
+  failed: '发送失败 · 本地副本仍可另存',
+  unknown: '送达待确认 · 请先查看渠道',
+};
+
+function DeliveryImage({ attachment }: { attachment: DeliveryAttachment }) {
+  const { id, name } = attachment;
+  const [preview, setPreview] = useState('');
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    previewDesktopAttachment(id).then((url) => {
+      if (active) setPreview(url);
+    }).catch(() => {
+      if (active) setPreview('');
+    });
+    return () => { active = false; };
+  }, [id]);
+
+  const open = async () => {
+    setOpening(true);
+    setError('');
+    try {
+      await openDesktopAttachment(id);
+    } catch {
+      setError('无法打开原图');
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      className={styles.deliveryPreview}
+      disabled={opening}
+      onClick={() => void open()}
+      aria-label={`查看原图 ${name}`}
+      title={error || '查看原图'}
+    >
+      {preview ? (
+        <img src={preview} alt={name} loading="lazy" onError={() => setPreview('')} />
+      ) : '查看原图'}
+      {error && <span className={styles.imageOpenError} role="alert">{error}</span>}
+    </button>
+  );
+}
+
+function DeliveryAttachmentCard({ attachment, channel }: {
+  attachment: DeliveryAttachment;
+  channel?: 'feishu' | 'qq';
+}) {
+  const { id, name, caption, size } = attachment;
+  const [status, setStatus] = useState<AttachmentDeliveryStatus>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!channel) return;
+    let active = true;
+    let attempts = 0;
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        const current = await channelAttachmentStatus(id);
+        if (!active) return;
+        setStatus(current);
+        if (current === 'sent' || current === 'failed') return;
+      } catch {
+        if (!active) return;
+        setStatus('unknown');
+      }
+      if (++attempts < 36) timer = window.setTimeout(() => void refresh(), attempts < 6 ? 2_000 : 10_000);
+    };
+    void refresh();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [channel, id]);
+
+  const save = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      await saveDesktopAttachment(id);
+    } catch {
+      setError('另存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className={styles.deliveryCard}>
+      <div className={styles.deliveryInfo}>
+        <span className={styles.deliveryName}>{name}</span>
+        <span className={styles.deliveryDetail}>{size.toLocaleString()} B</span>
+        {caption && <span className={styles.deliveryDetail}>{caption}</span>}
+        {channel && status && <span className={styles.deliveryDetail}>{DELIVERY_STATUS[status]}</span>}
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={saving}
+          onClick={() => void save()}
+          aria-label={`另存 ${name}`}
+        >
+          {saving ? '另存中…' : '另存…'}
+        </Button>
+        {error && <span className={styles.deliveryError} role="alert">{error}</span>}
+      </div>
+    </div>
+  );
+}
+
 function MessageBubbleImpl({ message }: MessageBubbleProps) {
   // tool 消息：独立折叠卡片（左对齐，不套气泡外壳，参数/结果自包含）
   if (message.role === 'tool') {
@@ -150,6 +275,13 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
         </div>
       );
     }
+    const imageNames = message.attachments?.map((image) => image.original_name) ?? [];
+    const otherFileNames = message.deliveryFileNames?.filter((name) => {
+      const index = imageNames.indexOf(name);
+      if (index < 0) return true;
+      imageNames.splice(index, 1);
+      return false;
+    });
     return (
       <div className={rowClass}>
         <MetaLine origin={message.origin} time={message.time} />
@@ -160,6 +292,13 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
                 <AttachmentThumb key={`${a.path}-${a.sha256}`} attachment={a} />
               ))}
             </div>
+          )}
+          {!!otherFileNames?.length && (
+            <ul className={styles.selectedFiles} aria-label="本轮附件">
+              {otherFileNames.map((name, index) => (
+                <li key={index} className={styles.selectedFile}>{name}</li>
+              ))}
+            </ul>
           )}
           {message.content && <p className={styles.text}>{message.content}</p>}
         </div>
@@ -178,6 +317,19 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
           (message.content || isStreaming) && (
             <MarkdownContent streaming={isStreaming}>{message.content}</MarkdownContent>
           )
+        )}
+        {!!message.deliveryAttachments?.length && (
+          <div className={styles.attachmentGrid}>
+            {message.deliveryAttachments.map((attachment) => attachment.kind === 'image' ? (
+              <DeliveryImage key={attachment.id} attachment={attachment} />
+            ) : (
+              <DeliveryAttachmentCard
+                key={attachment.id}
+                attachment={attachment}
+                channel={message.origin?.source === 'feishu' || message.origin?.source === 'qq' ? message.origin.source : undefined}
+              />
+            ))}
+          </div>
         )}
         {message.status === 'stopped' && <p className={styles.timeText}>已停止</p>}
       </div>

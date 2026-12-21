@@ -4,9 +4,14 @@
 // 原子写、sidecar 元数据、路径越界校验与过期清理。
 // 目录布局见 doc/v0.7/02-file-storage.md。
 
+mod desktop_delivery;
 mod store;
 mod types;
 
+pub(crate) use desktop_delivery::{delivery_locator, read_workspace_attachment, DesktopDeliveryRun};
+pub use desktop_delivery::{
+    DesktopAttachment, DesktopAttachmentKind, DesktopDelivery, DesktopDeliveryEvent,
+};
 pub use store::{
     FileStore, SaveRequest, MAX_FILE_BYTES, QUARANTINE_TTL_DAYS, TEMP_TTL_HOURS,
 };

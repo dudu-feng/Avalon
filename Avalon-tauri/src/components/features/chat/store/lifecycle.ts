@@ -11,7 +11,7 @@ import {
   loadSessionHistory,
 } from '../../../../lib/chatApi';
 import { nextId, setSessions, setState, store } from './core';
-import { applyEvent, mapHistoryMessages, newStream, streamToMessage } from './reducer';
+import { applyEvent, mapHistoryMessages, newStream, prependHistoryMessages, streamToMessage } from './reducer';
 import { desktopRunIds } from './runs';
 import { enqueueBackgroundDelta, flushStreams } from './streaming';
 import type { ChatStore } from './types';
@@ -42,7 +42,9 @@ export async function runInit(store: ChatStore) {
       earliestChunk = hist.chunk;
       hasEarlier = hist.has_earlier;
       // 时间线（旧→新）：[块 N 消息] + [current 未压缩消息]
-      messages = [...mapHistoryMessages(hist.messages, s.id, String(hist.chunk ?? 'cur')), ...base];
+      messages = prependHistoryMessages(
+        mapHistoryMessages(hist.messages, s.id, String(hist.chunk ?? 'cur')), base,
+      );
     }
     if (epoch === store.epoch) {
       // 用后端权威历史整份替换时，任何未提交的流式内容都作废（停止 / 回填场景）

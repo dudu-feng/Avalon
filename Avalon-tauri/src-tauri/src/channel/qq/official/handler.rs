@@ -69,6 +69,10 @@ impl MessageHandler {
     }
 
     async fn try_handle(&self, event: GatewayEvent) -> Result<()> {
+        let deadline = super::out::reply_deadline(
+            Instant::now(),
+            event.d.get("timestamp").and_then(serde_json::Value::as_str),
+        );
         if !proto::is_message_event(&event.t) {
             return Ok(());
         }
@@ -78,19 +82,25 @@ impl MessageHandler {
             return Ok(());
         };
 
-        // 事件 id 缺失时退回 message_id，两者都空就不去重
-        let dedup_key = event
-            .id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&msg.message_id);
-        if !dedup_key.is_empty() && !self.dedup.lock().unwrap().accept(dedup_key) {
-            log::debug!(target: "qq", "重复事件已忽略: {dedup_key}");
+        if msg.message_id.is_empty() {
+            log::debug!(target: "qq", "QQ 消息缺少 message_id，无法被动回复，已忽略");
             return Ok(());
         }
 
-        if msg.message_id.is_empty() {
-            log::debug!(target: "qq", "QQ 消息缺少 message_id，无法被动回复，已忽略");
+        // 单聊按真实消息锚点去重：换了网关事件 ID 也不能重建该消息的回复额度。
+        let c2c_key;
+        let dedup_key = if msg.is_group() {
+            event
+                .id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&msg.message_id)
+        } else {
+            c2c_key = format!("c2c:{}:{}", msg.chat_id, msg.message_id);
+            &c2c_key
+        };
+        if !self.dedup.lock().unwrap().accept(dedup_key) {
+            log::debug!(target: "qq", "重复事件已忽略");
             return Ok(());
         }
 
@@ -120,15 +130,15 @@ impl MessageHandler {
         // 准入通过后才尝试绑定主人。白名单为空时，首位符合准入条件的私聊者生效。
         self.record_owner(&msg);
 
-        self.dispatch(msg).await
+        self.dispatch(msg, deadline).await
     }
 
     /// 纯图片先挂起并回一句询问，等用户补充文字
-    async fn dispatch(&self, msg: IncomingMessage) -> Result<()> {
+    async fn dispatch(&self, msg: IncomingMessage, deadline: Instant) -> Result<()> {
         let ack = self.config.image_ack_text.trim();
         let image_only = !msg.images.is_empty() && msg.text.trim().is_empty();
         if !image_only || ack.is_empty() {
-            return self.run_engine(msg).await;
+            return self.run_engine(msg, deadline).await;
         }
 
         let pending_key = msg.pending_key();
@@ -200,7 +210,7 @@ impl MessageHandler {
         match self.contacts.record_owner("qq", &msg.sender_open_id, name) {
             Ok(true) => log::info!(
                 target: "qq",
-                "已记录 QQ 主人到通讯录，qq_notify_owner 将发给该用户"
+                "已记录 QQ 主人到通讯录，qq_send_to 未指定目标时将发给该用户"
             ),
             Ok(false) => {}
             Err(e) => log::warn!(target: "qq", "记录 QQ 主人失败: {e:#}"),
@@ -216,7 +226,7 @@ impl MessageHandler {
         }
     }
 
-    async fn run_engine(&self, msg: IncomingMessage) -> Result<()> {
+    async fn run_engine(&self, msg: IncomingMessage, deadline: Instant) -> Result<()> {
         let channel = self.channel_key(&msg);
 
         // 同一会话串行。QQ 没有表情兜底，排队超限只能回一条文字
@@ -232,7 +242,7 @@ impl MessageHandler {
         slot.waiting.fetch_sub(1, Ordering::SeqCst);
 
         let pending = self.take_pending(&msg.pending_key());
-        self.drive(&msg, &channel, pending).await
+        self.drive(&msg, &channel, pending, deadline).await
     }
 
     async fn save_image(&self, msg: &IncomingMessage, url: &str, filename: &str) -> Result<String> {
@@ -254,14 +264,20 @@ impl MessageHandler {
         msg: &IncomingMessage,
         channel: &str,
         pending: Vec<ChatAttachment>,
+        deadline: Instant,
     ) -> Result<()> {
         self.engine.init_session()?;
+        let attachment_owner = self.contacts.owner_open_id("qq").as_deref()
+            == Some(msg.sender_open_id.as_str())
+            && msg.attachment_target(true).is_some();
+        let reply_attachments = self.config.official.reply_attachments && attachment_owner;
         let run = RunContext::new(
             Engine::new_run_id("qq"),
             msg.origin(),
             ReplyTarget::Qq {
                 chat_id: msg.chat_id.clone(),
                 msg_idx: msg.msg_idx.clone(),
+                message_id: reply_attachments.then(|| msg.message_id.clone()),
             },
         );
 
@@ -290,31 +306,46 @@ impl MessageHandler {
             Some(hint) => format!("{history_text}\n\n{hint}"),
             None => history_text.clone(),
         };
+        let delivery_files = if attachment_owner {
+            // 两部分均由 QQ 下载入库；挂起部分已按私聊及发信人精确匹配。
+            attachments.iter().map(|image| image.path.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let input = UserInput {
             for_model: &model_text,
             for_history: &history_text,
             meta: Some(msg.origin()),
             attachments,
+            delivery_files,
         };
 
-        let target = Target::new(msg.chat_type, msg.chat_id.clone());
-        let msg_id = msg.message_id.clone();
-        let api = self.api.clone();
         let stream_enabled = !msg.is_group() && self.config.official.stream_c2c;
+        let mut out = QqOut::new(
+            self.api.clone(),
+            msg,
+            stream_enabled,
+            reply_attachments,
+            deadline,
+        );
 
         // on_event 是同步闭包，所有网络推送都放到 pump 里
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
+        let engine = self.engine.clone();
         let pump = tauri::async_runtime::spawn(async move {
-            let mut out = QqOut::new(api, target, msg_id, stream_enabled);
             while let Some(ev) = rx.recv().await {
                 match ev {
                     EngineEvent::MessageDelta { delta } => out.push(&delta).await,
-                    EngineEvent::Done { result } => out.set_fallback(&result.message),
+                    EngineEvent::Done { result, delivery } => {
+                        out.set_done(&result.message, delivery);
+                        // Done 已经提交附件。不要等后续自动压缩消耗被动回复窗口。
+                        return (None, out.finish(&engine, None).await);
+                    }
                     EngineEvent::Stopped => out.push("\n\n（已停止）").await,
                     _ => {}
                 }
             }
-            out
+            (Some(out), false)
         });
 
         let run_result = self
@@ -325,13 +356,15 @@ impl MessageHandler {
             .await;
 
         // 闭包随 run 结束被 drop，tx 关闭后 pump 自然退出
-        let out = pump.await.context("QQ 输出任务异常退出")?;
+        let (out, mut sent) = pump.await.context("QQ 输出任务异常退出")?;
         let error_text = run_result.as_ref().err().map(|e| format!("{e:#}"));
         if let Some(e) = &error_text {
             log::error!(target: "qq", "ReAct 执行失败 channel={channel}: {e}");
         }
 
-        let sent = out.finish(error_text.as_deref()).await;
+        if let Some(out) = out {
+            sent = out.finish(&self.engine, error_text.as_deref()).await;
+        }
         if !sent {
             log::warn!(target: "qq", "本次 QQ 回复没有成功发出任何内容 channel={channel}");
         }

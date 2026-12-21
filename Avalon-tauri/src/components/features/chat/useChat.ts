@@ -10,7 +10,7 @@
 // 组件里不持有任何对话状态，所以切页卸载不会丢失正在流式累积的输出。
 
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import type { ChatMessage, MessageAttachment } from '../../../types/chat';
+import type { ChatMessage, DeliveryFileSelection, MessageAttachment } from '../../../types/chat';
 import * as chatStore from './useChatStore';
 import type { ChatUiState, StreamState } from './useChatStore';
 
@@ -49,8 +49,8 @@ export function useChatActions() {
 
   return useMemo(
     () => ({
-      send: (text: string, attachments?: MessageAttachment[]) =>
-        chatStore.send(store, text, attachments),
+      send: (text: string, attachments?: MessageAttachment[], deliveryFiles?: DeliveryFileSelection[]) =>
+        chatStore.send(store, text, attachments, deliveryFiles),
       newSession: () => chatStore.newSession(store),
       stop: () => chatStore.stop(store),
       compressNow: () => chatStore.compressNow(store),

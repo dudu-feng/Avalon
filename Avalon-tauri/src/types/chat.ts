@@ -43,6 +43,31 @@ export interface MessageAttachment {
   observed_at?: string;
 }
 
+export interface DeliveryFileSelection {
+  path: string;
+  name: string;
+}
+
+/** 已提交的附件元数据，前端通过 ID 访问助手交付的文件。 */
+export interface DeliveryAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: 'image' | 'file';
+  caption?: string;
+}
+
+export interface DesktopDelivery {
+  message_id: string;
+  attachments: DeliveryAttachment[];
+  content: string;
+  thought: string;
+}
+
+type HistoryDesktopDelivery = Pick<DesktopDelivery, 'message_id' | 'attachments'> &
+  Partial<Pick<DesktopDelivery, 'content' | 'thought'>>;
+
 export type MessageSource = 'desktop' | 'feishu' | 'qq' | 'task';
 export type TrustLevel = 'owner' | 'known' | 'external' | 'unknown';
 
@@ -62,6 +87,8 @@ export interface MessageOrigin {
   task_id?: string;
   task_name?: string;
   attachments?: MessageAttachment[];
+  delivery_files?: DeliveryAttachment[];
+  desktop_delivery?: HistoryDesktopDelivery;
   [key: string]: unknown;
 }
 
@@ -213,7 +240,7 @@ export type EngineEvent =
   | { type: 'message_delta'; delta: string }
   | { type: 'tool_call'; id: string; tool_name: string; arguments?: unknown }
   | ({ type: 'tool_result' } & ToolResult)
-  | { type: 'done'; result: ChatResult }
+  | { type: 'done'; result: ChatResult; delivery?: DesktopDelivery }
   | { type: 'stopped' }
   | { type: 'compress_start' }
   | { type: 'compress_done'; success: boolean; error?: string | null }
@@ -252,6 +279,7 @@ export type ChatMessage =
       content: string;
       /** 本轮图片附件（历史消息从 meta.attachments 恢复） */
       attachments?: MessageAttachment[];
+      deliveryFileNames?: string[];
       /** 消息来源（历史消息从 meta 恢复；统一时间线据此显示徽章） */
       origin?: MessageOrigin | null;
       /** 落盘时间（历史消息；实时消息可能没有） */
@@ -264,6 +292,7 @@ export type ChatMessage =
       thought: string;
       content: string;
       error?: string;
+      deliveryAttachments?: DeliveryAttachment[];
       tokenUsage?: TokenUsage;
       origin?: MessageOrigin | null;
       time?: string;

@@ -8,7 +8,7 @@ export interface Contact {
   profile: string;
 }
 
-/** 渠道主人条目：只有 id 与昵称，没有画像（画像归灵魂模块） */
+/** 渠道主人绑定 */
 export interface OwnerContact {
   /** 规范 id，带渠道前缀，如 feishu:ou_xxx / qq:xxx */
   id: string;

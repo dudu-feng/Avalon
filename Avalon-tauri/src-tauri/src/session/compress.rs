@@ -5,7 +5,7 @@
 // - 丢弃 time / token_usage / model / success / arguments 等元数据；
 // - 工具结果使用比正常上下文更宽的预览预算，提高摘要质量。
 
-use crate::session::context::render_user_content;
+use crate::session::context::{desktop_delivery_summary, render_user_content};
 use crate::session::Message;
 
 /// 压缩转录里单个工具结果的字符上限（比正常上下文更宽）
@@ -56,6 +56,13 @@ pub fn build_transcript(messages: &[Message]) -> String {
                 let content = content.trim();
                 if !content.is_empty() {
                     blocks.push(format!("[#{seq} · assistant · {}]\n{content}", short_time(time)));
+                }
+                if let Some(summary) = desktop_delivery_summary(origin.as_ref(), "desktop_delivery")
+                {
+                    blocks.push(format!(
+                        "[#{seq} · assistant · {}]\n{summary}",
+                        short_time(time)
+                    ));
                 }
                 if origin.as_ref().is_some_and(crate::session::MessageOrigin::is_stopped) {
                     blocks.push(format!("[#{seq} · assistant · {}]\n[本轮已停止]", short_time(time)));

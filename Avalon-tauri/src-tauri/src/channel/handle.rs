@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 
 use super::feishu::api::{error_hint, FeishuApi, Target};
-use super::qq::official::proto::{ChatType, Target as QqTarget};
+use super::qq::official::proto::Target as QqTarget;
 use super::qq::official::QqApi;
 
 /// 飞书限流窗口长度
@@ -142,6 +142,38 @@ impl FeishuHandle {
         self.check_rate()?;
         self.send_with_fallback(&api, SendKind::To(target), text)
             .await
+    }
+
+    /// 校验引用消息所在会话，避免回复端点忽略指定目标。
+    pub(crate) async fn validate_reply_target(
+        &self,
+        target: &Target,
+        message_id: &str,
+    ) -> Result<()> {
+        self.api_snapshot()?
+            .validate_reply_target(target, message_id)
+            .await
+    }
+
+    pub(crate) async fn send_attachment(
+        &self,
+        target: &Target,
+        quote: Option<&str>,
+        run_id: &str,
+        file: &crate::file::DesktopAttachment,
+        bytes: Vec<u8>,
+    ) -> Result<super::delivery::Outcome> {
+        let api = self.api_snapshot()?;
+        self.check_rate()?;
+        let outcome = api
+            .send_to_attachment(target, quote, run_id, file, bytes)
+            .await;
+        if outcome == super::delivery::Outcome::Sent {
+            self.note_success();
+        } else {
+            self.note_error(format!("飞书附件发送结果：{outcome:?}；失败时检查 im:resource 权限，结果未确认时勿自动重发"));
+        }
+        Ok(outcome)
     }
 
     /// 回复某条消息。群聊引用触发消息走这个端点，会话 id 由消息 id 反推
@@ -357,14 +389,33 @@ impl QqHandle {
         }
     }
 
-    /// 给主人发一条主动 C2C 消息。收件人来自通讯录，工具层不暴露任意用户 id
-    pub async fn send_to_owner(&self, open_id: &str, text: &str) -> Result<String> {
-        let open_id = open_id.trim();
-        if open_id.is_empty() {
-            bail!("QQ 主人 openid 为空（通讯录尚未记录主人）");
+    pub(crate) async fn send_attachment(
+        &self,
+        target: &QqTarget,
+        file: &crate::file::DesktopAttachment,
+        bytes: Vec<u8>,
+        quote: Option<&str>,
+    ) -> Result<super::delivery::Outcome> {
+        use super::delivery::Outcome;
+        use super::qq::official::api::AttachmentError;
+        let api = self.api.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(api) = api else {
+            bail!("QQ 渠道未运行，请先在托盘或设置页启动渠道");
+        };
+        self.check_rate()?;
+        match api.send_attachment(target, file, bytes, quote).await {
+            Ok(_) => {
+                self.note_success();
+                Ok(Outcome::Sent)
+            }
+            Err(error) => {
+                self.note_error(error.to_string());
+                Ok(match error {
+                    AttachmentError::Failed(_) => Outcome::Failed,
+                    AttachmentError::Unknown => Outcome::Unknown,
+                })
+            }
         }
-        self.send_to(&QqTarget::new(ChatType::C2c, open_id), text, None)
-            .await
     }
 
     fn note_success(&self) {
@@ -445,6 +496,7 @@ impl Drop for QqHandleGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::qq::official::proto::ChatType;
 
     #[test]
     fn 限流放行窗口内的前若干条() {
@@ -500,9 +552,13 @@ mod tests {
     #[test]
     fn qq句柄离线时给出渠道未运行() {
         let h = QqHandle::new();
-        let err = tauri::async_runtime::block_on(h.send_to_owner("U1", "hi"))
-            .unwrap_err()
-            .to_string();
+        let err = tauri::async_runtime::block_on(h.send_to(
+            &QqTarget::new(ChatType::C2c, "U1"),
+            "hi",
+            None,
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("未运行"));
         assert!(!h.is_online());
     }

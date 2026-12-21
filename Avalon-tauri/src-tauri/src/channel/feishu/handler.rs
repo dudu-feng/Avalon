@@ -11,19 +11,20 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::api::FeishuApi;
+use super::api::{valid_message_id, FeishuApi};
 use super::reaction::{ReactionGate, ReactionTracker};
 use super::stream;
 use crate::channel::common::{sanitize_channel, Dedup, PendingImages, SlotRegistry, MAX_WAITING};
 use crate::channel::contact::ContactStore;
+use crate::channel::delivery::{self, Outcome, Target};
 use crate::config::{FeishuConfig, FeishuSessionMode};
-use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
+use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, RunOutcome, UserInput};
+use crate::file::{DesktopDelivery, FileSource, SaveRequest};
 use crate::session::MessageOrigin;
-use crate::file::{FileSource, SaveRequest};
 use crate::vision::ChatAttachment;
 
 /// 已处理 event_id 的保留时长
@@ -41,7 +42,8 @@ const UNIFIED_CHANNEL: &str = "feishu_unified";
 struct IncomingMessage {
     message_id: String,
     chat_id: String,
-    chat_type: String,
+    /// 缺失时旧的普通消息路由仍按私聊处理，但不能用来授权附件。
+    chat_type: Option<String>,
     sender_open_id: String,
     message_type: String,
     /// 已剥离 @ 占位符的正文
@@ -53,7 +55,21 @@ struct IncomingMessage {
 
 impl IncomingMessage {
     fn is_group(&self) -> bool {
-        self.chat_type != "p2p"
+        self.chat_type.as_deref().unwrap_or("p2p") != "p2p"
+    }
+
+    fn can_reply_attachments(&self, enabled: bool) -> bool {
+        enabled
+            && self.chat_type.as_deref() == Some("p2p")
+            && !self.chat_id.is_empty()
+            && valid_message_id(&self.message_id)
+    }
+
+    fn attachment_target(&self, enabled: bool) -> Option<Target> {
+        self.can_reply_attachments(enabled).then(|| Target::Feishu {
+            chat_id: self.chat_id.clone(),
+            message_id: self.message_id.clone(),
+        })
     }
 
     /// 会话 key，直接决定 data/memory/session/current/<key>.json
@@ -75,6 +91,13 @@ impl IncomingMessage {
     /// 统一模式下所有人共享会话，但图片不应跨聊天合并：A 私聊发的图
     /// 不该被 B 在群里的一句文字带走
     fn pending_key(&self) -> String {
+        if self.can_reply_attachments(true) {
+            // 用等价于二元组的键隔离私聊与发言人，避免合并其他身份挂起的图片。
+            return format!(
+                "feishu_attachment_p2p:{}:{}{}",
+                self.chat_id.len(), self.chat_id, self.sender_open_id
+            );
+        }
         sanitize_channel(&format!("feishu_chat_{}", self.chat_id))
     }
 
@@ -135,7 +158,7 @@ impl MessageHandler {
         }
     }
 
-    /// 首次私聊时把发信人记为主人，供 feishu_notify_owner 使用。
+    /// 首次私聊时把发信人记为主人，供 feishu_send_to 的默认目标使用。
     ///
     /// 必须在准入判定之后调用 —— 放在白名单过滤之前的话，
     /// 组织里任意一个未授权的人私聊一句就能把自己封为主人。
@@ -144,7 +167,7 @@ impl MessageHandler {
     /// `record_owner` 内部是「第一个私聊者生效」，重复调用不会覆盖。
     fn record_owner(&self, msg: &IncomingMessage) {
         // 群里 @ 一下不代表这人是主人，只认私聊
-        if msg.chat_type != "p2p" || msg.sender_open_id.is_empty() {
+        if msg.chat_type.as_deref() != Some("p2p") || msg.sender_open_id.is_empty() {
             return;
         }
         match self
@@ -153,7 +176,7 @@ impl MessageHandler {
         {
             Ok(true) => log::info!(
                 target: "feishu",
-                "已记录飞书主人到通讯录，feishu_notify_owner 将发给该用户"
+                "已记录飞书主人到通讯录，feishu_send_to 未指定目标时将发给该用户"
             ),
             Ok(false) => {}
             Err(e) => log::warn!(target: "feishu", "记录飞书主人失败: {e:#}"),
@@ -193,14 +216,14 @@ impl MessageHandler {
             return Ok(());
         }
 
-        let Some(msg) = self.parse_message(&event) else {
+        let Some(msg) = Self::parse_message(&event, &self.bot_open_id) else {
             return Ok(());
         };
 
         // —— 准入判定 ——
 
         // 群聊里没被 @ 就当没听见，否则群里每句话都会触发一次 ReAct
-        if msg.chat_type != "p2p" && self.config.group_require_mention && !msg.mentioned_bot {
+        if msg.is_group() && self.config.group_require_mention && !msg.mentioned_bot {
             return Ok(());
         }
 
@@ -373,12 +396,13 @@ impl MessageHandler {
         // 幂等：已有 active 会话就复用，没有才新建
         self.engine.init_session()?;
 
+        let attachment_target = msg.attachment_target(self.config.reply_attachments);
         let run = RunContext::new(
             Engine::new_run_id("feishu"),
             msg.origin(),
             ReplyTarget::Feishu {
                 chat_id: msg.chat_id.clone(),
-                message_id: Some(msg.message_id.clone()),
+                message_id: valid_message_id(&msg.message_id).then(|| msg.message_id.clone()),
             },
         );
 
@@ -403,11 +427,18 @@ impl MessageHandler {
 
         // 来源由 origin 结构化承载，正文不再重复拼提示；engine 会在当前轮
         // user 消息上统一渲染 [时间 · 来源 · 场景 · 发言人 · 可信级别] 前缀。
+        let delivery_files = if msg.attachment_target(true).is_some() {
+            // 只有本次接收或同一私聊挂起队列中的已保存图片，不能接受模型给的路径。
+            attachments.iter().map(|image| image.path.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let input = UserInput {
             for_model: &history_text,
             for_history: &history_text,
             meta: Some(msg.origin()),
             attachments,
+            delivery_files,
         };
 
         // on_event 是同步闭包，里面不能 await，所以所有推送都挪到 pump 任务里
@@ -429,33 +460,98 @@ impl MessageHandler {
             card,
             mut renderer,
             sent_any,
+            delivery,
         } = pump.await.context("卡片推送任务异常退出")?;
-
+        let delivery = delivery.filter(|delivery| !delivery.attachments.is_empty());
+        let empty_output = !sent_any && renderer.is_empty() && delivery.is_none();
         if let Err(e) = &run_result {
             log::error!(target: "feishu", "ReAct 执行失败 channel={channel}: {e:#}");
             renderer.push_error(&format!("处理出错：{e}"));
-            // 正文一条都没发出去的话，错误就只躺在折叠面板里没人看得见
+        }
+
+        // 过程卡片先收尾，附件平台请求随后进行，不让卡片一直显示加载中。
+        if let Err(e) = card.finish(&renderer.render()).await {
+            log::warn!(target: "feishu", "过程卡片收尾失败: {e:#}");
+        }
+        if let Some(delivery) = delivery {
+            let Some(target) = attachment_target else {
+                bail!("拒绝向未启用或无有效私聊锚点的飞书消息投递附件");
+            };
+            let completed = matches!(&run_result, Ok(RunOutcome::Completed));
+            self.deliver_attachments(&target, delivery, completed)
+                .await?;
+        }
+
+        if let Err(e) = &run_result {
+            // 正文一条都没发出去的话，错误就只躺在折叠面板里没人看得见。
             if !sent_any {
                 self.api
                     .send_text(&msg.chat_id, &format!("处理出错了：{e}"))
                     .await?;
             }
-        } else if !sent_any && renderer.is_empty() {
+        } else if empty_output {
             self.api
                 .send_text(&msg.chat_id, "（这次没有产出内容）")
                 .await?;
         }
+        run_result.map(|_| ())
+    }
 
-        // 过程卡片收尾：推最终内容 → 关流式 → 折叠。
-        // 纯聊天时卡片压根没建，finish 内部直接返回
-        if let Err(e) = card.finish(&renderer.render()).await {
-            log::warn!(target: "feishu", "过程卡片收尾失败: {e:#}");
+    async fn deliver_attachments(
+        &self,
+        target: &Target,
+        delivery: DesktopDelivery,
+        mut attempt: bool,
+    ) -> Result<()> {
+        let Target::Feishu {
+            chat_id,
+            message_id,
+        } = target
+        else {
+            bail!("附件投递目标不是飞书");
+        };
+        let mut sent = 0;
+        let mut failed = 0;
+        let mut unknown = 0;
+        for attachment in &delivery.attachments {
+            let outcome = if attempt {
+                // 只有 engine 验证已提交附件、目标绑定并领取后，闭包才会取得文件字节。
+                delivery::deliver(
+                    &self.engine,
+                    target,
+                    &attachment.id,
+                    |file, bytes| async move {
+                        self.api.reply_attachment(message_id, &file, bytes).await
+                    },
+                )
+                .await
+            } else {
+                delivery::fail(&self.engine, target, &attachment.id)
+            };
+            match outcome {
+                Outcome::Sent => sent += 1,
+                Outcome::Failed => failed += 1,
+                Outcome::Unknown | Outcome::Pending => {
+                    unknown += 1;
+                    // 无回执不等于失败，不重发，也不继续提交本批尚未发送的附件。
+                    attempt = false;
+                }
+            }
         }
-        Ok(())
+        if failed == 0 && unknown == 0 {
+            return Ok(());
+        }
+        let status =
+            format!("附件投递：已送达 {sent} 个，未送达 {failed} 个，状态未确认 {unknown} 个。");
+        let receipt = self.api.send_text(chat_id, &status).await?;
+        if !valid_message_id(&receipt) {
+            bail!("未收到飞书附件投递提示的发送回执；{status}");
+        }
+        bail!("{status}");
     }
 
     /// 从事件 JSON 中提取消息要素
-    fn parse_message(&self, event: &Value) -> Option<IncomingMessage> {
+    fn parse_message(event: &Value, bot_open_id: &str) -> Option<IncomingMessage> {
         let message = event.pointer("/event/message")?;
 
         // 只处理真人发言，机器人消息会造成自问自答
@@ -477,8 +573,7 @@ impl MessageHandler {
         let chat_type = message
             .get("chat_type")
             .and_then(Value::as_str)
-            .unwrap_or("p2p")
-            .to_string();
+            .map(str::to_owned);
         let message_type = message
             .get("message_type")
             .and_then(Value::as_str)
@@ -521,7 +616,7 @@ impl MessageHandler {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
 
-                if !self.bot_open_id.is_empty() && open_id == self.bot_open_id {
+                if !bot_open_id.is_empty() && open_id == bot_open_id {
                     mentioned_bot = true;
                 }
                 if !key.is_empty() {
@@ -547,6 +642,72 @@ impl MessageHandler {
 mod pending_tests {
     use super::*;
     use crate::channel::common::pending::PENDING_IMAGE_TTL;
+
+    fn incoming(chat_id: &str, chat_type: Option<&str>, message_id: &str) -> IncomingMessage {
+        let mut event = json!({"event": {
+            "sender": { "sender_type": "user" },
+            "message": { "chat_id": chat_id, "message_id": message_id, "message_type": "text" },
+        }});
+        if let Some(chat_type) = chat_type {
+            event["event"]["message"]["chat_type"] = json!(chat_type);
+        }
+        MessageHandler::parse_message(&event, "").unwrap()
+    }
+
+    #[test]
+    fn attachments_require_explicit_private_chat_and_valid_message_id() {
+        let private = incoming("oc_private", Some("p2p"), "om_original");
+        assert!(matches!(
+            private.attachment_target(true),
+            Some(Target::Feishu { .. })
+        ));
+        assert!(private.attachment_target(false).is_none());
+        assert!(incoming("oc_group", Some("group"), "om_original")
+            .attachment_target(true)
+            .is_none());
+        let missing_type = incoming("oc_private", None, "om_original");
+        assert!(!missing_type.is_group(), "保持普通消息的旧路由");
+        assert!(missing_type.origin().chat_type.is_none());
+        assert!(missing_type.attachment_target(true).is_none());
+        for id in [
+            "",
+            "om_",
+            "om_../reply",
+            "om_path?query",
+            "om_ whitespace",
+            "oc_wrong",
+        ] {
+            assert!(
+                incoming("oc_private", Some("p2p"), id)
+                    .attachment_target(true)
+                    .is_none(),
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_delivery_images_are_isolated_by_exact_private_chat() {
+        let private = incoming("oc_a-b", Some("p2p"), "om_image");
+        let key = private.pending_key();
+        assert_eq!(
+            key,
+            incoming("oc_a-b", Some("p2p"), "om_text").pending_key()
+        );
+        assert_ne!(
+            key,
+            incoming("oc_a_b", Some("p2p"), "om_text").pending_key()
+        );
+        assert_ne!(
+            key,
+            incoming("oc_a-b", Some("group"), "om_text").pending_key()
+        );
+        assert_ne!(key, incoming("oc_a-b", None, "om_text").pending_key());
+        assert_ne!(key, incoming("oc_a-b", Some("p2p"), "").pending_key());
+        let mut other_sender = incoming("oc_a-b", Some("p2p"), "om_text");
+        other_sender.sender_open_id = "ou_other".into();
+        assert_ne!(key, other_sender.pending_key());
+    }
 
     #[test]
     fn multiple_images_in_one_channel_ask_once() {

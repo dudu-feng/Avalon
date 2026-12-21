@@ -9,6 +9,7 @@
 
 pub mod common;
 pub mod contact;
+pub(crate) mod delivery;
 pub mod feishu;
 pub mod handle;
 pub mod qq;

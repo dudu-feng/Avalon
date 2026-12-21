@@ -49,6 +49,7 @@ export interface VisionConfig {
 
 /** 飞书渠道配置。app_secret 敏感，可被环境变量 AVALON_FEISHU_APP_SECRET 覆盖 */
 export interface FeishuConfig {
+  reply_attachments: boolean;
   enabled: boolean;
   app_id: string;
   app_secret: string;
@@ -71,6 +72,7 @@ export interface FeishuConfig {
 
 /** QQ 开放平台官方机器人配置，对应 [qq.official] */
 export interface QqOfficialConfig {
+  reply_attachments: boolean;
   app_id: string;
   /** 敏感，可被环境变量 AVALON_QQ_APP_SECRET 覆盖 */
   app_secret: string;

@@ -116,8 +116,15 @@ export async function chat(
   runId: string,
   attachments: ChatAttachmentRef[],
   onEvent: (ev: EngineEvent) => void,
+  deliveryFiles?: string[],
 ): Promise<void> {
   const channel = new Channel<EngineEvent>();
   channel.onmessage = onEvent;
-  await invoke('chat', { userInput, runId, attachments, onEvent: channel });
+  await invoke('chat', {
+    userInput,
+    runId,
+    attachments,
+    onEvent: channel,
+    ...(deliveryFiles?.length ? { deliveryFiles } : {}),
+  });
 }
