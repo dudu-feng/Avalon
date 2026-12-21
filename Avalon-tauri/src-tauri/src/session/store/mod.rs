@@ -185,26 +185,6 @@ impl SessionStore for FileSessionStore {
         self.read_current()
     }
 
-    fn get_context_usage(&self) -> Result<ContextUsage> {
-        let data = self.read_current()?;
-        let cfg = self.config.get();
-        let budget =
-            ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
-        // 优先展示下一次请求的锚点（真实 input + output，与压缩触发同一口径）；
-        // 旧会话没有 stats 时回退到历史最大值，避免升级后进度条恒为 0。
-        let used_tokens = if data.stats.last_input_tokens > 0 {
-            data.stats
-                .last_input_tokens
-                .saturating_add(data.stats.last_output_tokens)
-        } else {
-            max_input_tokens(&data.messages)
-        };
-        Ok(ContextUsage {
-            used_tokens,
-            threshold: budget.trigger_tokens,
-        })
-    }
-
     fn update_current_session(&self, chat_history: &[Message]) -> Result<()> {
         let mut data = self.ensure_active()?;
         data.messages.extend_from_slice(chat_history);
@@ -513,18 +493,6 @@ impl SessionStore for FileSessionStore {
         }
         Ok(())
     }
-}
-
-/// 遍历消息取最大 input_tokens（只有 assistant 消息带 token_usage）
-pub(crate) fn max_input_tokens(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .filter_map(|m| match m {
-            Message::Assistant { token_usage, .. } => Some(token_usage.input_tokens as usize),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 /// 从 chunk 字符串提取块编号："" 或 "merged_1_5" → 数字列表

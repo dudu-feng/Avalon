@@ -151,7 +151,7 @@ export function stop(store: ChatStore) {
   if (store.currentRunId) void stopChat(store.currentRunId);
 }
 
-/** 主动压缩当前会话上下文：调后端压缩，成功后刷新用量（进度圈归零/下降）。
+/** 主动压缩当前会话上下文：写入压缩块后刷新用量，再结束压缩状态。
  *  错误向上抛给调用方（ChatInput 确认框的 handleCompress 兜底 console.error）。 */
 export async function compressNow(store: ChatStore) {
   const st = store.state;
@@ -166,10 +166,9 @@ export async function compressNow(store: ChatStore) {
   }
   setState(store, { compressing: true });
   try {
-    await compressSession();
+    if (await compressSession()) await refreshUsage(store);
   } finally {
     setState(store, { compressing: false });
-    void refreshUsage(store);
   }
 }
 

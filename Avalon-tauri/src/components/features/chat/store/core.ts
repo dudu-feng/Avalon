@@ -19,6 +19,7 @@ export function createStore(): ChatStore {
     initStarted: false,
     initDone: false,
     epoch: 0,
+    usageRequestId: 0,
     idSeq: 0,
     stopRequested: false,
     // subscribe / getSnapshot 在创建时固化为稳定引用：useSyncExternalStore 要求每次渲染

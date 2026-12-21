@@ -70,8 +70,6 @@ pub trait SessionStore: Send + Sync {
     async fn create_session(&self) -> Result<SessionData>;
     /// 读取当前会话完整数据（供前端加载历史消息 / 判断会话状态）
     fn get_current_session(&self) -> Result<SessionData>;
-    /// 当前会话上下文用量（最近真实输入 vs 预算触发线），供前端圆形进度条展示
-    fn get_context_usage(&self) -> Result<ContextUsage>;
     /// 持久化本轮 chat_history（追加到 messages 字段）
     fn update_current_session(&self, chat_history: &[Message]) -> Result<()>;
     /// 记录一次真实请求用量（下一次请求的锚点）

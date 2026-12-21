@@ -1,5 +1,5 @@
 // 圆形进度条原子组件：SVG 双圆环（背景环 + 前景环）+ 中心文字。
-// 通用进度呈现，本次用于「上下文用量」：value = max_input_tokens，max = compress_threshold。
+// 聊天进度圈使用当前上下文用量与自动压缩触发线。
 
 import type { HTMLAttributes, ReactNode } from 'react';
 import styles from './CircleProgress.module.css';

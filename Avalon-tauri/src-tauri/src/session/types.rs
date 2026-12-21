@@ -1157,10 +1157,11 @@ pub enum Message {
 /// 当前会话上下文用量（get_context_usage 命令返回）
 #[derive(Debug, Clone, Serialize)]
 pub struct ContextUsage {
-    /// 下一次请求的输入锚点（最近真实 input + output）；旧会话回退到历史最大值
+    /// 最近有效请求的 input + output；无有效锚点时估算当前上下文。
     pub used_tokens: usize,
-    /// 当前预算触发线（input_budget × compress_trigger_ratio，受旧绝对阈值约束）
+    /// 当前预算触发线（input_budget × compress_trigger_ratio，受旧绝对阈值约束）。
     pub threshold: usize,
+    pub estimated: bool,
 }
 
 #[cfg(test)]

@@ -376,6 +376,108 @@ async fn request_preflight_compresses_only_history_and_rebuilds_the_tool_tail_on
 }
 
 #[tokio::test]
+async fn context_usage_estimates_after_compression_until_new_model_usage_arrives() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.session_memory.preserve_recent_rounds = 1;
+    });
+    let mut cfg = fixture.config.get();
+    let model = cfg.models[0].modelname.clone();
+    let old_usage = TokenUsage {
+        input_tokens: 12_000,
+        output_tokens: 100,
+        ..Default::default()
+    };
+    let tools = FixtureTools::default();
+    fixture
+        .session
+        .update_current_session(&[
+            history::user_entry(&"old history ".repeat(2_000), None, ""),
+            history::user_entry("recent question", None, ""),
+            Message::Assistant {
+                time: String::new(),
+                content: "recent answer".into(),
+                reasoning_content: None,
+                tool_calls: None,
+                token_usage: old_usage.clone(),
+                model: model.clone(),
+                origin: None,
+            },
+        ])
+        .unwrap();
+    fixture
+        .session
+        .record_request_usage(&model, &old_usage)
+        .unwrap();
+
+    let before = context_usage(&fixture.on_disk(), &cfg, &fixture.prompt, &tools).unwrap();
+    assert!(!before.estimated);
+    assert_eq!(before.used_tokens, 12_100);
+
+    let mock_provider = async {
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(request["stream"], false);
+        let summary = json!({"choices": [{"message": {"content":
+            json!({"title": "Earlier history", "summary": ["Old conversation summary"]}).to_string()
+        }}]});
+        respond(stream, "200 OK", "application/json", &summary.to_string()).await;
+    };
+    let (compressed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(fixture.session.compress_session(), mock_provider)
+    })
+    .await
+    .unwrap();
+    assert!(compressed.unwrap());
+    let disk = fixture.on_disk();
+    assert_eq!(disk.compress_round, 1);
+    assert!(
+        matches!(&disk.messages[1], Message::Assistant { token_usage, .. }
+        if token_usage.input_tokens == old_usage.input_tokens)
+    );
+
+    let after = context_usage(&disk, &cfg, &fixture.prompt, &tools).unwrap();
+    assert!(after.estimated);
+    assert_eq!(after.threshold, before.threshold);
+    assert!(after.used_tokens < before.used_tokens);
+    let mut baseline = vec![json!({"role": "system", "content":
+        request_system_prompt(&fixture.prompt, cfg.vision.enabled).unwrap()
+    })];
+    let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
+    let memory = render_memory_block_with_budget(
+        &disk,
+        cfg.session_memory.context_chunks,
+        budget.memory_tokens,
+    );
+    assert!(memory.contains("Old conversation summary"));
+    baseline.push(json!({"role": "system", "content": memory}));
+    baseline.extend(build_history_messages(&disk));
+    assert_eq!(
+        after.used_tokens,
+        estimate_messages_tokens(&baseline)
+            + estimate_tools_tokens(&tools.get_tools_schema(&ToolContext::owner_desktop()))
+    );
+
+    let new_usage = TokenUsage {
+        input_tokens: 2_000,
+        output_tokens: 80,
+        ..Default::default()
+    };
+    fixture
+        .session
+        .record_request_usage(&model, &new_usage)
+        .unwrap();
+    let disk = fixture.on_disk();
+    let measured = context_usage(&disk, &cfg, &fixture.prompt, &tools).unwrap();
+    assert!(!measured.estimated);
+    assert_eq!(measured.used_tokens, 2_080);
+
+    cfg.models[0].modelname = "different-model".into();
+    let switched = context_usage(&disk, &cfg, &fixture.prompt, &tools).unwrap();
+    assert!(switched.estimated);
+    assert_eq!(switched.used_tokens, after.used_tokens);
+}
+
+#[tokio::test]
 async fn reused_provider_call_ids_keep_separate_tool_artifacts() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::new(&provider);

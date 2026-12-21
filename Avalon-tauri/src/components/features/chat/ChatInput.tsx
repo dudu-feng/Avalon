@@ -376,7 +376,7 @@ function ChatInputImpl({
             )}
             {contextUsage && (
               <Tooltip
-                label={`上下文 ${contextUsage.used_tokens} / ${contextUsage.threshold} tokens · 点击压缩`}
+                label={`${contextUsage.estimated ? '上下文估算' : '上下文'} ${contextUsage.used_tokens} / ${contextUsage.threshold} tokens · 点击压缩`}
               >
                 <button
                   type="button"

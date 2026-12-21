@@ -71,10 +71,12 @@ export async function refreshSessions(store: ChatStore) {
   }
 }
 
-/** 拉取当前会话上下文用量（挂载 + 每轮对话落库后刷新） */
+/** 拉取当前会话上下文用量，避免较早的查询覆盖压缩后的值。 */
 export async function refreshUsage(store: ChatStore) {
+  const requestId = ++store.usageRequestId;
   try {
-    setState(store, { contextUsage: await getContextUsage() });
+    const contextUsage = await getContextUsage();
+    if (requestId === store.usageRequestId) setState(store, { contextUsage });
   } catch (e) {
     console.error('get_context_usage 失败:', e);
   }

@@ -203,6 +203,7 @@ export interface SessionMeta {
 export interface ContextUsage {
   used_tokens: number;
   threshold: number;
+  estimated: boolean;
 }
 
 /** chat 命令经 Channel 推送的事件（判别联合，按 type 分发） */

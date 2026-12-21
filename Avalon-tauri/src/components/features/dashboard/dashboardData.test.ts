@@ -137,7 +137,7 @@ describe("computeDashboard", () => {
         row({ date: "1999-01-01", model: "old", total_tokens: 99999, requests: 999 }),
       ],
       sessions: [],
-      contextUsage: { used_tokens: 50, threshold: 200 },
+      contextUsage: { used_tokens: 50, threshold: 200, estimated: true },
       config: null,
       tasks: [],
       rangeDays: 7,

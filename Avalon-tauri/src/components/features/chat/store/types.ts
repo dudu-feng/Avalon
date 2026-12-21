@@ -96,6 +96,8 @@ export interface ChatStore {
   initDone: boolean;
   /** 「历史代次」：整体替换 messages 的动作推进它，用于作废在飞的 init 写入 */
   epoch: number;
+  /** 上下文用量刷新序号，旧请求晚返回时不覆盖当前值。 */
+  usageRequestId: number;
   /** msg-* 计数器（桶内自增，不再是组件 useRef —— 卸载重挂不再从 1 重来） */
   idSeq: number;
   /** 本轮是否已请求停止，用于收尾时重拉后端保存的部分回复及工具结果。 */

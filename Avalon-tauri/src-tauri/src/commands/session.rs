@@ -28,10 +28,14 @@ pub fn get_current_session(engine: State<'_, Arc<Engine>>) -> Result<SessionData
     engine.get_current_session().map_err(|e| e.to_string())
 }
 
-/// 读取当前会话上下文用量（最大输入 token vs 压缩阈值，供前端圆形进度条展示）
+/// 读取最近有效请求的用量；缺失时返回当前上下文估算。
 #[tauri::command]
-pub fn get_context_usage(engine: State<'_, Arc<Engine>>) -> Result<ContextUsage, String> {
-    engine.get_context_usage().map_err(|e| e.to_string())
+pub async fn get_context_usage(engine: State<'_, Arc<Engine>>) -> Result<ContextUsage, String> {
+    let engine = engine.inner().clone();
+    tokio::task::spawn_blocking(move || engine.get_context_usage())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// 归档当前会话（压缩 + 移入 history）

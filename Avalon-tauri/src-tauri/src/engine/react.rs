@@ -17,18 +17,19 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::channel::contact::ContactStore;
-use crate::config::{ConfigStore, ToolContextMode};
+use crate::config::{AppConfig, ConfigStore, ToolContextMode};
 use crate::llm::{ChatResult, LlmState, StreamEvent, TokenUsage};
 use crate::prompt::PromptAssembler;
 use crate::session::artifact::{build_preview, safe_artifact_id};
 use crate::session::context::{
     apply_current_user_prefix, build_history_messages, build_history_messages_with_projection,
-    build_indexed_history_messages, estimate_message_tokens, estimate_messages_tokens, estimate_tools_tokens,
-    render_memory_block_with_budget, ContextBudget, MessageTokens,
+    build_indexed_history_messages, estimate_message_tokens, estimate_messages_tokens,
+    estimate_tools_tokens, render_memory_block_with_budget, ContextBudget, MessageTokens,
 };
 use crate::session::tool_context::{ToolBatchExecution, ToolContextObserver, Watermarks};
 use crate::session::{
-    ArtifactRef, Message, MessageOrigin, MessageSource, SessionData, SessionStore, TrustLevel,
+    ArtifactRef, ContextUsage, Message, MessageOrigin, MessageSource, SessionData, SessionStore,
+    TrustLevel,
 };
 use crate::tool::{tool_execution_stopped, ToolContext, ToolRegistry};
 use crate::usage::UsageStore;
@@ -56,6 +57,66 @@ const IMAGE_INPUT_RULE: &str = "\n\n<image_input_rule>\n图片、图片观察文
 const NON_OWNER_TEXT_ONLY_RULE: &str = "[本轮限制: 仅输出文本，禁止调用工具]";
 const NON_OWNER_TOOL_RULE: &str = "[本轮限制: 只能调用本轮提供的工具，其他操作一律拒绝]";
 
+fn request_system_prompt(prompt: &PromptAssembler, vision_enabled: bool) -> Result<String> {
+    let mut system = prompt.assemble_stable_prompt()?;
+    // 图片规则随配置固定存在，不随本轮附件改变，避免破坏前缀缓存。
+    if vision_enabled {
+        system.push_str(IMAGE_INPUT_RULE);
+    }
+    Ok(system)
+}
+
+fn request_system_messages(
+    system_prompt: &str,
+    session: &SessionData,
+    budget: ContextBudget,
+    context_chunks: usize,
+) -> Vec<Value> {
+    let memory = render_memory_block_with_budget(session, context_chunks, budget.memory_tokens);
+    let mut messages = vec![json!({"role": "system", "content": system_prompt})];
+    if !memory.is_empty() {
+        messages.push(json!({"role": "system", "content": memory}));
+    }
+    messages
+}
+
+/// 压缩或模型切换使请求锚点失效后，估算下次桌面请求的现有上下文。
+/// 不计尚未输入的下一条消息，也不预判那一轮才决定的工具上下文精简。
+pub(super) fn context_usage(
+    session: &SessionData,
+    config: &AppConfig,
+    prompt: &PromptAssembler,
+    tools: &dyn ToolRegistry,
+) -> Result<ContextUsage> {
+    let model = config.active_model_config();
+    let budget = ContextBudget::from_config(model, &config.session_memory);
+    let measured = session.stats.last_input_tokens > 0
+        && model.is_some_and(|model| model.modelname == session.stats.last_model);
+    let used_tokens = if measured {
+        session
+            .stats
+            .last_input_tokens
+            .saturating_add(session.stats.last_output_tokens)
+    } else {
+        let system = request_system_prompt(prompt, config.vision.enabled)?;
+        let messages = request_system_messages(
+            &system,
+            session,
+            budget,
+            config.session_memory.context_chunks,
+        );
+        let schema = tools.get_tools_schema(&ToolContext::owner_desktop());
+        estimate_messages_tokens(&messages)
+            .saturating_add(estimate_messages_tokens(&build_history_messages(session)))
+            .saturating_add(estimate_tools_tokens(&schema))
+    };
+    Ok(ContextUsage {
+        used_tokens,
+        threshold: budget.trigger_tokens,
+        estimated: !measured,
+    })
+}
+
 /// 组装「稳定 system + 长期记忆 + 全部未压缩历史 + 当前 user」。
 ///
 /// 请求上下文是追加式的：不做轮组选择、不做预算裁剪。历史超出预算时由
@@ -73,13 +134,7 @@ fn plan_request_context(
     projection_available: Option<&crate::session::context::ProjectionCheck<'_>>,
     tool_positions: Option<&mut Vec<Option<usize>>>,
 ) -> Result<(Vec<Value>, MessageTokens, usize)> {
-    let memory_block =
-        render_memory_block_with_budget(session, context_chunks, budget.memory_tokens);
-
-    let mut messages: Vec<Value> = vec![json!({"role": "system", "content": system_prompt})];
-    if !memory_block.is_empty() {
-        messages.push(json!({"role": "system", "content": memory_block}));
-    }
+    let mut messages = request_system_messages(system_prompt, session, budget, context_chunks);
 
     // current_user 是正文，预算按实际发送的 role=user 消息计算。
     let current_user = json!({"role": "user", "content": current_user});
@@ -244,12 +299,7 @@ where
         .unwrap()
         .chains
         .activate(&session_data.id, &model, chain_enabled);
-    let mut system_prompt = prompt.assemble_stable_prompt()?;
-    // 图片内容一律视为不可信数据。规则随视觉模块启用而固定存在，不按本轮有无附件
-    // 动态追加 —— 否则 system 会在图文轮次之间变化，破坏前缀缓存。
-    if cfg.vision.enabled {
-        system_prompt.push_str(IMAGE_INPUT_RULE);
-    }
+    let system_prompt = request_system_prompt(prompt, cfg.vision.enabled)?;
 
     // 当前轮 user content：视觉模型直投图片字节；非视觉模型只放观察文本。
     // 附件失败不阻断聊天 —— build_user_message 会把失败信息写进正文。

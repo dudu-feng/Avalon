@@ -28,7 +28,7 @@ export function RunStatusCard({ status }: RunStatusCardProps) {
           label={formatPercent(contextRatio, 0)}
         />
         <div className={styles.contextText}>
-          <p className={styles.contextLabel}>上下文占用</p>
+          <p className={styles.contextLabel}>{contextUsage?.estimated ? '上下文占用（估算）' : '上下文占用'}</p>
           <p className={styles.contextValue}>
             {contextUsage
               ? `${formatFull(contextUsage.used_tokens)} / ${formatFull(contextUsage.threshold)} token`

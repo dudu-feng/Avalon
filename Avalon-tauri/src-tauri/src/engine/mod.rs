@@ -405,7 +405,7 @@ impl Engine {
             // busy 未变时 set_busy 不会刷新，这里补一次，让 active_runs 立即反映收尾
             heart.refresh_vitals();
 
-            // 复用会话层现成的用量结果，不再额外读盘
+            // 发布当前会话用量，供状态面板展示。
             if let Ok(usage) = self.get_context_usage() {
                 if let Ok(value) = serde_json::to_value(usage) {
                     heart.push_state("session", value);
@@ -586,7 +586,8 @@ impl Engine {
 
     /// 读取当前会话上下文用量（供前端圆形进度条展示）
     pub fn get_context_usage(&self) -> Result<ContextUsage> {
-        self.session.get_context_usage()
+        let session = self.session.get_current_session()?;
+        react::context_usage(&session, &self.config.get(), &self.prompt, self.tools.as_ref())
     }
 
     /// 归档当前会话（压缩 + 移入 history）
