@@ -9,7 +9,7 @@ pub(crate) fn import_reply_image_def(sb: &Sandbox) -> ToolDef {
     ToolDef {
         name: "import_reply_image",
         description: format!(
-            "主人明确要求回传工作区已有图片时，用 file_path 登记 PNG 或 JPEG（每份最多 10 MiB）。返回本轮 artifact_id，再调用 attach_file 发送到当前飞书私聊。当前允许的工作区：{}",
+            "主人要求在当前对话发送工作区已有图片时，用 file_path 登记 PNG 或 JPEG（每份最多 10 MiB）。返回本轮 artifact_id，再调用 attach_file 将图片附到当前回复；桌面显示可点击的预览图，飞书发送原生图片。当前允许的工作区：{}",
             sb.roots_hint()
         ),
         parameters: json!({"type":"object", "additionalProperties":false, "properties": {

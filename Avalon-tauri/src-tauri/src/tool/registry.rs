@@ -208,7 +208,10 @@ impl ToolSet {
     fn defs(&self, ctx: &ToolContext) -> Vec<ToolDef> {
         let sandbox = self.sandbox();
         let mut defs = tool_defs(&sandbox);
-        if ctx.is_owner && ctx.channel == "feishu" && ctx.desktop_delivery.is_some() {
+        if ctx.is_owner
+            && matches!(ctx.channel.as_str(), "desktop" | "feishu")
+            && ctx.desktop_delivery.is_some()
+        {
             defs.push(super::schema::import_reply_image_def(&sandbox));
         }
         if ctx.desktop_delivery_allowed()
@@ -533,8 +536,10 @@ impl ToolRegistry for ToolSet {
             let delivery = ctx
                 .desktop_delivery
                 .clone()
-                .filter(|_| ctx.is_owner && ctx.channel == "feishu")
-                .ok_or_else(|| "仅已启用附件回复的飞书主人私聊可导入图片".to_string())?;
+                .filter(|_| ctx.is_owner && matches!(ctx.channel.as_str(), "desktop" | "feishu"))
+                .ok_or_else(|| {
+                    "当前会话未启用图片导入，请在桌面或已启用附件的飞书对话中使用".to_string()
+                })?;
             let requested = args
                 .get("file_path")
                 .and_then(Value::as_str)

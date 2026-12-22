@@ -224,15 +224,20 @@ fn assert_batch(messages: &[Message], expected: &[(&str, ToolExecutionStatus)]) 
 
 #[tokio::test]
 async fn desktop_delivery_commits_and_survives_compression() {
-    file_delivery_commits_and_survives_compression(false).await;
+    file_delivery_commits_and_survives_compression(false, false).await;
 }
 
 #[tokio::test]
 async fn feishu_delivery_commits_original_private_anchor() {
-    file_delivery_commits_and_survives_compression(true).await;
+    file_delivery_commits_and_survives_compression(true, true).await;
 }
 
-async fn file_delivery_commits_and_survives_compression(feishu: bool) {
+#[tokio::test]
+async fn desktop_workspace_image_commits_and_survives_compression() {
+    file_delivery_commits_and_survives_compression(false, true).await;
+}
+
+async fn file_delivery_commits_and_survives_compression(feishu: bool, image: bool) {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::with_config(&provider, |cfg| {
         cfg.session_memory.preserve_recent_rounds = 0;
@@ -260,7 +265,7 @@ async fn file_delivery_commits_and_survives_compression(feishu: bool) {
     } else {
         RunContext::desktop("desktop-fixture")
     };
-    let (filename, expected_bytes, tool, args) = if feishu {
+    let (filename, expected_bytes, tool, args) = if image {
         let workspace = fixture.config.get().workspace_path();
         std::fs::create_dir_all(&workspace).unwrap();
         let filename = "原件.jpg";
@@ -284,7 +289,7 @@ async fn file_delivery_commits_and_survives_compression(feishu: bool) {
         )
     };
     let tools = crate::tool::registry::ToolSet::new().with_config(fixture.config.clone());
-    if feishu {
+    if image {
         let mut tool_context = ToolContext::from_origin(&resolve_origin(
             Some(context.origin.clone()),
             &fixture.contacts,
@@ -315,7 +320,7 @@ async fn file_delivery_commits_and_survives_compression(feishu: bool) {
         }
     };
     let run = run_loop(
-        UserInput::plain(if feishu {
+        UserInput::plain(if image {
             "请把工作区的原件.jpg 作为附件回复"
         } else {
             "生成一份 CSV 并作为附件回复"
@@ -339,12 +344,9 @@ async fn file_delivery_commits_and_survives_compression(feishu: bool) {
         assert!(schema
             .iter()
             .any(|tool| tool["function"]["name"] == "attach_file"));
-        assert_eq!(
-            schema
-                .iter()
-                .any(|tool| tool["function"]["name"] == "import_reply_image"),
-            feishu
-        );
+        assert!(schema
+            .iter()
+            .any(|tool| tool["function"]["name"] == "import_reply_image"));
         respond_sse(
             stream,
             json!({"tool_calls": [sse_tool_call(0, "prepare", tool, args.clone())]}),
@@ -410,8 +412,9 @@ async fn file_delivery_commits_and_survives_compression(feishu: bool) {
     assert_eq!(delivered.metadata.attachments.len(), 1);
     let entry = &delivered.metadata.attachments[0];
     assert_eq!(entry.name, filename);
-    if feishu {
+    if image {
         assert_eq!(entry.mime, "image/jpeg");
+        assert_eq!(entry.kind, crate::file::DesktopAttachmentKind::Image);
     }
     let (session_id, relative) = crate::file::delivery_locator(&entry.id).unwrap();
     assert_eq!(disk.id, session_id);
