@@ -18,7 +18,7 @@ pub async fn chat(
     run_id: Option<String>,
     engine: State<'_, Arc<Engine>>,
     on_event: Channel<EngineEvent>,
-) -> Result<(), String> {
+) -> Result<Option<EngineEvent>, String> {
     let run = match run_id {
         Some(id) if !id.trim().is_empty() => RunContext::desktop(id),
         _ => RunContext::desktop(Engine::new_run_id("desktop")),
@@ -38,13 +38,24 @@ pub async fn chat(
         attachments,
         delivery_files,
     };
+    // Channel 与命令结果可乱序。把已提交的附件终态随命令返回，前端按轮次只消费一次。
+    let mut committed = None;
     engine
-        .run_with_input(input, run, move |ev| {
+        .run_with_input(input, run, |ev| {
+            if matches!(
+                &ev,
+                EngineEvent::Done {
+                    delivery: Some(_),
+                    ..
+                }
+            ) {
+                committed = Some(ev.clone());
+            }
             let _ = on_event.send(ev);
         })
         .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(committed)
 }
 
 /// 停止指定运行，已经启动的工具执行完再收尾。

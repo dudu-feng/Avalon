@@ -311,6 +311,45 @@ impl ToolSet {
         output.map_err(|e| format!("灵魂条目更新失败: {e}"))
     }
 
+    async fn send_channel(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: &Value,
+    ) -> super::channel_send::SendResult {
+        check_tool_permission(self.config.as_ref(), ctx, name)?;
+        // 旧版通知只保留内容，始终发给通讯录主人。
+        let legacy;
+        let args = match name {
+            "feishu_notify_owner" | "qq_notify_owner" => {
+                let mut content = args.as_object().cloned().unwrap_or_default();
+                content.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "text" | "content" | "message" | "msg" | "attachments"
+                    )
+                });
+                legacy = Value::Object(content);
+                &legacy
+            }
+            "feishu_send_attachment_to_owner" => {
+                legacy = json!({"attachments":[args]});
+                &legacy
+            }
+            _ => args,
+        };
+        if name.starts_with("feishu_") {
+            let handle = self
+                .feishu
+                .as_ref()
+                .ok_or_else(|| "飞书工具未配置".to_owned())?;
+            feishu_tools::send_to(args, handle, self.contacts.as_deref(), ctx, self.sandbox()).await
+        } else {
+            let handle = self.qq.as_ref().ok_or_else(|| "QQ 工具未配置".to_owned())?;
+            qq_tools::send_to(args, handle, self.contacts.as_deref(), ctx, self.sandbox()).await
+        }
+    }
+
     async fn invoke_scheduled_file_read(
         &self,
         ctx: &ToolContext,
@@ -375,6 +414,17 @@ fn sandbox_from_config(config: Option<&ConfigStore>) -> Sandbox {
     })
 }
 
+fn is_channel_send(name: &str) -> bool {
+    matches!(
+        name,
+        "feishu_send_to"
+            | "qq_send_to"
+            | "feishu_notify_owner"
+            | "qq_notify_owner"
+            | "feishu_send_attachment_to_owner"
+    )
+}
+
 fn check_tool_permission(
     config: Option<&ConfigStore>,
     ctx: &ToolContext,
@@ -433,6 +483,21 @@ impl ToolRegistry for ToolSet {
         cancel: &tokio::sync::watch::Receiver<bool>,
         tracker: Option<&RawResultBytes>,
     ) -> Option<TimedToolResult> {
+        if is_channel_send(name) {
+            if tool_execution_stopped(cancel) {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let result = self.send_channel(ctx, name, args).await;
+            let delivery_failure = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.delivery_failure);
+            return Some(TimedToolResult {
+                delivery_failure,
+                ..TimedToolResult::new(result.map_err(|error| error.message), started, tracker)
+            });
+        }
         if name == "read_file" {
             self.invoke_scheduled_file_read(ctx, args, cancel, tracker, false)
                 .await
@@ -478,60 +543,13 @@ impl ToolRegistry for ToolSet {
         name: &str,
         args: &Value,
     ) -> Result<String, String> {
-        check_tool_permission(self.config.as_ref(), ctx, name)?;
-        if matches!(
-            name,
-            "feishu_send_to"
-                | "qq_send_to"
-                | "feishu_notify_owner"
-                | "qq_notify_owner"
-                | "feishu_send_attachment_to_owner"
-        ) {
-            // 旧工具只兼容已保存的调用；新的 schema 仅提供两个 send_to。
-            let mut args = args.clone();
-            if matches!(
-                name,
-                "feishu_notify_owner" | "qq_notify_owner" | "feishu_send_attachment_to_owner"
-            ) {
-                if let Some(object) = args.as_object_mut() {
-                    object.remove("chat_id");
-                    object.remove("open_id");
-                    object.remove("chat_type");
-                }
-            }
-            if name == "feishu_send_attachment_to_owner" {
-                args = json!({"attachments":[args]});
-            }
-            return Ok(if name.starts_with("feishu_") {
-                match &self.feishu {
-                    Some(handle) => {
-                        feishu_tools::send_to(
-                            &args,
-                            handle,
-                            self.contacts.as_deref(),
-                            ctx,
-                            self.sandbox(),
-                        )
-                        .await
-                    }
-                    None => "飞书工具未配置".to_owned(),
-                }
-            } else {
-                match &self.qq {
-                    Some(handle) => {
-                        qq_tools::send_to(
-                            &args,
-                            handle,
-                            self.contacts.as_deref(),
-                            ctx,
-                            self.sandbox(),
-                        )
-                        .await
-                    }
-                    None => "QQ 工具未配置".to_owned(),
-                }
-            });
+        if is_channel_send(name) {
+            return self
+                .send_channel(ctx, name, args)
+                .await
+                .map_err(|error| error.message);
         }
+        check_tool_permission(self.config.as_ref(), ctx, name)?;
         if name == "import_reply_image" {
             let delivery = ctx
                 .desktop_delivery
@@ -1191,7 +1209,7 @@ mod tests {
             let out = set
                 .invoke_tool_result(&ctx, tool, &json!({"text":"hi"}))
                 .await
-                .unwrap();
+                .unwrap_err();
             assert!(out.contains("未运行"), "{tool}: {out}");
             assert!(!out.contains("确认主人"));
         }

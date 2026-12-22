@@ -117,14 +117,15 @@ export async function chat(
   attachments: ChatAttachmentRef[],
   onEvent: (ev: EngineEvent) => void,
   deliveryFiles?: string[],
-): Promise<void> {
+): Promise<Extract<EngineEvent, { type: 'done' }> | void> {
   const channel = new Channel<EngineEvent>();
   channel.onmessage = onEvent;
-  await invoke('chat', {
+  const committed = await invoke<Extract<EngineEvent, { type: 'done' }> | null>('chat', {
     userInput,
     runId,
     attachments,
     onEvent: channel,
     ...(deliveryFiles?.length ? { deliveryFiles } : {}),
   });
+  return committed ?? undefined;
 }

@@ -212,10 +212,9 @@ impl FeishuHandle {
                 Ok(id)
             }
             Err(card_err) => {
-                // 网络层错误（超时、DNS、连接被拒）没有业务码，再走一次纯文本只会
-                // 把 30 秒超时翻倍；只有飞书明确返回了业务错误才值得换消息类型重试
+                // 只有平台明确拒绝卡片才可降级。回执丢失时，原消息可能已经送达。
                 let raw = format!("{card_err:#}");
-                if !raw.contains("code=") {
+                if !card_err.is::<super::feishu::api::Rejected>() {
                     self.note_error(raw);
                     return Err(card_err);
                 }
@@ -232,7 +231,7 @@ impl FeishuHandle {
                     Err(text_err) => {
                         let message = format_send_error(&card_err, &text_err);
                         self.note_error(message.clone());
-                        bail!("{message}");
+                        Err(text_err.context(message))
                     }
                 }
             }

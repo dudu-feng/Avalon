@@ -3,6 +3,7 @@ import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent } from 'reac
 import { Button, CircleProgress, ConfirmDialog, Dropdown, Tooltip } from '../../ui';
 import { saveAttachment } from '../../../lib/fileApi';
 import type { ContextUsage, DeliveryFileSelection, MessageAttachment } from '../../../types/chat';
+import { attachmentInputError, canDeliverAttachment, DELIVERY_EXTENSIONS } from './attachmentInput';
 import styles from './ChatInput.module.css';
 
 export interface ModelOption {
@@ -39,8 +40,6 @@ const MAX_HEIGHT = 160;
 
 /** 单条消息最多携带的附件数，与后端 MAX_ATTACHMENTS_PER_MESSAGE 一致 */
 const MAX_ATTACHMENTS = 4;
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-const DELIVERY_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.pdf', '.csv', '.txt', '.md'];
 
 /** 已确认过外发的视觉模型列表：同一模型只提示一次，换模型重新提示 */
 const VISION_ACK_KEY = 'avalon.vision.acknowledged_models';
@@ -147,26 +146,16 @@ function ChatInputImpl({
           errors.push(`每条消息最多添加 ${MAX_ATTACHMENTS} 份附件`);
           break;
         }
-        const name = file.name.toLowerCase();
-        const image = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(name);
-        const supported = DELIVERY_EXTENSIONS.some((extension) => name.endsWith(extension));
-        if (!supported && !(visionEnabled && image)) {
-          errors.push(`「${file.name}」的格式不支持`);
-          continue;
-        }
-        if (file.size === 0 || file.size > MAX_ATTACHMENT_BYTES) {
-          errors.push(file.size === 0 ? `「${file.name}」是空文件` : `「${file.name}」超过 10 MiB`);
+        const error = attachmentInputError(file, visionEnabled);
+        if (error) {
+          errors.push(`「${file.name}」${error}`);
           continue;
         }
         try {
           const stored = await saveAttachment(file, { source: 'upload' });
           if (!mountedRef.current) return;
           const isImage = stored.mime.startsWith('image/');
-          const imageMatchesName = stored.mime === 'image/png' && name.endsWith('.png')
-            || stored.mime === 'image/jpeg' && /\.jpe?g$/.test(name);
-          const deliverable = isImage ? imageMatchesName
-            : (name.endsWith('.pdf') && stored.mime === 'application/pdf')
-              || (/\.(csv|txt|md)$/.test(name) && stored.mime !== 'application/pdf');
+          const deliverable = canDeliverAttachment(file.name, stored.mime, stored.size);
           if (!deliverable && !(visionEnabled && isImage)) {
             errors.push(`「${file.name}」的内容与附件格式不匹配`);
             continue;
@@ -338,6 +327,7 @@ function ChatInputImpl({
                 <span className={styles.attachmentName} title={a.name}>
                   {a.name}
                 </span>
+                {a.previewUrl && !a.deliverable && <span className={styles.attachmentLabel}>仅供看图</span>}
                 {visionEnabled && a.deliverable && a.previewUrl && (
                   <label className={styles.attachmentLabel}>
                     <input
@@ -390,7 +380,7 @@ function ChatInputImpl({
                 e.currentTarget.value = '';
               }}
             />
-            <Tooltip label={`添加图片或文件，最多 ${MAX_ATTACHMENTS} 份，每份 10 MiB`}>
+            <Tooltip label={`添加图片或文件，最多 ${MAX_ATTACHMENTS} 份，交付每份最多 10 MiB${visionEnabled ? '，仅供看图最多 50 MiB' : ''}`}>
               <button
                 type="button"
                 className={styles.attachButton}

@@ -326,6 +326,27 @@ describe("桌面交付附件", () => {
     expect(renderToStaticMarkup(createElement(MessageBubble, { message: assistant }))).toContain(`另存 ${attachment.name}`);
   });
 
+  it.each([true, false])("命令与 Channel 以任意顺序返回时附件只落一次，命令先到=%s", async (commandFirst) => {
+    const store = createStore();
+    const committed = { ...done(""), delivery };
+    let late!: (event: EngineEvent) => void;
+    vi.mocked(chatApi.chat).mockImplementationOnce(async (_text, _id, _vision, emit) => {
+      late = emit;
+      if (!commandFirst) emit(committed);
+      return committed;
+    });
+    await send(store, "生成 CSV");
+    expect(store.state.messages).toHaveLength(2);
+    expect(store.state.messages[1]).toMatchObject({ id: delivery.message_id, deliveryAttachments: [attachment] });
+    expect(store.state.streaming).toBeNull();
+    late(committed);
+    expect(store.state.messages).toHaveLength(2);
+    store.epoch++;
+    store.state = { ...store.state, messages: [] };
+    late(committed);
+    expect(store.state.messages).toEqual([]);
+  });
+
   it("助手图片只保留查看原图入口", () => {
     const messages = mapHistoryMessages([{
       role: "assistant", time: "today", content: "", token_usage: USAGE,

@@ -82,6 +82,23 @@ pub(super) async fn prepare(
     Ok(Message { text, attachments })
 }
 
+#[derive(Debug)]
+pub(super) struct SendError {
+    pub message: String,
+    pub delivery_failure: Option<super::DeliveryFailure>,
+}
+
+impl From<String> for SendError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            delivery_failure: None,
+        }
+    }
+}
+
+pub(super) type SendResult = Result<String, SendError>;
+
 #[derive(Default)]
 pub(super) struct Receipt {
     sent: usize,
@@ -110,15 +127,46 @@ impl Receipt {
         outcome == Outcome::Sent
     }
 
-    pub fn finish(self, target: &str, total: usize) -> String {
-        format!(
+    pub fn record_text(&mut self, result: anyhow::Result<String>) -> bool {
+        match result {
+            Ok(_) => self.record("正文", Outcome::Sent),
+            Err(error) => {
+                let outcome = if error.is::<crate::channel::delivery::Unconfirmed>() {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Failed
+                };
+                self.record("正文", outcome);
+                self.details.push(error.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn finish(self, target: &str, total: usize) -> SendResult {
+        let mut message = format!(
             "{target}：平台已接收 {} 项，失败 {} 项，结果未确认 {} 项，未发送 {} 项。{}",
             self.sent,
             self.failed,
             self.unknown,
             total.saturating_sub(self.sent + self.failed + self.unknown),
             self.details.join("；")
-        )
+        );
+        if self.sent == total {
+            return Ok(message);
+        }
+        let delivery_failure = if self.unknown > 0 {
+            Some(super::DeliveryFailure::Unconfirmed)
+        } else if self.sent > 0 {
+            message.push_str("。已有部分送达，请勿整批重发。");
+            Some(super::DeliveryFailure::Partial)
+        } else {
+            None
+        };
+        Err(SendError {
+            message,
+            delivery_failure,
+        })
     }
 }
 
@@ -163,11 +211,35 @@ mod tests {
     }
 
     #[test]
+    fn receipt_distinguishes_complete_partial_and_failed_batches() {
+        let mut receipt = Receipt::default();
+        receipt.record("正文", Outcome::Sent);
+        assert!(receipt.finish("QQ", 1).is_ok());
+        let mut receipt = Receipt::default();
+        receipt.record("图片", Outcome::Failed);
+        assert_eq!(receipt.finish("QQ", 1).unwrap_err().delivery_failure, None);
+        let mut receipt = Receipt::default();
+        receipt.record("正文", Outcome::Sent);
+        receipt.record("图片", Outcome::Failed);
+        let error = receipt.finish("QQ", 2).unwrap_err();
+        assert_eq!(
+            error.delivery_failure,
+            Some(crate::tool::DeliveryFailure::Partial)
+        );
+        assert!(error.message.contains("勿整批重发"));
+    }
+
+    #[test]
     fn receipt_preserves_partial_success_and_unknown() {
         let mut receipt = Receipt::default();
         receipt.record("正文", Outcome::Sent);
         receipt.record("图片", Outcome::Unknown);
-        let out = receipt.finish("飞书", 3);
+        let failure = receipt.finish("飞书", 3).unwrap_err();
+        assert_eq!(
+            failure.delivery_failure,
+            Some(crate::tool::DeliveryFailure::Unconfirmed)
+        );
+        let out = failure.message;
         assert!(out.contains("已接收 1 项"));
         assert!(out.contains("未确认 1 项"));
         assert!(out.contains("未发送 1 项"));

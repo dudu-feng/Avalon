@@ -109,6 +109,11 @@ impl Target {
     }
 }
 
+/// 已尝试发送但拿不到可靠回执。调用方不得换格式重发。
+#[derive(Debug, thiserror::Error)]
+#[error("消息送达未确认，请核对渠道，勿自动重发")]
+pub(crate) struct Unconfirmed;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Outcome {

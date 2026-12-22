@@ -8,7 +8,8 @@ use tokio::sync::watch;
 use crate::llm::ToolCall;
 use crate::session::{tool_context::ToolBatchExecution, ArtifactRef};
 use crate::tool::{
-    tool_execution_stopped, RawResultBytes, ToolContext, ToolProjectionEvidence, ToolRegistry,
+    tool_execution_stopped, DeliveryFailure, RawResultBytes, ToolContext, ToolProjectionEvidence,
+    ToolRegistry,
 };
 
 use super::{tool_offered, EngineEvent, ToolExecutionStatus};
@@ -18,7 +19,12 @@ const TOOL_RETRY_BLOCKED: &str = "同一工具使用相同参数已达到本次�
 const TOOL_CANCELLED: &str = "已取消，未执行。";
 
 type FailureKey = (String, Value);
-pub(super) type ToolFailureCounts = HashMap<FailureKey, usize>;
+#[derive(Default)]
+pub(super) struct FailureState {
+    count: usize,
+    delivery_blocked: bool,
+}
+pub(super) type ToolFailureCounts = HashMap<FailureKey, FailureState>;
 
 pub(super) struct PreparedTool {
     pub content: String,
@@ -43,14 +49,17 @@ fn failure_key(call: &ToolCall) -> FailureKey {
     (call.name.clone(), call.arguments.clone())
 }
 
-fn blocked(failures: &ToolFailureCounts, key: &FailureKey) -> bool {
-    failures
-        .get(key)
-        .is_some_and(|&count| count >= TOOL_FAILURE_LIMIT)
+fn blocked(failures: &ToolFailureCounts, key: &FailureKey) -> Option<&'static str> {
+    let state = failures.get(key)?;
+    if state.delivery_blocked {
+        Some("上次发送已有部分送达或回执未确认，本轮禁止整批重发，请先核对渠道。")
+    } else {
+        (state.count >= TOOL_FAILURE_LIMIT).then_some(TOOL_RETRY_BLOCKED)
+    }
 }
 
 fn register_failure(failures: &mut ToolFailureCounts, key: FailureKey, error: String) -> String {
-    let count = failures.entry(key).or_default();
+    let count = &mut failures.entry(key).or_default().count;
     *count += 1;
     if *count == TOOL_FAILURE_LIMIT {
         format!("{TOOL_RETRY_BLOCKED}\n错误详情：{error}")
@@ -143,12 +152,12 @@ pub(super) async fn execute(
                     arguments: super::visible_tool_arguments(&call.name, &call.arguments),
                 });
                 let key = failure_key(call);
-                let is_blocked = blocked(failures, &key);
+                let block_reason = blocked(failures, &key);
                 let collect = collect_files.as_ref().is_some_and(|files| files[index])
                     || (observe_directory && call.name == "get_directory_contents");
                 pending.push(async move {
                     let stopped = tool_execution_stopped(cancel);
-                    let outcome = if stopped || is_blocked {
+                    let outcome = if stopped || block_reason.is_some() {
                         None
                     } else if collect {
                         tools
@@ -165,24 +174,39 @@ pub(super) async fn execute(
                             .invoke_scheduled(ctx, &call.name, &call.arguments, cancel, tracker)
                             .await
                     };
-                    (index, key, !stopped && is_blocked, outcome)
+                    (
+                        index,
+                        key,
+                        if stopped { None } else { block_reason },
+                        outcome,
+                    )
                 });
             }
 
-            let Some((index, key, is_blocked, outcome)) = pending.next().await else {
+            let Some((index, key, block_reason, outcome)) = pending.next().await else {
                 break;
             };
             let call = &calls[index];
             let mut retained_raw = None;
             let mut evidence = None;
-            let (status, raw, queue, duration) = match outcome {
-                Some(outcome) => {
+            let (status, raw, queue, duration) = match (outcome, block_reason) {
+                (Some(outcome), _) => {
                     retained_raw = outcome.raw_bytes;
                     let queue = outcome.started.saturating_duration_since(queued);
                     let (status, raw) = match outcome.result {
                         Ok(content) => {
                             evidence = outcome.projection_evidence;
                             (ToolExecutionStatus::Success, content)
+                        }
+                        Err(error) if outcome.delivery_failure.is_some() => {
+                            failures.entry(key).or_default().delivery_blocked = true;
+                            let status =
+                                if outcome.delivery_failure == Some(DeliveryFailure::Unconfirmed) {
+                                    ToolExecutionStatus::Uncertain
+                                } else {
+                                    ToolExecutionStatus::Failed
+                                };
+                            (status, error)
                         }
                         Err(error) => {
                             let error = register_failure(failures, key, error);
@@ -198,13 +222,13 @@ pub(super) async fn execute(
                     };
                     (status, raw, queue, Some(outcome.elapsed))
                 }
-                None if is_blocked => (
+                (None, Some(reason)) => (
                     ToolExecutionStatus::Blocked,
-                    TOOL_RETRY_BLOCKED.into(),
+                    reason.into(),
                     queued.elapsed(),
                     None,
                 ),
-                None => (
+                (None, None) => (
                     ToolExecutionStatus::Cancelled,
                     TOOL_CANCELLED.into(),
                     queued.elapsed(),
@@ -225,7 +249,9 @@ pub(super) async fn execute(
                 success: status == ToolExecutionStatus::Success,
                 status,
                 result: content.clone(),
-                session_id: artifact.as_ref().and_then(|_| ctx.recall_session_id.clone()),
+                session_id: artifact
+                    .as_ref()
+                    .and_then(|_| ctx.recall_session_id.clone()),
                 artifact: artifact.clone(),
                 duration_ms: duration.map(milliseconds),
                 queue_ms: milliseconds(queue),

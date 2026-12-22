@@ -143,11 +143,15 @@ impl ToolRegistry for FixtureTools {
 }
 
 async fn read_request(listener: &TcpListener) -> (TcpStream, Value) {
+    read_post(listener, "/chat/completions").await
+}
+
+async fn read_post(listener: &TcpListener, path: &str) -> (TcpStream, Value) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     stream.read_line(&mut line).await.unwrap();
-    assert_eq!(line.trim_end(), "POST /chat/completions HTTP/1.1");
+    assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
     let mut length = None;
     loop {
         line.clear();
@@ -224,20 +228,26 @@ fn assert_batch(messages: &[Message], expected: &[(&str, ToolExecutionStatus)]) 
 
 #[tokio::test]
 async fn desktop_delivery_commits_and_survives_compression() {
-    file_delivery_commits_and_survives_compression(false, false).await;
+    file_delivery(false, false, Some("stop")).await;
 }
 
 #[tokio::test]
 async fn feishu_delivery_commits_original_private_anchor() {
-    file_delivery_commits_and_survives_compression(true, true).await;
+    file_delivery(true, true, Some("stop")).await;
 }
 
 #[tokio::test]
 async fn desktop_workspace_image_commits_and_survives_compression() {
-    file_delivery_commits_and_survives_compression(false, true).await;
+    file_delivery(false, true, Some("stop")).await;
 }
 
-async fn file_delivery_commits_and_survives_compression(feishu: bool, image: bool) {
+#[tokio::test]
+async fn incomplete_response_does_not_commit_desktop_or_channel_attachments() {
+    file_delivery(true, true, Some("length")).await;
+    file_delivery(false, false, None).await;
+}
+
+async fn file_delivery(feishu: bool, image: bool, finish: Option<&str>) {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::with_config(&provider, |cfg| {
         cfg.session_memory.preserve_recent_rounds = 0;
@@ -371,13 +381,40 @@ async fn file_delivery_commits_and_survives_compression(feishu: bool, image: boo
         .await;
 
         let (stream, _) = read_request(&provider).await;
-        respond_sse(stream, json!({}), "stop").await;
+        if let Some(reason) = finish {
+            respond_sse(stream, json!({}), reason).await;
+        } else {
+            respond(
+                stream,
+                "200 OK",
+                "text/event-stream",
+                "data: [DONE]
+
+",
+            )
+            .await;
+        }
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(run, mock_provider)
     })
     .await
     .unwrap();
+    if finish != Some("stop") {
+        assert!(result.unwrap_err().to_string().contains("附件未发送"));
+        assert!(delivered.is_none());
+        let disk = fixture.on_disk();
+        let Some(Message::Assistant {
+            origin: Some(origin),
+            ..
+        }) = disk.messages.last()
+        else {
+            panic!("缺少最后一轮记录");
+        };
+        assert!(!origin.extra.contains_key("desktop_delivery"));
+        assert!(!origin.extra.contains_key("channel_delivery_at"));
+        return;
+    }
     assert_eq!(result.unwrap(), RunOutcome::Completed);
     let delivered = delivered.unwrap();
     assert!(delivered.content.is_empty());
@@ -549,6 +586,110 @@ async fn stopping_desktop_delivery_keeps_the_selected_upload_without_publishing_
         fixture.vision.file_store().read(&upload.path).unwrap(),
         *png.get_ref()
     );
+}
+
+#[tokio::test]
+async fn channel_failures_reach_events_history_and_retry_limits() {
+    use crate::channel::{
+        feishu::{api::FeishuApi, token::TokenProvider},
+        FeishuHandle, QqHandle,
+    };
+    use ToolExecutionStatus::{Blocked, Failed, Uncertain};
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::new(&provider);
+    let workspace = fixture.config.get().workspace_path();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let path = workspace.join("report.txt");
+    std::fs::write(&path, "report").unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let handle = Arc::new(FeishuHandle::new());
+    handle.set(FeishuApi::new(
+        http.clone(),
+        &base,
+        Arc::new(TokenProvider::new(http, &base, "app", "secret")),
+    ));
+    let tools = crate::tool::registry::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_feishu(handle)
+        .with_qq(Arc::new(QqHandle::new()));
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut events = vec![];
+    let run = fixture.run(&tools, &mut cancel, |event| {
+        if let EngineEvent::ToolResult {
+            status,
+            success,
+            result,
+            ..
+        } = event
+        {
+            assert!(!success, "{result}");
+            events.push(status);
+        }
+    });
+    let expected = [
+        ("a", Uncertain),
+        ("b", Blocked),
+        ("q0", Failed),
+        ("q1", Failed),
+        ("q2", Failed),
+        ("q3", Failed),
+        ("q4", Failed),
+        ("q5", Blocked),
+    ];
+    let service = async {
+        let (stream, _) = read_request(&provider).await;
+        let report = json!({"chat_id":"ou_user","text":"报告","attachments":[{"file_path":path}]});
+        let offline = json!({"chat_id":"U1","chat_type":"c2c","text":"离线"});
+        let calls: Vec<_> = expected
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| {
+                if index < 2 {
+                    sse_tool_call(index, id, "feishu_send_to", report.clone())
+                } else {
+                    sse_tool_call(index, id, "qq_send_to", offline.clone())
+                }
+            })
+            .collect();
+        respond_sse(stream, json!({"tool_calls":calls}), "tool_calls").await;
+        let (token, _) =
+            read_post(&server, "/open-apis/auth/v3/tenant_access_token/internal").await;
+        respond(
+            token,
+            "200 OK",
+            "application/json",
+            r#"{"code":0,"tenant_access_token":"token"}"#,
+        )
+        .await;
+        let (text, _) =
+            read_post(&server, "/open-apis/im/v1/messages?receive_id_type=open_id").await;
+        respond(
+            text,
+            "200 OK",
+            "application/json",
+            r#"{"code":0,"data":{}}"#,
+        )
+        .await;
+        let (stream, _) = tokio::select! {
+            request = read_request(&provider) => request,
+            _ = server.accept() => panic!("未确认时禁止重发正文或继续上传附件"),
+        };
+        let disk = fixture.on_disk();
+        assert_batch(&disk.messages, &expected);
+        assert!(
+            matches!(&disk.messages[2],Message::Tool {content, success: false,..} if content.contains("未确认 1 项") && content.contains("未发送 1 项"))
+        );
+        respond_sse(stream, json!({"content":"请先核实"}), "stop").await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run, service)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    assert_eq!(events, expected.map(|(_, status)| status));
 }
 
 #[tokio::test]

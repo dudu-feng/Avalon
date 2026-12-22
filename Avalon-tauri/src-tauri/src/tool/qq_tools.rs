@@ -49,21 +49,17 @@ fn target(args: &Value, contacts: Option<&ContactStore>) -> Result<QqTarget, Str
     Ok(QqTarget::new(kind, id))
 }
 
-pub async fn send_to(
+pub(super) async fn send_to(
     args: &Value,
     handle: &Arc<QqHandle>,
     contacts: Option<&ContactStore>,
     ctx: &ToolContext,
     sandbox: Sandbox,
-) -> String {
-    let message = match channel_send::prepare(args, ctx, sandbox).await {
-        Ok(message) => message,
-        Err(e) => return format!("参数错误: {e}。本次未发送。"),
-    };
-    let target = match target(args, contacts) {
-        Ok(target) => target,
-        Err(e) => return e,
-    };
+) -> channel_send::SendResult {
+    let message = channel_send::prepare(args, ctx, sandbox)
+        .await
+        .map_err(|e| format!("参数错误: {e}。本次未发送。"))?;
+    let target = target(args, contacts)?;
     let quote = arg(args, &["quote_message_id", "reply_to", "quote_id"]);
     if quote.as_deref().is_some_and(|id| {
         !id.starts_with("REFIDX_")
@@ -71,34 +67,31 @@ pub async fn send_to(
             || id.len() > 512
             || id.chars().any(char::is_whitespace)
     }) {
-        return "参数错误: quote_message_id 须为 REFIDX_ 开头的消息索引".into();
+        return Err("参数错误: quote_message_id 须为 REFIDX_ 开头的消息索引"
+            .to_owned()
+            .into());
     }
     for (file, bytes) in &message.attachments {
         if let Err(e) = crate::channel::qq::official::api::validate_attachment(file, bytes) {
-            return format!(
+            return Err(format!(
                 "附件「{}」无法发送：{e}。本次正文和附件均未发送。",
                 file.name
-            );
+            )
+            .into());
         }
     }
     if !handle.is_online() {
-        return format!(
+        return Err(format!(
             "发送失败: QQ 渠道未运行，本次未发送。请在设置中启动渠道。渠道状态：{}",
             handle.status()
-        );
+        )
+        .into());
     }
     let total = usize::from(message.text.is_some()) + message.attachments.len();
     let mut receipt = Receipt::default();
     if let Some(text) = message.text {
-        match handle.send_to(&target, &text, quote.as_deref()).await {
-            Ok(_) => {
-                receipt.record("正文", Outcome::Sent);
-            }
-            Err(e) => {
-                receipt.record("正文", Outcome::Unknown);
-                receipt.details.push(format!("发送失败或未确认: {e}；QQ 主动消息受平台额度和近期互动限制，请核对渠道，勿自动重发"));
-                return receipt.finish("QQ", total);
-            }
+        if !receipt.record_text(handle.send_to(&target, &text, quote.as_deref()).await) {
+            return receipt.finish("QQ", total);
         }
     }
     for (file, bytes) in message.attachments {
@@ -167,6 +160,7 @@ mod tests {
         };
         let out = send_to(&json!({"chat_type":"c2c","chat_id":"U1","text":"hi","attachments":[{"artifact_id":id["artifact_id"]}]}),
             &Arc::new(QqHandle::new()), None, &ctx, Sandbox::deny_all()).await;
+        let out = out.unwrap_err().message;
         assert!(out.contains("均未发送"));
         assert!(!out.contains("渠道未运行"));
     }

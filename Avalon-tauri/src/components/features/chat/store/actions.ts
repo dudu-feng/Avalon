@@ -3,6 +3,7 @@
 import type {
   ChatMessage,
   DeliveryFileSelection,
+  EngineEvent,
   HistoryMessage,
   MessageAttachment,
 } from '../../../../types/chat';
@@ -232,19 +233,21 @@ export async function send(
   let saved = false;
 
   try {
-    await chat(
+    const receive = (ev: EngineEvent) => {
+      // 停止请求发出后仍接收已启动工具的结果，直到收到终止事件。
+      const terminal = ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error';
+      if (finalized || (receivedTerminal && (terminal || ev.type === 'tool_result'))) return;
+      if (terminal) receivedTerminal = true;
+      enqueueDesktopEvent(store, runEpoch, runId, ev);
+    };
+    const committed = await chat(
       trimmed,
       runId,
       attachments.map((a) => ({ path: a.path })),
-      (ev) => {
-        // 停止请求发出后仍接收已启动工具的结果，直到收到终止事件。
-        const terminal = ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error';
-        if (finalized || (receivedTerminal && (terminal || ev.type === 'tool_result'))) return;
-        if (terminal) receivedTerminal = true;
-        enqueueDesktopEvent(store, runEpoch, runId, ev);
-      },
+      receive,
       deliveryFiles.map((file) => file.path),
     );
+    if (committed) receive(committed);
     saved = true;
   } catch (error) {
     // 命令本身失败（还没走到事件流）：把当前流式内容落成错误气泡

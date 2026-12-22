@@ -386,12 +386,24 @@ fn validate_owner_channel(channel: &str) -> Result<String> {
     Ok(channel.to_string())
 }
 
+pub(crate) fn valid_feishu_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 252
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
 fn validate_owner_id(raw: &str, channel: &str) -> Result<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(anyhow!("主人 id 不能为空"));
     }
     let id = canonical_id(channel, raw);
+    if channel == "feishu" && !valid_feishu_id(strip_channel_prefix(&id, channel), "ou_") {
+        return Err(anyhow!("飞书主人必须是 ou_ 开头的用户 ID"));
+    }
     if id.chars().count() > ID_MAX_CHARS {
         return Err(anyhow!("id 过长（上限 {ID_MAX_CHARS} 字符）"));
     }

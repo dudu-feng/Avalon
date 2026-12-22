@@ -468,6 +468,7 @@ where
     let mut artifact_namespace = None;
     let parallel_limit = cfg.tool_execution.parallel_limit();
     let mut blocked_tool_round = false;
+    let mut incomplete_delivery = false;
     let mut partial_reply = None;
 
     // 只保留最后一轮的真实用量：下一轮请求的锚点是「最后一次 input + output」，
@@ -769,6 +770,12 @@ where
                 {
                     saved.extra.insert("run_status".into(), json!("completed"));
                 }
+            } else {
+                // 保留已生成的正文，但不能发布未正常结束的轮次中登记的附件。
+                incomplete_delivery = tool_ctx
+                    .desktop_delivery
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.has_selected());
             }
             persisted.push(assistant);
             break;
@@ -890,7 +897,11 @@ where
                 origin: Some(_),
                 ..
             }),
-        ) if budget_error.is_none() && !blocked_tool_round && !tool_execution_stopped(cancel) => {
+        ) if budget_error.is_none()
+            && !blocked_tool_round
+            && !incomplete_delivery
+            && !tool_execution_stopped(cancel) =>
+        {
             delivery
                 .snapshot(vision.file_store(), &session_data.id)
                 .map(|files| Some(files).filter(|files| !files.metadata.attachments.is_empty()))
@@ -975,8 +986,12 @@ where
         return Err(error);
     }
 
-    if blocked_tool_round {
-        let message = "重复调用的工具已达到失败上限，本次运行无法继续。";
+    if incomplete_delivery || blocked_tool_round {
+        let message = if incomplete_delivery {
+            "模型回复未正常结束，本轮登记的附件未发送。"
+        } else {
+            "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。"
+        };
         on_event(EngineEvent::Error {
             code: 1,
             message: message.into(),

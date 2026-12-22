@@ -189,8 +189,16 @@ pub(crate) enum ToolProjectionEvidence {
     Directory { directories: usize, files: usize },
 }
 
+/// 已发送部分内容或没有可靠回执时，禁止在同一轮重复提交整批请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryFailure {
+    Partial,
+    Unconfirmed,
+}
+
 /// 已开始执行的工具及其实际执行时间。
 pub struct TimedToolResult {
+    pub(crate) delivery_failure: Option<DeliveryFailure>,
     pub result: Result<String, String>,
     pub started: Instant,
     pub elapsed: Duration,
@@ -216,6 +224,7 @@ impl TimedToolResult {
             elapsed,
             raw_bytes,
             projection_evidence: None,
+            delivery_failure: None,
         }
     }
 }

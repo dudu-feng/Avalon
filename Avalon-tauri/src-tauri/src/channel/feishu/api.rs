@@ -69,6 +69,30 @@ fn attachment_receipt(status: StatusCode, body: &Value, field: &str) -> Result<S
     Err(Outcome::Unknown)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Rejected(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("飞书认证失败，本次请求未发送")]
+struct NotAttempted;
+
+fn message_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Rejected>() || error.is::<NotAttempted>() {
+        error
+    } else {
+        error.context(crate::channel::delivery::Unconfirmed)
+    }
+}
+
+fn message_receipt(data: &Value) -> Result<String> {
+    data.get("message_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_message_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| crate::channel::delivery::Unconfirmed.into())
+}
+
 /// token 失效类错误码，遇到就刷新重试
 fn is_token_error(code: i64) -> bool {
     matches!(code, 99991661 | 99991663 | 99991664 | 99991668)
@@ -235,13 +259,10 @@ impl FeishuApi {
                     "content": content,
                 }),
             )
-            .await?;
+            .await
+            .map_err(message_error)?;
 
-        Ok(data
-            .get("message_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string())
+        message_receipt(&data)
     }
 
     /// 发送纯文本到会话，返回 message_id
@@ -295,13 +316,10 @@ impl FeishuApi {
                     "content": content,
                 }),
             )
-            .await?;
+            .await
+            .map_err(message_error)?;
 
-        Ok(data
-            .get("message_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string())
+        message_receipt(&data)
     }
 
     /// 以内联卡片回复指定消息，返回 message_id
@@ -727,7 +745,7 @@ impl FeishuApi {
 
         // 最多两轮：第一轮失败若是 token 问题，刷新后再来一次
         for attempt in 0..2 {
-            let token = self.token.get().await?;
+            let token = self.token.get().await.context(NotAttempted)?;
             let mut req = self
                 .http
                 .request(method.clone(), &url)
@@ -751,8 +769,15 @@ impl FeishuApi {
                 .with_context(|| format!("飞书响应不是合法 JSON: {path} -> {text}"))?;
             let code = parsed.get("code").and_then(Value::as_i64).unwrap_or(-1);
 
-            if code == 0 {
+            if status.is_success() && code == 0 {
                 return Ok(parsed);
+            }
+            if code <= 0
+                || code == 230049
+                || status == StatusCode::REQUEST_TIMEOUT
+                || !(status.is_success() || status.is_client_error())
+            {
+                bail!("飞书接口 {path} 未收到明确回执（HTTP {status}，业务码 {code}）");
             }
 
             let msg = parsed
@@ -768,7 +793,7 @@ impl FeishuApi {
             break;
         }
 
-        bail!("飞书接口 {path} 调用失败：{last_err}")
+        Err(Rejected(format!("飞书接口 {path} 调用失败：{last_err}")).into())
     }
 }
 
@@ -810,6 +835,49 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         ).as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reply_fallback_requires_rejection_and_a_valid_final_receipt() {
+        use crate::channel::{delivery::Unconfirmed, FeishuHandle};
+        for first in [
+            json!({"code": 0, "data":{"message_id":" "}}),
+            json!({"code":230049}),
+            json!({"code":230001}),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let token = Arc::new(TokenProvider::new(http.clone(), &base, "test", "test"));
+            let handle = FeishuHandle::new();
+            handle.set(FeishuApi::new(http, &base, token));
+            let service = async {
+                let (socket, _, _) = read_request(&listener).await;
+                respond(socket, json!({"code":0,"tenant_access_token":"token"})).await;
+                let (socket, request, _) = read_request(&listener).await;
+                assert!(request.starts_with("POST /open-apis/im/v1/messages/om_source/reply "));
+                let rejected = first["code"] == 230001;
+                respond(socket, first).await;
+                if rejected {
+                    let (socket, _, body) = read_request(&listener).await;
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap()["msg_type"],
+                        "text"
+                    );
+                    respond(socket, json!({"code":0,"data":{}})).await;
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(handle.send_reply("om_source", "正文"), service)
+            })
+            .await
+            .unwrap();
+            assert!(result.unwrap_err().is::<Unconfirmed>());
+            assert!(handle.last_success().is_none());
+            assert!(timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err());
+        }
     }
 
     #[tokio::test]

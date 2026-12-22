@@ -63,6 +63,10 @@ struct Draft {
 pub(crate) struct DesktopDeliveryRun(Mutex<Draft>);
 
 impl DesktopDeliveryRun {
+    pub(crate) fn has_selected(&self) -> bool {
+        !self.0.lock().unwrap().selected.is_empty()
+    }
+
     pub(crate) fn from_uploads(store: &FileStore, paths: &[String]) -> Result<Self> {
         if paths.len() > MAX_ATTACHMENTS {
             bail!("每次最多选择 {MAX_ATTACHMENTS} 份交付文件");
@@ -585,7 +589,7 @@ mod tests {
         assert_eq!(snapshot.metadata.attachments.len(), 1);
         let (_, path) = delivery_locator(&snapshot.metadata.attachments[0].id).unwrap();
         assert_eq!(store.read(&path).unwrap(), bytes);
-        assert!(DesktopDeliveryRun::from_uploads(&store, &[path.clone()]).is_err());
+        assert!(DesktopDeliveryRun::from_uploads(&store, std::slice::from_ref(&path)).is_err());
         drop(snapshot);
         assert!(store.resolve(&path).is_err());
         assert_eq!(store.read(&upload.path).unwrap(), bytes);

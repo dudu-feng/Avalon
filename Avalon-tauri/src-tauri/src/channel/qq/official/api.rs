@@ -3,7 +3,7 @@
 // 获取网关、发文本、C2C 流式帧、下载图片及单聊/群聊附件发送。
 //
 // QQ 的错误响应可能是 HTTP 200 + 业务 code，也可能直接非 2xx，两条路径都要检查。
-// request_raw 在 token 失效时重试一次；post_once 用于流式/附件，不自动重试。
+// request_raw 在 token 失效时重试一次；post_once 用于消息和附件，不自动重试。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -112,11 +112,7 @@ impl QqApi {
         gateway_url(&raw).context("QQ 网关接口未返回 url")
     }
 
-    /// 发送一条消息，优先 Markdown，失败退回纯文本。
-    ///
-    /// 群聊与单聊的自定义 Markdown 已对所有机器人开放，不需要模板；但个别账号
-    /// 仍可能被权限或内容校验拦住，退回纯文本比整条消息丢失好。
-    /// 两种请求使用同一个 msg_id + msg_seq，服务端可按序号去重。
+    /// 主动消息没有可去重的回复序号。只有明确拒绝时才能换格式发送。
     pub async fn send_text(
         &self,
         target: &Target,
@@ -125,32 +121,34 @@ impl QqApi {
         msg_seq: u32,
         quote_message_id: Option<&str>,
     ) -> Result<String> {
-        match self
-            .post_message(
-                target,
-                markdown_body(text, msg_id, msg_seq, quote_message_id),
-            )
-            .await
+        let path = message_path(target);
+        let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+        let markdown = markdown_body(text, msg_id, msg_seq, quote_message_id);
+        let mut response = self.post_once(&path, &markdown, deadline).await;
+        // post_once 已使失效的 token 作废，明确鉴权拒绝后允许重新取一次。
+        if matches!(response, Err(PostError::Rejected { status, code }) if is_token_error(status, code))
         {
+            response = self.post_once(&path, &markdown, deadline).await;
+        }
+        if matches!(response, Err(PostError::Rejected {status, code})
+            if !is_token_error(status, code) && status != StatusCode::TOO_MANY_REQUESTS)
+        {
+            response = self
+                .post_once(
+                    &path,
+                    &plain_body(text, msg_id, msg_seq, quote_message_id),
+                    deadline,
+                )
+                .await;
+        }
+        match response.and_then(|data| receipt_id(&data).map(str::to_owned)) {
             Ok(id) => Ok(id),
-            Err(e) => {
-                log::debug!(target: "qq", "Markdown 消息发送失败，退回纯文本: {e:#}");
-                self.post_message(target, plain_body(text, msg_id, msg_seq, quote_message_id))
-                    .await
+            Err(PostError::Unconfirmed) => Err(crate::channel::delivery::Unconfirmed.into()),
+            Err(PostError::NotAttempted) => bail!("QQ 正文发送未发起"),
+            Err(PostError::Rejected { status, code }) => {
+                bail!("QQ 拒绝正文（HTTP {status}，业务码 {code}）")
             }
         }
-    }
-
-    async fn post_message(&self, target: &Target, body: Value) -> Result<String> {
-        let data = self
-            .request_raw(reqwest::Method::POST, &message_path(target), Some(&body))
-            .await?;
-
-        Ok(data
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string())
     }
 
     /// 只在收到明确拒绝后降级；无回执时不能重发。
@@ -691,6 +689,103 @@ mod tests {
             },
             caption: None,
         }
+    }
+
+    #[tokio::test]
+    async fn proactive_text_only_retries_explicit_rejection() {
+        for response in [
+            None,
+            Some((200, json!({}))),
+            Some((200, json!({"id":" "}))),
+            Some((502, json!({}))),
+            Some((400, json!({"code": 1}))),
+        ] {
+            let (api, listener) = mock_api().await;
+            let target = Target::new(ChatType::C2c, "U1");
+            let rejected = matches!(response, Some((400, _)));
+            let service = async {
+                serve_token(&listener).await;
+                let (socket, _, body) = read_request(&listener).await;
+                assert_eq!(body["msg_type"], 2);
+                if let Some((status, data)) = response {
+                    respond(socket, status, data).await;
+                } else {
+                    drop(socket);
+                }
+                if rejected {
+                    let (socket, _, body) = read_request(&listener).await;
+                    assert_eq!(body["msg_type"], 0);
+                    assert_eq!(body["message_reference"]["message_id"], "REFIDX_quote");
+                    respond(socket, 200, json!({"id":"sent"})).await;
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    api.send_text(&target, "正文", "", 0, Some("REFIDX_quote")),
+                    service
+                )
+            })
+            .await
+            .unwrap();
+            if rejected {
+                assert_eq!(result.unwrap(), "sent");
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .is::<crate::channel::delivery::Unconfirmed>());
+            }
+            assert!(timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_owner_notification_ignores_destination_aliases() {
+        use crate::channel::{contact::ContactStore, QqHandle};
+        use crate::tool::{registry::ToolSet, ToolContext, ToolRegistry};
+        let (api, listener) = mock_api().await;
+        let path =
+            std::env::temp_dir().join(format!("avalon-owner-{:032x}.json", rand::random::<u128>()));
+        let contacts = Arc::new(ContactStore::new(path.clone()));
+        contacts.set_owner("qq", "OWNER", "").unwrap();
+        let handle = Arc::new(QqHandle::new());
+        handle.set(api);
+        let tools = ToolSet::new().with_qq(handle).with_contacts(contacts);
+        let ctx = ToolContext::owner_desktop();
+        let service = async {
+            serve_token(&listener).await;
+            for expected in ["users/OWNER", "groups/G1"] {
+                let (socket, request, body) = read_request(&listener).await;
+                assert!(request.starts_with(&format!("POST /v2/{expected}/messages ")));
+                assert!(body.get("message_reference").is_none());
+                respond(socket, 200, json!({"id":"sent"})).await;
+            }
+        };
+        let calls = async {
+            let legacy = json!({
+                "text":"hi", "type":"group", "group_openid":"G1",
+                "user_openid":"U2", "quote_id":"REFIDX_quote"
+            });
+            tools
+                .invoke_tool_result(&ctx, "qq_notify_owner", &legacy)
+                .await
+                .unwrap();
+            tools
+                .invoke_tool_result(
+                    &ctx,
+                    "qq_send_to",
+                    &json!({"text":"hi","chat_type":"group","chat_id":"G1"}),
+                )
+                .await
+                .unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(calls, service)
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
