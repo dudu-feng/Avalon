@@ -89,6 +89,8 @@ export interface MessageOrigin {
   attachments?: MessageAttachment[];
   delivery_files?: DeliveryAttachment[];
   desktop_delivery?: HistoryDesktopDelivery;
+  run_status?: 'completed' | 'stopped' | 'failed';
+  run_error?: string;
   [key: string]: unknown;
 }
 

@@ -44,6 +44,15 @@ impl LlmState {
     }
 }
 
+/// 正常正文结束与正常工具调用结束需要分别校验，缺失或未知原因均视为未完成。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FinishReason {
+    Stop,
+    ToolCalls,
+    #[default]
+    Incomplete,
+}
+
 pub struct LlmClient {
     http: reqwest::Client,
     model: ModelConfig,
@@ -83,7 +92,7 @@ impl LlmClient {
         tools: &[Value],
         mut json_elapsed: Option<&mut Duration>,
         mut on_event: impl FnMut(StreamEvent),
-    ) -> Result<(ChatResult, bool)> {
+    ) -> Result<(ChatResult, FinishReason)> {
         let started = json_elapsed.as_ref().map(|_| Instant::now());
         let mut body = json!({
             "model": self.model.modelname,
@@ -103,7 +112,7 @@ impl LlmClient {
         let resp = self.post(&body, true, json_elapsed).await?;
 
         let mut usage = TokenUsage::default();
-        let mut stopped_normally = false;
+        let mut finish_reason = FinishReason::Incomplete;
         let mut thought = String::new();
         let mut message = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -124,7 +133,7 @@ impl LlmClient {
 
                 while let Some((event, rest)) = take_sse_event(&sse_buf) {
                     sse_buf = rest;
-                    if let Some(delta) = sse_delta(&event, &mut stopped_normally) {
+                    if let Some(delta) = sse_delta(&event, &mut finish_reason) {
                         apply_delta(
                             &delta,
                             &mut thought,
@@ -148,7 +157,7 @@ impl LlmClient {
 
         // 处理无尾随空行的残余事件（通常是最后一个 usage / [DONE]）；
         if !sse_buf.trim().is_empty() {
-            if let Some(delta) = sse_delta(&sse_buf, &mut stopped_normally) {
+            if let Some(delta) = sse_delta(&sse_buf, &mut finish_reason) {
                 apply_delta(
                     &delta,
                     &mut thought,
@@ -179,7 +188,7 @@ impl LlmClient {
         on_event(StreamEvent::Done {
             result: result.clone(),
         });
-        Ok((result, stopped_normally))
+        Ok((result, finish_reason))
     }
 
     /// 压缩层：非流式，低温度 JSON。
@@ -306,7 +315,7 @@ pub(crate) fn take_sse_event(buf: &str) -> Option<(String, String)> {
 }
 
 /// 从 SSE 事件中提取 delta 对象（choices[0].delta，无则返回 None）。
-fn sse_delta(event: &str, stopped_normally: &mut bool) -> Option<Value> {
+fn sse_delta(event: &str, finish_reason: &mut FinishReason) -> Option<Value> {
     for line in event.lines() {
         let line = line.trim();
         if let Some(data) = line.strip_prefix("data:") {
@@ -317,7 +326,11 @@ fn sse_delta(event: &str, stopped_normally: &mut bool) -> Option<Value> {
             let v: Value = serde_json::from_str(data).ok()?;
             let choice = &v["choices"][0];
             if let Some(reason) = choice["finish_reason"].as_str() {
-                *stopped_normally = reason == "stop";
+                *finish_reason = match reason {
+                    "stop" => FinishReason::Stop,
+                    "tool_calls" => FinishReason::ToolCalls,
+                    _ => FinishReason::Incomplete,
+                };
             }
             return choice.get("delta").cloned();
         }

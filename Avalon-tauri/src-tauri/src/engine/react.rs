@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use crate::channel::contact::ContactStore;
 use crate::config::{AppConfig, ConfigStore, ToolContextMode};
+use crate::llm::client::FinishReason;
 use crate::llm::{ChatResult, LlmState, StreamEvent, TokenUsage};
 use crate::prompt::PromptAssembler;
 use crate::session::artifact::{build_preview, safe_artifact_id};
@@ -468,7 +469,7 @@ where
     let mut artifact_namespace = None;
     let parallel_limit = cfg.tool_execution.parallel_limit();
     let mut blocked_tool_round = false;
-    let mut incomplete_delivery = false;
+    let mut run_error = None;
     let mut partial_reply = None;
 
     // 只保留最后一轮的真实用量：下一轮请求的锚点是「最后一次 input + output」，
@@ -709,7 +710,42 @@ where
             }
             break;
         };
-        let (mut result, stopped_normally) = response?;
+        let (mut result, finish_reason) = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let partial = ChatResult {
+                    message: partial_message,
+                    thought: partial_thought,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    model: model_name.clone(),
+                };
+                persisted.push(history::assistant_entry(&partial, &origin));
+                let message = if tool_ctx
+                    .desktop_delivery
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.has_selected())
+                {
+                    "模型请求失败，本轮登记的附件未发送"
+                } else {
+                    "模型请求失败，本轮回复未完成"
+                };
+                run_error = Some(error.context(message));
+                break;
+            }
+        };
+
+        // 未正常结束的工具参数即使可解析，也不能据此执行外部操作。
+        let completed_tool_response =
+            !result.tool_calls.is_empty() && finish_reason == FinishReason::ToolCalls;
+        if !result.tool_calls.is_empty() && !completed_tool_response {
+            result.tool_calls.clear();
+            persisted.push(history::assistant_entry(&result, &origin));
+            run_error = Some(anyhow::anyhow!(
+                "模型工具调用未正常结束，本轮调用未执行，登记的附件未发送。"
+            ));
+            break;
+        }
 
         // 非主人轮次只接受本轮实际提供的工具。模型凭历史记忆硬调其他工具时
         // 直接丢弃该调用（不执行、不落盘），避免历史里留下悬空的 tool_calls。
@@ -762,7 +798,7 @@ where
             }
         }
         if result.tool_calls.is_empty() {
-            if stopped_normally {
+            if finish_reason == FinishReason::Stop || completed_tool_response {
                 if let Message::Assistant {
                     origin: Some(saved),
                     ..
@@ -771,11 +807,16 @@ where
                     saved.extra.insert("run_status".into(), json!("completed"));
                 }
             } else {
-                // 保留已生成的正文，但不能发布未正常结束的轮次中登记的附件。
-                incomplete_delivery = tool_ctx
+                let message = if tool_ctx
                     .desktop_delivery
                     .as_ref()
-                    .is_some_and(|delivery| delivery.has_selected());
+                    .is_some_and(|delivery| delivery.has_selected())
+                {
+                    "模型回复未正常结束，本轮登记的附件未发送。"
+                } else {
+                    "模型回复未正常结束，以上是部分回复。"
+                };
+                run_error = Some(anyhow::anyhow!(message));
             }
             persisted.push(assistant);
             break;
@@ -899,7 +940,7 @@ where
             }),
         ) if budget_error.is_none()
             && !blocked_tool_round
-            && !incomplete_delivery
+            && run_error.is_none()
             && !tool_execution_stopped(cancel) =>
         {
             delivery
@@ -929,7 +970,16 @@ where
         session.update_current_session(&pending)?;
     } else if budget_error.is_none() || persisted.len() > 1 {
         let pending = &mut persisted[committed..];
-        let snapshots = snapshots?;
+        let snapshots = match snapshots {
+            Ok(files) => files,
+            Err(error) => {
+                run_error = Some(error.context("附件保存失败，本轮登记的附件未发送"));
+                None
+            }
+        };
+        if let (Some(error), Some(message)) = (&run_error, pending.last_mut()) {
+            history::mark_failed(message, &format!("{error:#}"));
+        }
         if let Some(files) = snapshots.as_ref() {
             let Some(Message::Assistant {
                 content,
@@ -963,8 +1013,10 @@ where
             files.commit();
         }
         // 会话已提交，记录最后一轮真实用量，作为下一次请求的锚点。
-        if let Err(e) = session.record_request_usage(&last_round_model, &last_round_usage) {
-            log::warn!(target: "session", "记录请求用量失败: {e:#}");
+        if run_error.is_none() {
+            if let Err(e) = session.record_request_usage(&last_round_model, &last_round_usage) {
+                log::warn!(target: "session", "记录请求用量失败: {e:#}");
+            }
         }
     }
 
@@ -986,12 +1038,16 @@ where
         return Err(error);
     }
 
-    if incomplete_delivery || blocked_tool_round {
-        let message = if incomplete_delivery {
-            "模型回复未正常结束，本轮登记的附件未发送。"
-        } else {
-            "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。"
-        };
+    if let Some(error) = run_error {
+        on_event(EngineEvent::Error {
+            code: 1,
+            message: format!("{error:#}"),
+        });
+        return Err(error);
+    }
+
+    if blocked_tool_round {
+        let message = "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。";
         on_event(EngineEvent::Error {
             code: 1,
             message: message.into(),

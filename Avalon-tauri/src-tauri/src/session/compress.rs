@@ -67,6 +67,15 @@ pub fn build_transcript(messages: &[Message]) -> String {
                 if origin.as_ref().is_some_and(crate::session::MessageOrigin::is_stopped) {
                     blocks.push(format!("[#{seq} · assistant · {}]\n[本轮已停止]", short_time(time)));
                 }
+                if let Some(error) = origin
+                    .as_ref()
+                    .and_then(crate::session::MessageOrigin::run_error)
+                {
+                    blocks.push(format!(
+                        "[#{seq} · assistant · {}]\n[本轮失败：{error}]",
+                        short_time(time)
+                    ));
+                }
                 if let Some(calls) = tool_calls {
                     for call in calls {
                         let args = serde_json::to_string(&call.arguments)

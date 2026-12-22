@@ -399,6 +399,9 @@ fn render_history_messages(
                             format!("{content}\n\n[本轮已停止，以上是部分回复]")
                         };
                         out.push(json!({"role": "assistant", "content": content}));
+                    } else if let Some(error) = origin.as_ref().and_then(MessageOrigin::run_error) {
+                        let content = format!("{content}\n\n[本轮失败：{error}]");
+                        out.push(json!({"role": "assistant", "content": content.trim()}));
                     } else if let Some(summary) =
                         desktop_delivery_summary(origin.as_ref(), "desktop_delivery")
                     {

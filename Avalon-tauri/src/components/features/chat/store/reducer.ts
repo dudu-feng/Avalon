@@ -40,7 +40,9 @@ export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, ke
         id: delivery?.message_id ?? historyId,
         role: 'assistant',
         deliveryAttachments: delivery?.attachments,
-        status: m.origin?.run_status === 'stopped' ? 'stopped' : 'done',
+        status: m.origin?.run_status === 'failed' ? 'error'
+          : m.origin?.run_status === 'stopped' ? 'stopped' : 'done',
+        error: m.origin?.run_status === 'failed' ? m.origin.run_error ?? '本轮未完成' : undefined,
         thought: m.reasoning_content ?? '',
         content: m.content,
         tokenUsage: m.token_usage,

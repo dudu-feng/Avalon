@@ -284,6 +284,55 @@ describe("applyEvent 事件归约", () => {
     ]);
   });
 
+  it.each([
+    { name: "带正文及诊断", content: "已经生成的部分回复", thought: "原有思考", runError: "连接中断" },
+    { name: "仅思考及诊断", content: "", thought: "原有思考", runError: "连接中断" },
+    { name: "空正文及诊断", content: "", thought: "", runError: "连接中断" },
+    { name: "带正文但缺少诊断", content: "已经生成的部分回复", thought: "原有思考", runError: undefined },
+    { name: "仅思考但缺少诊断", content: "", thought: "原有思考", runError: undefined },
+    { name: "空正文且缺少诊断", content: "", thought: "", runError: undefined },
+  ])("failed 历史回放保留内容并显示错误：$name", ({ content, thought, runError }) => {
+    const messages = mapHistoryMessages([{
+      role: "assistant",
+      time: "2026-12-08-10:00:00",
+      content,
+      reasoning_content: thought,
+      token_usage: USAGE,
+      origin: { source: "desktop", run_status: "failed", run_error: runError },
+    }], "session", "cur");
+    const error = runError ?? "本轮未完成";
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ role: "assistant", content, thought, status: "error", error });
+    expect(renderToStaticMarkup(createElement(MessageBubble, { message: messages[0] }))).toContain(error);
+  });
+
+  it.each([
+    { name: "无 origin 的旧历史", origin: undefined, status: "done" },
+    { name: "无运行状态的旧历史", origin: { source: "desktop" }, status: "done" },
+    { name: "已完成历史", origin: { source: "desktop", run_status: "completed", run_error: "过期诊断" }, status: "done" },
+    { name: "已停止历史", origin: { source: "desktop", run_status: "stopped", run_error: "过期诊断" }, status: "stopped" },
+  ] as const)("历史回放保留原有状态语义：$name", ({ origin, status }) => {
+    const messages = mapHistoryMessages([{
+      role: "assistant",
+      time: "2026-12-08-10:00:00",
+      content: "原有正文",
+      reasoning_content: "原有思考",
+      token_usage: USAGE,
+      origin,
+    }], "session", "cur");
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      role: "assistant", content: "原有正文", thought: "原有思考", status, error: undefined,
+    });
+    const html = renderToStaticMarkup(createElement(MessageBubble, { message: messages[0] }));
+    expect(html).not.toContain("过期诊断");
+    expect(html).not.toContain("本轮未完成");
+    if (status === "stopped") expect(html).toContain("已停止");
+    else expect(html).not.toContain("已停止");
+  });
+
   it("压缩提示先 running，compress_done 回填失败原因", () => {
     applyEvent(store, { type: "compress_start" }, "desktop");
     expect(store.state.messages[0]?.role).toBe("compress");

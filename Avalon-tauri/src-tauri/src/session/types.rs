@@ -163,6 +163,15 @@ impl MessageOrigin {
         self.extra.get("run_status").and_then(Value::as_str) == Some("stopped")
     }
 
+    pub fn run_error(&self) -> Option<&str> {
+        (self.extra.get("run_status").and_then(Value::as_str) == Some("failed")).then(|| {
+            self.extra
+                .get("run_error")
+                .and_then(Value::as_str)
+                .unwrap_or("本轮未完成")
+        })
+    }
+
     /// 从旧 `meta` JSON 反序列化：识别已知字段，其余原样保留。
     pub fn from_value(value: Value) -> Self {
         let Value::Object(mut map) = value else {

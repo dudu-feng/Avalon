@@ -40,6 +40,22 @@ pub fn assistant_entry(result: &ChatResult, origin: &MessageOrigin) -> Message {
     }
 }
 
+/// 失败说明独立于模型正文保存，供历史界面、下一轮上下文及压缩转录读取。
+pub(super) fn mark_failed(message: &mut Message, error: &str) {
+    if let Message::Assistant {
+        origin: Some(origin),
+        ..
+    } = message
+    {
+        origin
+            .extra
+            .insert("run_status".into(), Value::String("failed".into()));
+        origin
+            .extra
+            .insert("run_error".into(), Value::String(error.into()));
+    }
+}
+
 /// 收尾时只保留能与真实工具结果配对的调用，避免下一次模型请求带上悬空调用。
 pub(super) fn mark_stopped(
     messages: &mut Vec<Message>,

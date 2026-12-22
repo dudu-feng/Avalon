@@ -226,6 +226,268 @@ fn assert_batch(messages: &[Message], expected: &[(&str, ToolExecutionStatus)]) 
     }
 }
 
+/// 重新从磁盘读取，检查模型上下文与后续压缩都保留失败事实。
+fn assert_failed_reply(fixture: &Fixture, body: &str, diagnostic: &str) {
+    let disk = fixture.on_disk();
+    let Some(Message::Assistant {
+        content,
+        tool_calls: None,
+        origin: Some(origin),
+        ..
+    }) = disk.messages.last()
+    else {
+        panic!("缺少失败的最终助手消息");
+    };
+    assert_eq!(content, body);
+    assert_eq!(origin.extra["run_status"], "failed");
+    assert!(origin.run_error().unwrap().contains(diagnostic));
+    assert!(!origin.extra.contains_key("desktop_delivery"));
+    assert!(!origin.extra.contains_key("channel_delivery_at"));
+    let projected = build_history_messages(&disk);
+    let last = projected.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains(body));
+    assert!(last.contains("本轮失败"));
+    assert!(last.contains(diagnostic));
+    let transcript = crate::session::compress::build_transcript(&disk.messages);
+    assert!(transcript.contains(diagnostic));
+}
+
+#[derive(Clone, Copy)]
+enum DeliveryFailureCase {
+    Snapshot,
+    Disconnect,
+    ReadTimeout,
+    TruncatedTool(Option<&'static str>),
+}
+
+async fn failed_delivery(case: DeliveryFailureCase) {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut fixture = Fixture::new(&provider);
+    if matches!(case, DeliveryFailureCase::ReadTimeout) {
+        fixture.llm = LlmState::new(1);
+    }
+    let tools = crate::tool::registry::ToolSet::new().with_config(fixture.config.clone());
+    let (_stop, mut cancel) = watch::channel(false);
+    let text_seen = Notify::new();
+    let run_finished = Notify::new();
+    let mut streamed = String::new();
+    let mut tool_calls = vec![];
+    let mut errors = vec![];
+    let run = async {
+        let result = fixture
+            .run(&tools, &mut cancel, |event| match event {
+                EngineEvent::MessageDelta { delta } => {
+                    streamed.push_str(&delta);
+                    text_seen.notify_one();
+                }
+                EngineEvent::ToolCall { tool_name, .. } => tool_calls.push(tool_name),
+                EngineEvent::Error { message, .. } => errors.push(message),
+                EngineEvent::Done { .. } => panic!("失败后不得发布 Done"),
+                _ => {}
+            })
+            .await;
+        run_finished.notify_one();
+        result
+    };
+    let service = async {
+        let (stream, _) = read_request(&provider).await;
+        respond_sse(stream, json!({"tool_calls":[sse_tool_call(0,"prepare","create_reply_file",json!({"name":"report.txt","content":"report body"}))]}), "tool_calls").await;
+        let (stream, request) = read_request(&provider).await;
+        let receipt: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let delta = json!({"content":"开始登记报告", "tool_calls":[sse_tool_call(0,"attach","attach_file",json!({"artifact_id":receipt["artifact_id"]}))]});
+        if let DeliveryFailureCase::TruncatedTool(reason) = case {
+            let chunk = json!({"choices":[{"delta":delta,"finish_reason":reason}]});
+            respond(
+                stream,
+                "200 OK",
+                "text/event-stream",
+                &format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+            .await;
+            return;
+        }
+        respond_sse(stream, delta, "tool_calls").await;
+        text_seen.notified().await;
+        let (mut stream, _) = read_request(&provider).await;
+        match case {
+            DeliveryFailureCase::Snapshot => {
+                let root = fixture.vision.file_store().root();
+                assert!(!root.exists());
+                std::fs::write(root, b"fixture obstruction").unwrap();
+                respond_sse(stream, json!({"content":"已附上报告"}), "stop").await;
+            }
+            DeliveryFailureCase::Disconnect | DeliveryFailureCase::ReadTimeout => {
+                let delta = json!({"choices":[{"delta":{"content":"报告开头","reasoning_content":"正在核对"},"finish_reason":null}]});
+                let part = format!("data: {delta}\n\n");
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",part.len()+1000);
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(part.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                text_seen.notified().await;
+                if matches!(case, DeliveryFailureCase::ReadTimeout) {
+                    run_finished.notified().await;
+                }
+                stream.shutdown().await.unwrap();
+            }
+            DeliveryFailureCase::TruncatedTool(_) => unreachable!(),
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run, service)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(errors.len(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), provider.accept())
+            .await
+            .is_err(),
+        "失败后不得继续请求模型"
+    );
+    let (body, diagnostic) = match case {
+        DeliveryFailureCase::Snapshot => ("已附上报告", "附件保存失败"),
+        DeliveryFailureCase::Disconnect | DeliveryFailureCase::ReadTimeout => {
+            ("报告开头", "附件未发送")
+        }
+        DeliveryFailureCase::TruncatedTool(_) => ("开始登记报告", "本轮调用未执行"),
+    };
+    assert!(streamed.ends_with(body));
+    assert_failed_reply(&fixture, body, diagnostic);
+    if matches!(case, DeliveryFailureCase::TruncatedTool(_)) {
+        assert_eq!(tool_calls, ["create_reply_file"]);
+        let disk = fixture.on_disk();
+        assert!(!disk
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::Tool { name, .. } if name == "attach_file")));
+        assert!(!fixture.vision.file_store().root().exists());
+    } else {
+        assert_eq!(tool_calls, ["create_reply_file", "attach_file"]);
+    }
+    if matches!(
+        case,
+        DeliveryFailureCase::Disconnect | DeliveryFailureCase::ReadTimeout
+    ) {
+        assert!(
+            matches!(fixture.on_disk().messages.last(),Some(Message::Assistant {reasoning_content:Some(thought),..}) if thought=="正在核对")
+        );
+        assert!(fixture
+            .vision
+            .file_store()
+            .root()
+            .read_dir()
+            .map_or(true, |mut entries| entries.next().is_none()));
+    }
+}
+
+#[tokio::test]
+async fn truncated_tool_calls_never_execute_or_publish_delivery() {
+    for reason in [
+        Some("length"),
+        None,
+        Some("content_filter"),
+        Some("unknown"),
+        Some("stop"),
+    ] {
+        failed_delivery(DeliveryFailureCase::TruncatedTool(reason)).await;
+    }
+}
+
+#[tokio::test]
+async fn snapshot_failure_preserves_final_reply_and_failure_history() {
+    failed_delivery(DeliveryFailureCase::Snapshot).await;
+}
+
+#[tokio::test]
+async fn stream_disconnect_preserves_partial_reply_and_failure_history() {
+    failed_delivery(DeliveryFailureCase::Disconnect).await;
+}
+
+#[tokio::test]
+async fn stream_read_timeout_preserves_partial_reply_and_failure_history() {
+    failed_delivery(DeliveryFailureCase::ReadTimeout).await;
+}
+
+#[tokio::test]
+async fn first_response_disconnect_keeps_streamed_content_and_question() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::new(&provider);
+    let tools = FixtureTools::default();
+    let (_stop, mut cancel) = watch::channel(false);
+    let text_seen = Notify::new();
+    let run = fixture.run(&tools, &mut cancel, |event| match event {
+        EngineEvent::MessageDelta { .. } => text_seen.notify_one(),
+        EngineEvent::Done { .. } | EngineEvent::ToolCall { .. } => {
+            panic!("失败响应不能执行工具或完成")
+        }
+        _ => {}
+    });
+    let service = async {
+        let (mut stream, _) = read_request(&provider).await;
+        let delta = json!({"choices":[{"delta":{"content":"尚未完成的回答","reasoning_content":"分析中"},"finish_reason":null}]});
+        let part = format!("data: {delta}\n\n");
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",part.len()+1000);
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream.write_all(part.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        text_seen.notified().await;
+        stream.shutdown().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run, service)
+    })
+    .await
+    .unwrap();
+    assert!(format!("{:#}", result.unwrap_err()).contains("读取流失败"));
+    let disk = fixture.on_disk();
+    assert_eq!(disk.messages.len(), 2);
+    assert!(matches!(&disk.messages[0],Message::User {content,..} if content=="fixture question"));
+    assert!(
+        matches!(&disk.messages[1],Message::Assistant {reasoning_content:Some(thought),..} if thought=="分析中")
+    );
+    assert_failed_reply(&fixture, "尚未完成的回答", "读取流失败");
+}
+
+#[tokio::test]
+async fn failed_first_model_request_keeps_the_question_and_failure() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::new(&provider);
+    let tools = FixtureTools::default();
+    let (_stop, mut cancel) = watch::channel(false);
+    let run = fixture.run(&tools, &mut cancel, |event| {
+        assert!(!matches!(
+            event,
+            EngineEvent::Done { .. } | EngineEvent::ToolCall { .. }
+        ));
+    });
+    let service = async {
+        let (stream, _) = read_request(&provider).await;
+        respond(
+            stream,
+            "500 Internal Server Error",
+            "text/plain",
+            "fixture initial failure",
+        )
+        .await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run, service)
+    })
+    .await
+    .unwrap();
+    assert!(format!("{:#}", result.unwrap_err()).contains("fixture initial failure"));
+    let disk = fixture.on_disk();
+    assert_eq!(disk.messages.len(), 2);
+    assert!(matches!(&disk.messages[0],Message::User {content,..} if content=="fixture question"));
+    assert_failed_reply(&fixture, "", "fixture initial failure");
+}
+
 #[tokio::test]
 async fn desktop_delivery_commits_and_survives_compression() {
     file_delivery(false, false, Some("stop")).await;
@@ -382,7 +644,12 @@ async fn file_delivery(feishu: bool, image: bool, finish: Option<&str>) {
 
         let (stream, _) = read_request(&provider).await;
         if let Some(reason) = finish {
-            respond_sse(stream, json!({}), reason).await;
+            let delta = if reason == "stop" {
+                json!({})
+            } else {
+                json!({"content":"已附上报告"})
+            };
+            respond_sse(stream, delta, reason).await;
         } else {
             respond(
                 stream,
@@ -403,16 +670,30 @@ async fn file_delivery(feishu: bool, image: bool, finish: Option<&str>) {
     if finish != Some("stop") {
         assert!(result.unwrap_err().to_string().contains("附件未发送"));
         assert!(delivered.is_none());
-        let disk = fixture.on_disk();
-        let Some(Message::Assistant {
-            origin: Some(origin),
-            ..
-        }) = disk.messages.last()
-        else {
-            panic!("缺少最后一轮记录");
+        assert_failed_reply(
+            &fixture,
+            if finish.is_some() {
+                "已附上报告"
+            } else {
+                ""
+            },
+            "附件未发送",
+        );
+        let (_stop, mut followup_cancel) = watch::channel(false);
+        let followup = fixture.run(&tools, &mut followup_cancel, |_| {});
+        let service = async {
+            let (stream, request) = read_request(&provider).await;
+            let messages = request["messages"].as_array().unwrap();
+            let previous_reply = &messages[messages.len() - 2]["content"];
+            assert!(previous_reply.as_str().unwrap().contains("附件未发送"));
+            respond_sse(stream, json!({"content":"上次附件未交付"}), "stop").await;
         };
-        assert!(!origin.extra.contains_key("desktop_delivery"));
-        assert!(!origin.extra.contains_key("channel_delivery_at"));
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(followup, service)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), RunOutcome::Completed);
         return;
     }
     assert_eq!(result.unwrap(), RunOutcome::Completed);
@@ -735,9 +1016,11 @@ async fn tool_batch_is_on_disk_in_model_order_before_failed_second_request() {
     let Err(error) = result else {
         panic!("expected second request to fail");
     };
-    assert!(error.to_string().contains("fixture provider failure"));
+    assert!(format!("{error:#}").contains("fixture provider failure"));
     assert_eq!(completions, ["fast", "slow"]);
-    assert_batch(&fixture.on_disk().messages, &expected);
+    let disk = fixture.on_disk();
+    assert_batch(&disk.messages[..disk.messages.len() - 1], &expected);
+    assert_failed_reply(&fixture, "", "fixture provider failure");
 }
 
 #[tokio::test]
