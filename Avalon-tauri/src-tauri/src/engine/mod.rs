@@ -576,7 +576,8 @@ impl Engine {
     }
 
     /// 初始化会话（active 复用 / 否则新建）—— 调用方在 run 前触发（决策 D3）
-    pub fn init_session(&self) -> Result<()> {
+    pub async fn init_session(&self) -> Result<()> {
+        let _permit = self.queue.acquire(0).await;
         self.session.init_session()
     }
 
@@ -811,12 +812,14 @@ impl Engine {
     }
 
     /// 删除归档会话（目录 + 向量库 chunk）
-    pub fn delete_session(&self, id: &str) -> Result<()> {
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
+        let _permit = self.queue.acquire(0).await;
         self.session.delete_session(id)
     }
 
     /// 重命名会话标题
-    pub fn rename_session(&self, id: &str, title: &str) -> Result<()> {
+    pub async fn rename_session(&self, id: &str, title: &str) -> Result<()> {
+        let _permit = self.queue.acquire(0).await;
         self.session.rename_session(id, title)
     }
 }

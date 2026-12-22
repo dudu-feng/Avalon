@@ -91,7 +91,7 @@ impl Scheduler {
                 },
             );
 
-            if let Err(e) = engine.init_session() {
+            if let Err(e) = engine.init_session().await {
                 log::warn!(target: "scheduler", "初始化主会话失败 {}: {e:#}", task.id);
             }
 

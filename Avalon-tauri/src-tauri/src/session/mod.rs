@@ -154,3 +154,15 @@ pub trait SessionStore: Send + Sync {
 pub fn now_id_ts() -> String {
     chrono::Local::now().format("%Y-%m-%d-%H_%M_%S").to_string()
 }
+
+/// 兼容旧 ID 和同秒分配后缀；引用始终保留完整 ID。
+pub fn session_timestamp(id: &str) -> &str {
+    let ts = id.split_once('_').map(|x| x.1).unwrap_or(id);
+    if let Some((base, suffix)) = ts.rsplit_once('-') {
+        if suffix.len() >= 6 && suffix.bytes().all(|b| b.is_ascii_digit())
+            && chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d-%H_%M_%S").is_ok() {
+            return base;
+        }
+    }
+    ts
+}

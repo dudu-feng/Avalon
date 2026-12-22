@@ -20,6 +20,8 @@ export function createStore(): ChatStore {
     initDone: false,
     epoch: 0,
     usageRequestId: 0,
+    sessionsRequestId: 0,
+    sessionFingerprint: '',
     idSeq: 0,
     stopRequested: false,
     // subscribe / getSnapshot 在创建时固化为稳定引用：useSyncExternalStore 要求每次渲染
@@ -74,11 +76,11 @@ export function setState(
   store.listeners.forEach((l) => l());
 }
 
-/** sessions 的唯一写入口：activeId 顺带由列表推导（后端保证 active 唯一且置顶） */
+/** 列表刷新优先沿用已确认的时间线身份，避免旧侧栏快照改变发送目标。 */
 export function setSessions(store: ChatStore, sessions: SessionMeta[]) {
   setState(store, {
     sessions,
-    activeId: sessions.find((s) => s.status === 'active')?.id ?? '',
+    activeId: store.state.sessionUncertain ? '' : (store.state.historySessionId || sessions.find((s) => s.status === 'active')?.id || ''),
     sessionsLoading: false,
   });
 }

@@ -118,12 +118,7 @@ impl FileSessionStore {
     /// 阶段记忆不向量化；归档普通块虽然已从当前 compressed 移除，但其向量 doc
     /// 必须保留/重建，否则永恒会话的远期记忆无法检索。
     fn reindex_from_data(&self, data: &SessionData) -> Result<usize> {
-        let channel = data.id.split_once('_').map(|(c, _)| c).unwrap_or("");
-        let timestamp = data
-            .id
-            .strip_prefix(&format!("{channel}_"))
-            .unwrap_or(&data.id)
-            .to_string();
+        let timestamp = self.doc_timestamp(&data.id);
         let mut count = 0;
         let mut inserted: std::collections::HashSet<String> = std::collections::HashSet::new();
 

@@ -59,6 +59,7 @@ export function useChatActions() {
       renameSession: (id: string, title: string) =>
         chatStore.renameSession(store, id, title),
       loadEarlier: () => chatStore.loadEarlier(store),
+      retrySession: () => chatStore.retrySession(store),
     }),
     [store],
   );

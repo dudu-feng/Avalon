@@ -26,6 +26,7 @@ impl FileSessionStore {
     /// 返回是否实际写入压缩块；空会话、没有可压缩的旧轮次或摘要为空时返回 false。
     pub(super) async fn compress(&self, protected_tail: usize) -> Result<bool> {
         let mut data = self.read_current()?;
+        self.recover_uncommitted_raw(&data.id, data.compress_round)?;
         if data.messages.is_empty() {
             log::debug!(target: "session", "当前会话为空，无需压缩。");
             return Ok(false);
@@ -94,7 +95,14 @@ impl FileSessionStore {
         data.messages = retained;
         data.stats.last_input_tokens = 0;
         data.stats.last_output_tokens = 0;
-        self.write_current(&data)?;
+        if let Err(error) = self.write_current(&data) {
+            let path = self.history_dir().join(&data.id).join("raw").join(format!("{round}.json"));
+            // 只移除本次创建且尚未提交的块；失败遗留由下一次受控压缩隔离。
+            if let Err(cleanup) = std::fs::remove_file(path) {
+                log::warn!(target: "session", "未提交块清理失败: {cleanup}");
+            }
+            return Err(error);
+        }
 
         // 6. 同步向量库（best-effort）：压缩块此时已落盘，向量写入失败只影响检索，
         //    不能反过来把调用方判成“压缩失败”——否则预检会拿旧上下文继续请求。

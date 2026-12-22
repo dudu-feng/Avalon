@@ -266,7 +266,7 @@ impl MessageHandler {
         pending: Vec<ChatAttachment>,
         deadline: Instant,
     ) -> Result<()> {
-        self.engine.init_session()?;
+        self.engine.init_session().await?;
         let attachment_owner = self.contacts.owner_open_id("qq").as_deref()
             == Some(msg.sender_open_id.as_str())
             && msg.attachment_target(true).is_some();

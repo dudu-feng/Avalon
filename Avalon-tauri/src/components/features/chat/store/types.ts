@@ -29,6 +29,8 @@ export interface ChatState {
   initialLoading: boolean;
   resetting: boolean;
   switching: boolean;
+  sessionError: string | null;
+  sessionUncertain: boolean;
   sessions: SessionMeta[];
   sessionsLoading: boolean;
   /** 渐进式加载历史游标：当前已加载的最早块号 / 是否还有更早块 / 是否正在加载更早 */
@@ -50,6 +52,8 @@ export const UI_KEYS = [
   'initialLoading',
   'resetting',
   'switching',
+  'sessionError',
+  'sessionUncertain',
   'sessions',
   'sessionsLoading',
   'earliestChunk',
@@ -73,6 +77,8 @@ export function toUiSnapshot(state: ChatState): ChatUiState {
     initialLoading: state.initialLoading,
     resetting: state.resetting,
     switching: state.switching,
+    sessionError: state.sessionError,
+    sessionUncertain: state.sessionUncertain,
     sessions: state.sessions,
     sessionsLoading: state.sessionsLoading,
     earliestChunk: state.earliestChunk,
@@ -98,6 +104,8 @@ export interface ChatStore {
   epoch: number;
   /** 上下文用量刷新序号，旧请求晚返回时不覆盖当前值。 */
   usageRequestId: number;
+  sessionsRequestId: number;
+  sessionFingerprint: string;
   /** msg-* 计数器（桶内自增，不再是组件 useRef —— 卸载重挂不再从 1 重来） */
   idSeq: number;
   /** 本轮是否已请求停止，用于收尾时重拉后端保存的部分回复及工具结果。 */
@@ -118,6 +126,8 @@ export const INITIAL_STATE: ChatState = {
   initialLoading: true,
   resetting: false,
   switching: false,
+  sessionError: null,
+  sessionUncertain: false,
   sessions: [],
   sessionsLoading: true,
   historySessionId: '',

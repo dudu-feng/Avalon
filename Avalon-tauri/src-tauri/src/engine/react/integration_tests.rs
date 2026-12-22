@@ -1,3 +1,5 @@
+mod recovery;
+
 use std::{path::PathBuf, sync::Arc};
 
 use tokio::{
@@ -262,7 +264,12 @@ enum DeliveryFailureCase {
 
 async fn failed_delivery(case: DeliveryFailureCase) {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut fixture = Fixture::new(&provider);
+    let marker = "REVIEW3_PATH_567";
+    let mut fixture = Fixture::with_config(&provider, |cfg| {
+        if matches!(case, DeliveryFailureCase::Snapshot) {
+            cfg.paths.file_root = cfg.paths.data_root.join(marker);
+        }
+    });
     if matches!(case, DeliveryFailureCase::ReadTimeout) {
         fixture.llm = LlmState::new(1);
     }
@@ -359,6 +366,28 @@ async fn failed_delivery(case: DeliveryFailureCase) {
     };
     assert!(streamed.ends_with(body));
     assert_failed_reply(&fixture, body, diagnostic);
+    if matches!(case, DeliveryFailureCase::Snapshot) {
+        assert!(format!("{:#}", result.unwrap_err()).contains(marker));
+        assert!(!errors.join(" ").contains(marker));
+        let disk = fixture.on_disk();
+        assert!(!serde_json::to_string(&disk).unwrap().contains(marker));
+        assert!(!crate::session::compress::build_transcript(&disk.messages).contains(marker));
+        let next_tools = FixtureTools::default();
+        let next = fixture.run(&next_tools, &mut cancel, |_| {});
+        let service = async {
+            let (stream, request) = read_request(&provider).await;
+            respond_sse(stream, json!({"content":"继续回复"}), "stop").await;
+            request
+        };
+        let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(next, service)
+        }).await.unwrap();
+        outcome.unwrap();
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("附件保存失败"));
+        assert!(messages.contains("附件未发送"));
+        assert!(!messages.contains(marker));
+    }
     if matches!(case, DeliveryFailureCase::TruncatedTool(_)) {
         assert_eq!(tool_calls, ["create_reply_file"]);
         let disk = fixture.on_disk();
@@ -451,7 +480,7 @@ async fn first_response_disconnect_keeps_streamed_content_and_question() {
     assert!(
         matches!(&disk.messages[1],Message::Assistant {reasoning_content:Some(thought),..} if thought=="分析中")
     );
-    assert_failed_reply(&fixture, "尚未完成的回答", "读取流失败");
+    assert_failed_reply(&fixture, "尚未完成的回答", "模型请求失败");
 }
 
 #[tokio::test]
@@ -485,7 +514,7 @@ async fn failed_first_model_request_keeps_the_question_and_failure() {
     let disk = fixture.on_disk();
     assert_eq!(disk.messages.len(), 2);
     assert!(matches!(&disk.messages[0],Message::User {content,..} if content=="fixture question"));
-    assert_failed_reply(&fixture, "", "fixture initial failure");
+    assert_failed_reply(&fixture, "", "模型请求失败");
 }
 
 #[tokio::test]
@@ -1020,7 +1049,7 @@ async fn tool_batch_is_on_disk_in_model_order_before_failed_second_request() {
     assert_eq!(completions, ["fast", "slow"]);
     let disk = fixture.on_disk();
     assert_batch(&disk.messages[..disk.messages.len() - 1], &expected);
-    assert_failed_reply(&fixture, "", "fixture provider failure");
+    assert_failed_reply(&fixture, "", "模型请求失败");
 }
 
 #[tokio::test]

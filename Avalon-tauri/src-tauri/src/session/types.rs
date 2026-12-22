@@ -163,12 +163,22 @@ impl MessageOrigin {
         self.extra.get("run_status").and_then(Value::as_str) == Some("stopped")
     }
 
+    /// 只返回固定说明；旧记录的技术后缀不进入界面、上下文或压缩转录。
+    pub fn public_run_error(raw: &str) -> &'static str {
+        const MESSAGES: &[&str] = &[
+            "模型请求失败，本轮登记的附件未发送",
+            "模型请求失败，本轮回复未完成",
+            "模型工具调用未正常结束，本轮调用未执行，登记的附件未发送。",
+            "模型回复未正常结束，本轮登记的附件未发送。",
+            "模型回复未正常结束，以上是部分回复。",
+            "附件保存失败，本轮登记的附件未发送",
+        ];
+        MESSAGES.iter().copied().find(|message| raw.starts_with(message)).unwrap_or("本轮未完成")
+    }
+
     pub fn run_error(&self) -> Option<&str> {
         (self.extra.get("run_status").and_then(Value::as_str) == Some("failed")).then(|| {
-            self.extra
-                .get("run_error")
-                .and_then(Value::as_str)
-                .unwrap_or("本轮未完成")
+            Self::public_run_error(self.extra.get("run_error").and_then(Value::as_str).unwrap_or_default())
         })
     }
 
@@ -1071,7 +1081,7 @@ impl SessionData {
     /// 新建活跃会话（id = {channel}_{timestamp}）
     pub fn new_active(id: String) -> Self {
         // 初始标题 = id 的时间戳部分（去掉 {channel}_ 前缀），归档时若未手动改名则被首条消息覆盖
-        let title = id.split_once('_').map(|x| x.1).unwrap_or(id.as_str()).to_string();
+        let title = super::session_timestamp(&id).to_string();
         Self {
             id,
             status: SessionStatus::Active,

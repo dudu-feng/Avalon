@@ -13,6 +13,8 @@ mod index;
 pub(crate) mod maintenance_ops;
 mod migration;
 mod recall;
+#[cfg(test)]
+mod recovery_tests;
 
 pub(crate) use maintenance_ops::{
     ChunkMigrationMode, ChunkMigrationProgress, ChunkMigrationStats,
@@ -62,11 +64,7 @@ impl FileSessionStore {
     ///
     /// 旧 id 可能以 app / feishu / qq 开头，迁移后仍保留原 id，不能按 main_ 硬切。
     fn doc_timestamp(&self, session_id: &str) -> String {
-        session_id
-            .split_once('_')
-            .map(|(_, ts)| ts)
-            .unwrap_or(session_id)
-            .to_string()
+        super::session_timestamp(session_id).to_string()
     }
 
     /// 标题为「初始时间戳占位」或空时，用首条 user 消息截断生成（归档前调用，因 compress 会清空 messages）
@@ -93,26 +91,70 @@ impl FileSessionStore {
 
     /// 按 id 找到会话：优先 current（活跃副本比 history index 新），否则 history index
     fn locate_session(&self, id: &str) -> Result<SessionData> {
-        let current = self.session_path().join("current");
-        if current.is_dir() {
-            for entry in std::fs::read_dir(&current).with_context(|| "读取 current 目录失败")? {
-                let path = entry.context("读取 current 条目失败")?.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                if let Ok(data) = self.read_session_file(&path) {
-                    if data.id == id {
-                        return Ok(data);
-                    }
+        let current = self.read_current()?;
+        if current.id == id && current.status == SessionStatus::Active { return Ok(current); }
+        let index = self.history_dir().join(id).join("index.json");
+        if index.is_file() {
+            let data = self.read_session_file(&index)?;
+            anyhow::ensure!(data.id == id, "会话索引 ID 与目录不符");
+            return Ok(data);
+        }
+        Err(anyhow::anyhow!("会话 '{id}' 不存在"))
+    }
+
+    /// 先保留旧会话的完整归档，调用方负责最终替换 current。
+    async fn prepare_archive(&self) -> Result<Option<SessionData>> {
+        let data = self.read_current()?;
+        if data.id.is_empty() { return Ok(None); }
+        if !session_empty(&data) {
+            self.ensure_title()?;
+            if let Err(e) = self.compress_session().await {
+                log::warn!(target: "session", "归档压缩失败，保留原文: {e:#}");
+            }
+            let mut saved = self.read_current()?;
+            saved.status = SessionStatus::Archived;
+            self.write_session_index(&saved)?;
+            return Ok(Some(saved));
+        }
+        Ok(Some(data))
+    }
+
+    fn cleanup_empty_session(&self, data: &SessionData) {
+        if !session_empty(data) { return; }
+        let dir = self.history_dir().join(&data.id);
+        // 有 raw、工具或其他恢复材料时不以空会话名义递归删除。
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let entries: Result<Vec<_>, _> = entries.collect();
+            if let Ok(entries) = entries {
+                if entries.iter().all(|e| e.file_name() == "index.json") {
+                    let _ = std::fs::remove_file(dir.join("index.json"));
+                    let _ = std::fs::remove_dir(dir);
                 }
             }
         }
+    }
 
-        let index = self.history_dir().join(id).join("index.json");
-        if index.is_file() {
-            return self.read_session_file(&index);
+    fn finish_current_commit(&self, data: &SessionData, previous: Option<&SessionData>) {
+        if let Err(e) = self.write_session_index(data) {
+            // current 已提交，不让调用者误以为切换没发生；列表直接以 current 为准。
+            log::warn!(target: "session", "会话已提交，索引将在初始化时重试: {e:#}");
         }
-        Err(anyhow::anyhow!("会话 '{id}' 不存在"))
+        if let Some(previous) = previous { self.cleanup_empty_session(previous); }
+    }
+
+    fn reconcile_current_index(&self, data: &SessionData) -> Result<()> {
+        let path = self.history_dir().join(&data.id).join("index.json");
+        match self.read_session_file(&path) {
+            Ok(saved) if saved.id == data.id && saved.status == data.status && saved.title == data.title => return Ok(()),
+            Ok(saved) => {
+                anyhow::ensure!(saved.id == data.id, "会话索引 ID 与目录不符");
+                self.preserve_file(&path, "recovery", false)?;
+            }
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound) => {},
+            Err(e) if e.downcast_ref::<serde_json::Error>().is_some() => { self.preserve_file(&path, "recovery", false)?; },
+            Err(e) => return Err(e),
+        }
+        self.write_session_index(data)
     }
 
     /// 全部会话元信息：history 存档 + current 活跃，按 id 倒序去重
@@ -131,26 +173,23 @@ impl FileSessionStore {
                     continue;
                 }
                 if let Ok(data) = self.read_session_file(&index) {
-                    if !data.id.is_empty() {
+                    if data.id == dir.file_name().unwrap_or_default().to_string_lossy()
+                        && !(data.status == SessionStatus::Inactive && session_empty(&data)) {
                         by_id.insert(data.id.clone(), meta_from(&data));
                     }
                 }
             }
         }
 
-        let current = self.session_path().join("current");
-        if current.is_dir() {
-            for entry in std::fs::read_dir(&current).with_context(|| "读取 current 目录失败")? {
-                let path = entry.context("读取 current 条目失败")?.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                if let Ok(data) = self.read_session_file(&path) {
-                    if data.status == SessionStatus::Active && !data.id.is_empty() {
-                        by_id.insert(data.id.clone(), meta_from(&data));
-                    }
-                }
+        let current = self.read_current()?;
+        for meta in by_id.values_mut() {
+            if meta.status == SessionStatus::Active && meta.id != current.id {
+                // 无法证明旧 Active 快照完整，先保留为待恢复，不自动开放删除。
+                meta.status = SessionStatus::Inactive;
             }
+        }
+        if current.status == SessionStatus::Active && !current.id.is_empty() {
+            by_id.insert(current.id.clone(), meta_from(&current));
         }
 
         let mut out: Vec<SessionMeta> = by_id.into_values().collect();
@@ -162,9 +201,9 @@ impl FileSessionStore {
 #[async_trait]
 impl SessionStore for FileSessionStore {
     fn init_session(&self) -> Result<()> {
-        let data = self.read_current()?;
+        let data = self.recover_current()?;
         if data.status == SessionStatus::Active && !data.id.is_empty() {
-            log::debug!(target: "session", "已识别到上次会话，继续上次对话。");
+            self.reconcile_current_index(&data)?;
             return Ok(());
         }
         self.create_active_session()?;
@@ -172,13 +211,14 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn create_session(&self) -> Result<SessionData> {
-        // ① 归档当前（若非空；空会话会被跳过）
-        let current = self.read_current()?;
-        if current.status == SessionStatus::Active && !current.id.is_empty() {
-            self.save_current_session().await?;
-        }
-        // ② 新建 active 会话（写 current + history 初始存档）
-        self.create_active_session()
+        let mut fresh = self.allocate_session(&super::now_id_ts())?;
+        fresh.status = SessionStatus::Inactive;
+        self.write_session_index(&fresh)?;
+        let previous = self.prepare_archive().await?;
+        fresh.status = SessionStatus::Active;
+        self.write_current(&fresh)?;
+        self.finish_current_commit(&fresh, previous.as_ref());
+        Ok(fresh)
     }
 
     fn get_current_session(&self) -> Result<SessionData> {
@@ -248,34 +288,10 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn save_current_session(&self) -> Result<()> {
-        let mut data = self.read_current()?;
-        if data.id.is_empty() {
-            log::debug!(target: "session", "当前无会话可归档。");
-            return Ok(());
-        }
-
-        // 空会话（从未有内容）：不归档，清理 history 占位目录 + 重置 current
-        if data.messages.is_empty() && data.compressed.is_empty() && data.super_compressed.is_none() {
-            let dir = self.history_dir().join(&data.id);
-            if dir.is_dir() {
-                std::fs::remove_dir_all(&dir)
-                    .with_context(|| format!("清理空会话目录失败: {}", dir.display()))?;
-            }
-            self.write_current(&SessionData::empty())?;
-            log::debug!(target: "session", "当前会话为空，跳过归档。");
-            return Ok(());
-        }
-
-        self.ensure_title()?;
-        // 归档时把全部未压缩消息压成摘要；压缩失败时保留原文随 index 一起存档。
-        // 压缩失败不能阻断归档：否则模型没配好时连新建 / 切换会话都做不了。
-        if let Err(e) = self.compress_session().await {
-            log::warn!(target: "session", "归档压缩失败，保留未压缩原文: {e:#}");
-        }
-        data = self.read_current()?;
-        data.status = SessionStatus::Archived;
-        self.write_session_index(&data)?;
-        self.write_current(&SessionData::empty())
+        let previous = self.prepare_archive().await?;
+        self.write_current(&SessionData::empty())?;
+        if let Some(data) = previous.as_ref() { self.cleanup_empty_session(data); }
+        Ok(())
     }
 
     fn rebuild_index(
@@ -286,55 +302,23 @@ impl SessionStore for FileSessionStore {
     }
 
     fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
-        let mut out = Vec::new();
-        let history = self.history_dir();
-        if history.is_dir() {
-            for entry in
-                std::fs::read_dir(&history).with_context(|| "读取 history 目录失败")?
-            {
-                let dir = entry.context("读取 history 条目失败")?.path();
-                if !dir.is_dir() {
-                    continue;
-                }
-                let index = dir.join("index.json");
-                if index.is_file() {
-                    if let Ok(data) = self.read_session_file(&index) {
-                        // 统一会话：所有来源共用一个列表，不再按 channel 前缀过滤
-                        out.push(meta_from(&data));
-                    }
-                }
-            }
-        }
-        // 按 id 倒序（id 字典序 = 时间序，最新在前；前端再自行置顶 active）
-        out.sort_by(|a, b| b.id.cmp(&a.id));
-        Ok(out)
+        self.all_session_metas()
     }
 
     async fn switch_session(&self, id: &str) -> Result<SessionData> {
         ensure_safe_session_id(id)?;
-        // ① 目标会话必须存在（archived index）
-        let src = self.history_dir().join(id).join("index.json");
-        if !src.is_file() {
-            return Err(anyhow::anyhow!("会话 '{id}' 不存在"));
-        }
-
-        // 已是当前会话则直接返回（防御性，前端已拦截）
         let current = self.read_current()?;
-        if current.id == id {
-            return Ok(current);
-        }
-
+        if current.id == id && current.status == SessionStatus::Active { return Ok(current); }
+        let src = self.history_dir().join(id).join("index.json");
         let mut target = self.read_session_file(&src)?;
-
-        // ② 归档当前（若非空）
-        if current.status == SessionStatus::Active && !current.id.is_empty() {
-            self.save_current_session().await?;
-        }
-
-        // ③ 目标 status 改 active：写回 history index（存档备份，可容错回档）+ 写 current（进行中）
-        target.status = SessionStatus::Active;
+        anyhow::ensure!(target.id == id, "会话索引 ID 与目录不符");
+        // 目标仍作为可恢复归档保存，提交前不把它宣告为 active。
+        target.status = SessionStatus::Archived;
         self.write_session_index(&target)?;
+        let previous = self.prepare_archive().await?;
+        target.status = SessionStatus::Active;
         self.write_current(&target)?;
+        self.finish_current_commit(&target, previous.as_ref());
         Ok(target)
     }
 
@@ -356,14 +340,8 @@ impl SessionStore for FileSessionStore {
         ensure_safe_session_id(id)?;
         let data = self.locate_session(id)?;
         let mut messages = Vec::new();
-        for n in self.raw_chunk_nums(id)? {
-            let path = self.history_dir().join(id).join("raw").join(format!("{n}.json"));
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("读取 raw 文件失败: {}", path.display()))?;
-            let chunk = serde_json::from_str::<RawChunkContent>(&content)
-                .with_context(|| format!("解析 raw 文件失败: {}", path.display()))?
-                .into_messages();
-            messages.extend(chunk);
+        for n in self.committed_chunk_nums(id, data.compress_round)? {
+            messages.extend(self.read_raw_chunk(id, n)?);
         }
         // raw 块是压缩前的历史，data.messages 是尚未压缩的尾部
         messages.extend(data.messages);
@@ -411,47 +389,33 @@ impl SessionStore for FileSessionStore {
         let dir = self.history_dir().join(id);
         let index = dir.join("index.json");
 
+        let current = self.read_current()?;
+        anyhow::ensure!(current.id != id, "当前会话不能删除");
         // 仅归档会话可删除（active 会话的 index 在 current / 或为占位，raw 需保留）
         let archived = index.is_file()
             && self
                 .read_session_file(&index)
-                .map(|d| d.status == SessionStatus::Archived)
+                .map(|d| d.id == id && d.status == SessionStatus::Archived)
                 .unwrap_or(false);
         if !archived {
             return Err(anyhow::anyhow!("会话 '{id}' 非归档状态，无法删除"));
         }
 
-        // ① 清理向量库该会话全部 chunk：当前 compressed + 归档 chunks。
-        //    阶段记忆不向量化，无需处理。
-        if let Ok(data) = self.read_session_file(&index) {
-            let mut ids: Vec<String> = data
-                .compressed
-                .iter()
-                .map(|c| format!("{id}_chunk_{}", c.chunk))
-                .collect();
-            let chunk_dir = dir.join("chunks");
-            if chunk_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&chunk_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                            continue;
-                        }
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            if let Ok(chunk) = serde_json::from_str::<
-                                crate::session::types::CompressedChunk,
-                            >(&content)
-                            {
-                                ids.push(format!("{id}_chunk_{}", chunk.chunk));
-                            }
-                        }
-                    }
-                }
+        let data = self.read_session_file(&index)?;
+        let mut ids: Vec<String> = data.compressed.iter().map(|c| format!("{id}_chunk_{}", c.chunk)).collect();
+        let chunk_dir = dir.join("chunks");
+        if chunk_dir.try_exists()? {
+            for entry in std::fs::read_dir(&chunk_dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+                let content = std::fs::read_to_string(&path)?;
+                let chunk: CompressedChunk = serde_json::from_str(&content)?;
+                ids.push(format!("{id}_chunk_{}", chunk.chunk));
             }
-            ids.sort();
-            ids.dedup();
-            let _ = self.vector.batch_delete(&ids);
         }
+        ids.sort(); ids.dedup();
+        // 即使内存已删除，重试仍须落盘成功后才移除源记录。
+        self.vector.batch_delete(&ids).context("记忆索引清理失败，会话原件已保留，请重试")?;
 
         // ② 删目录
         if dir.is_dir() {
@@ -475,24 +439,22 @@ impl SessionStore for FileSessionStore {
             return Err(anyhow::anyhow!("标题不能为空"));
         }
 
-        // ① 改 history 存档（所有会话 index 都在 history，是唯一权威）
-        let path = self.history_dir().join(id).join("index.json");
-        if !path.is_file() {
-            return Err(anyhow::anyhow!("会话 '{id}' 不存在"));
-        }
-        let mut data = self.read_session_file(&path)?;
-        data.title = title.clone();
-        self.write_session_index(&data)?;
-
-        // ② active 会话：同步 current（进行中副本）
         let current = self.read_current()?;
-        if current.id == id {
-            let mut c = current;
-            c.title = title;
-            self.write_current(&c)?;
+        let mut data = self.locate_session(id)?;
+        data.title = title;
+        if current.id == id && current.status == SessionStatus::Active {
+            self.write_current(&data)?;
+            self.finish_current_commit(&data, None);
+            Ok(())
+        } else {
+            self.write_session_index(&data)
         }
-        Ok(())
     }
+
+}
+
+fn session_empty(data: &SessionData) -> bool {
+    data.messages.is_empty() && data.compressed.is_empty() && data.super_compressed.is_none() && data.compress_round == 0
 }
 
 /// 从 chunk 字符串提取块编号："" 或 "merged_1_5" → 数字列表
@@ -555,7 +517,7 @@ fn truncate_title(s: &str) -> String {
 
 /// 从 session_id 解析创建时间（epoch 秒）。id 形如 {channel}_{%Y-%m-%d-%H_%M_%S}
 fn id_epoch(id: &str) -> i64 {
-    let ts = id.split_once('_').map(|x| x.1).unwrap_or(id);
+    let ts = super::session_timestamp(id);
     chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d-%H_%M_%S")
         .ok()
         .and_then(|naive| naive.and_local_timezone(chrono::Local).single())
@@ -566,8 +528,7 @@ fn id_epoch(id: &str) -> i64 {
 /// 从会话数据构建列表元信息（标题空则回退时间戳）
 fn meta_from(data: &SessionData) -> SessionMeta {
     let title = if data.title.is_empty() {
-        data.id.split_once('_').map(|x| x.1)
-            .unwrap_or(&data.id)
+        super::session_timestamp(&data.id)
             .to_string()
     } else {
         data.title.clone()

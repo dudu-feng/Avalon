@@ -181,7 +181,7 @@ impl FileSessionStore {
 
         // 没有可迁移的 app 时，创建全新的 main 槽位
         if !main_path.is_file() {
-            let fresh = SessionData::new_active(format!("{ACTIVE_SESSION_KEY}_{}", now_id_ts()));
+            let fresh = self.allocate_session(&now_id_ts())?;
             self.write_session_file(&main_path, &fresh)?;
             self.write_session_index(&fresh)?;
         }

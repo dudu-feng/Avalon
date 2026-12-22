@@ -63,6 +63,7 @@ export function ChatPage() {
     deleteSession,
     renameSession,
     loadEarlier,
+    retrySession,
   } = useChatActions();
   const {
     isBusy,
@@ -78,6 +79,8 @@ export function ChatPage() {
     loadingEarlier,
     activeSource,
     hasStreaming,
+    sessionError,
+    sessionUncertain,
   } = ui;
   const loading = initialLoading || resetting || switching;
   // 有执行中 / 排队中的轮次时禁止会话控制操作（后端同样会拒绝）
@@ -180,6 +183,12 @@ export function ChatPage() {
             </span>
           )}
         </div>
+        {sessionError && (
+          <div className={styles.readonlyHint} role="alert">
+            {sessionError}{' '}
+            <Button variant="ghost" size="sm" onClick={retrySession} disabled={loading || sessionBusy}>重试恢复</Button>
+          </div>
+        )}
         <MessageList
           messages={visibleMessages}
           loading={loading}
@@ -196,7 +205,7 @@ export function ChatPage() {
             onSubmit={send}
             onStop={stop}
             isBusy={isBusy}
-            sendDisabled={activeSource !== null}
+            sendDisabled={activeSource !== null || sessionUncertain || loading}
             models={models}
             activeModel={activeModel}
             onModelChange={onModelChange}

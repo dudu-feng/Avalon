@@ -394,7 +394,7 @@ impl MessageHandler {
         pending: Vec<ChatAttachment>,
     ) -> Result<()> {
         // 幂等：已有 active 会话就复用，没有才新建
-        self.engine.init_session()?;
+        self.engine.init_session().await?;
 
         let attachment_target = msg.attachment_target(self.config.reply_attachments);
         let run = RunContext::new(

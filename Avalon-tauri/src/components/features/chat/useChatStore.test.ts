@@ -7,7 +7,8 @@ import * as chatApi from "../../../lib/chatApi";
 import type { DeliveryAttachment, EngineEvent, HistoryMessage, MessageSource, SessionEventPayload, TokenUsage } from "../../../types/chat";
 import { MessageBubble } from "./MessageBubble";
 import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, loadEarlier, send, switchSession, type ChatStore } from "./useChatStore";
-import { runInit } from "./store/lifecycle";
+import { runInit, refreshSessions } from "./store/lifecycle";
+import { newSession } from "./store/actions";
 import { mapHistoryMessages } from "./store/reducer";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
@@ -300,11 +301,26 @@ describe("applyEvent 事件归约", () => {
       token_usage: USAGE,
       origin: { source: "desktop", run_status: "failed", run_error: runError },
     }], "session", "cur");
-    const error = runError ?? "本轮未完成";
+    const error = "本轮未完成";
 
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({ role: "assistant", content, thought, status: "error", error });
     expect(renderToStaticMarkup(createElement(MessageBubble, { message: messages[0] }))).toContain(error);
+  });
+
+  it.each([
+    { raw: "附件保存失败，本轮登记的附件未发送: REVIEW3_PATH_567", expected: "附件保存失败，本轮登记的附件未发送" },
+    { raw: "模型请求失败，本轮回复未完成: REVIEW3_PROVIDER_632", expected: "模型请求失败，本轮回复未完成" },
+    { raw: "REVIEW3_PROVIDER_632", expected: "本轮未完成" },
+  ])("session_recovery 旧失败说明移除内部诊断：$raw", ({ raw, expected }) => {
+    const messages = mapHistoryMessages([{
+      role: "assistant", time: "t", content: "部分回复", token_usage: USAGE,
+      origin: { source: "desktop", run_status: "failed", run_error: raw },
+    }], "session", "cur");
+    expect(messages[0]).toMatchObject({ status: "error", content: "部分回复", error: expected });
+    const html = renderToStaticMarkup(createElement(MessageBubble, { message: messages[0] }));
+    expect(html).toContain(expected);
+    expect(html).not.toContain("REVIEW3_");
   });
 
   it.each([
@@ -600,5 +616,106 @@ describe("工具事件流", () => {
     expect(store.state).toBe(stopped);
     expect(store.state.activeSource).toBeNull();
     await vi.waitFor(() => expect(store.state.initialLoading).toBe(false));
+  });
+});
+
+
+describe("session_recovery 会话恢复", () => {
+  const user = (content: string): HistoryMessage => ({role:"user",time:"t",content});
+  const session = (id: string, round = 0) => ({id,status:"active" as const,compress_round:round,messages:[user(`${id}-tail`)]});
+  const page = {chunk:2,has_earlier:true,messages:[user("older")]};
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    vi.spyOn(console,"error").mockImplementation(() => {});
+  });
+  async function initial() {
+    const store=createStore();
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session("A",2));
+    vi.mocked(chatApi.loadSessionHistory).mockResolvedValueOnce(page);
+    await runInit(store);return store;
+  }
+  it("session_recovery_switch_timeline 保留尾部、失败及工具归属", async () => {
+    const store=await initial();
+    vi.mocked(chatApi.loadSessionHistory).mockClear();
+    vi.mocked(chatApi.switchSession).mockResolvedValueOnce(session("B"));
+    await switchSession(store,"B");
+    expect(chatApi.loadSessionHistory).not.toHaveBeenCalled();
+    expect(store.state.messages.map(m=>'content' in m ? m.content : undefined)).toEqual(["B-tail"]);
+    expect(store.state.activeId).toBe("B");
+    vi.mocked(chatApi.switchSession).mockResolvedValueOnce({...session("C",2),messages:[
+      {role:"assistant",time:"t",content:"C-tail",token_usage:USAGE,origin:{source:"desktop",run_status:"failed",run_error:"本轮未完成"}},
+      {role:"tool",time:"t",tool_call_id:"call",name:"read_file",success:true,content:"preview",artifact:ARTIFACT},
+    ]});
+    vi.mocked(chatApi.loadSessionHistory).mockResolvedValueOnce(page);
+    await switchSession(store,"C");
+    expect(store.state.messages.map(m=>'content' in m ? m.content : undefined)).toEqual(["older","C-tail",undefined]);
+    expect(store.state.messages[1]).toMatchObject({status:"error",error:"本轮未完成"});
+    expect(store.state.messages[2]).toMatchObject({tool:{artifact:{sessionId:"C"}}});
+    expect(store.state.earliestChunk).toBe(2);
+  });
+  it("session_recovery_switch_raw_error 已切换后仍显示目标尾部", async () => {
+    const store=await initial();
+    vi.mocked(chatApi.switchSession).mockResolvedValueOnce(session("B",2));
+    vi.mocked(chatApi.loadSessionHistory).mockRejectedValueOnce(new Error("raw error"));
+    await switchSession(store,"B");
+    expect(store.state.historySessionId).toBe("B");
+    expect(store.state.activeId).toBe("B");
+    expect(store.state.messages.map(m=>'content' in m ? m.content : undefined)).toEqual(["B-tail"]);
+    expect(store.getUiSnapshot()).toHaveProperty("sessionError",expect.any(String));
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session("B",2));
+    vi.mocked(chatApi.loadSessionHistory).mockResolvedValueOnce(page);
+    await runInit(store);
+    expect(store.state.messages.map(m=>'content' in m ? m.content : undefined)).toEqual(["older","B-tail"]);
+  });
+  it("session_recovery_create_rejected 同一会话保留分页位置", async () => {
+    const store=await initial();const messages=store.state.messages;
+    vi.mocked(chatApi.createSession).mockRejectedValueOnce(new Error("busy"));
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session("A",2));
+    await newSession(store);
+    expect(store.state.messages).toBe(messages);
+    expect(store.state.historySessionId).toBe("A");
+    expect(store.state.earliestChunk).toBe(2);
+    expect(store.state.hasEarlier).toBe(true);
+    expect(store.state.resetting).toBe(false);
+  });
+  it("session_recovery_create_partial_failure 按实际已提交会话恢复", async () => {
+    const store=await initial();
+    vi.mocked(chatApi.createSession).mockRejectedValueOnce(new Error("partial"));
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session("B"));
+    await newSession(store);
+    expect(store.state.historySessionId).toBe("B");
+    expect(store.state.messages.map(m=>'content' in m ? m.content : undefined)).toEqual(["B-tail"]);
+  });
+  it("session_recovery_unknown_identity 拒绝发送并可重试恢复", async () => {
+    const store=await initial();
+    vi.mocked(chatApi.switchSession).mockRejectedValueOnce(new Error("failure"));
+    vi.mocked(chatApi.getCurrentSession).mockRejectedValueOnce(new Error("unavailable"));
+    await switchSession(store,"B");
+    await send(store,"must wait");
+    expect(chatApi.chat).not.toHaveBeenCalled();
+    expect(store.getUiSnapshot()).toHaveProperty("sessionError",expect.any(String));
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session("B"));
+    await runInit(store);
+    expect(store.state.historySessionId).toBe("B");
+  });
+  it("session_recovery_init_raw_error 冷启动仍显示尾部", async () => {
+    const store=createStore();
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session("B",2));
+    vi.mocked(chatApi.loadSessionHistory).mockRejectedValueOnce(new Error("raw error"));
+    await runInit(store);
+    expect(store.state.messages.map(m=>'content' in m ? m.content : undefined)).toEqual(["B-tail"]);
+    expect(store.state.historySessionId).toBe("B");
+    expect(store.state.initialLoading).toBe(false);
+  });
+  it("session_recovery_stale_list 过期列表不覆盖当前身份", async () => {
+    const store=await initial();
+    let resolve!: (value: Awaited<ReturnType<typeof chatApi.listSessions>>) => void;
+    vi.mocked(chatApi.listSessions).mockReturnValueOnce(new Promise(r=>{resolve=r;}));
+    const old=refreshSessions(store);
+    vi.mocked(chatApi.switchSession).mockResolvedValueOnce(session("B"));
+    await switchSession(store,"B");
+    resolve([{id:"A",title:"A",status:"active",created_at:0}]);await old;
+    expect(store.state.activeId).toBe("B");
   });
 });

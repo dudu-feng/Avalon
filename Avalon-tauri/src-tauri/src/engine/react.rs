@@ -978,7 +978,7 @@ where
             }
         };
         if let (Some(error), Some(message)) = (&run_error, pending.last_mut()) {
-            history::mark_failed(message, &format!("{error:#}"));
+            history::mark_failed(message, MessageOrigin::public_run_error(&error.to_string()));
         }
         if let Some(files) = snapshots.as_ref() {
             let Some(Message::Assistant {
@@ -1041,7 +1041,7 @@ where
     if let Some(error) = run_error {
         on_event(EngineEvent::Error {
             code: 1,
-            message: format!("{error:#}"),
+            message: MessageOrigin::public_run_error(&error.to_string()).into(),
         });
         return Err(error);
     }

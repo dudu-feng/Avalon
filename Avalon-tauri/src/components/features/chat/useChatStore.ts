@@ -26,6 +26,7 @@ export {
   loadTaskMessages,
   newSession,
   renameSession,
+  retrySession,
   send,
   stop,
   switchSession,

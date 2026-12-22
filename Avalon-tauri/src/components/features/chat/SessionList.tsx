@@ -156,7 +156,7 @@ export function SessionList({
     const menuItems: MenuItem[] = [
       { label: '重命名', onSelect: () => startRename(s) },
     ];
-    if (s.status !== 'active') {
+    if (s.status === 'archived') {
       menuItems.push({ label: '删除', danger: true, onSelect: () => setDeleteTarget(s) });
     }
 

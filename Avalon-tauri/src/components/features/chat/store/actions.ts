@@ -22,6 +22,8 @@ import {
 import { nextId, setState } from './core';
 import {
   flushStaleRefresh,
+  loadCurrentTimeline,
+  recoverSessionOperation,
   refreshSessions,
   refreshUsage,
   runInit,
@@ -31,66 +33,49 @@ import { newRunId, rememberDesktopRun } from './runs';
 import { enqueueDesktopEvent, flushStreams } from './streaming';
 import type { ChatStore } from './types';
 
-/** 新会话：归档当前 + 新建 + 清空列表。
- *  先置 resetting 并乐观清空（立即反馈，避免等后端导致的静止），后端收尾后复位。 */
+/** 新建和切换只在成功确认身份后替换时间线。 */
 export async function newSession(store: ChatStore) {
   const st = store.state;
-  // 后台来源正在流式输出时不允许归档：后端会把它归档进当前会话，前端却清空了列表
-  if (st.isBusy || st.activeSource !== null || st.resetting || st.switching) return;
-  ++store.epoch; // 整体替换消息列表，作废在飞的 init 写入
-  setState(store, {
-    resetting: true,
-    messages: [],
-    streaming: null,
-    historySessionId: '',
-    earliestChunk: null,
-    hasEarlier: false,
-  });
+  if (st.isBusy || st.activeSource !== null || st.compressing || st.resetting || st.switching) return;
+  const epoch = ++store.epoch;
+  setState(store, { resetting: true });
   try {
     const session = await createSession();
-    setState(store, { historySessionId: session.id });
+    await loadCurrentTimeline(store, session, epoch);
     await refreshSessions(store);
     void refreshUsage(store);
-  } catch (e) {
-    console.error('new_session 失败:', e);
+  } catch (error) {
+    console.error('new_session 失败:', error);
+    await recoverSessionOperation(store, epoch);
   } finally {
     setState(store, { resetting: false });
   }
 }
 
-/** 切换会话：归档当前（后端处理），将目标历史会话设为 active，读取其最新压缩块原始消息渲染 */
 export async function switchSession(store: ChatStore, id: string) {
   const st = store.state;
-  // 后台来源流式期间切会话，旧会话内容会写进新会话的流式槽位
-  if (
-    st.isBusy ||
-    st.activeSource !== null ||
-    st.resetting ||
-    st.switching ||
-    !id ||
-    id === st.activeId
-  ) {
-    return;
-  }
-  ++store.epoch; // 整体替换消息列表，作废在飞的 init 写入
+  if (st.isBusy || st.activeSource !== null || st.compressing || st.resetting || st.switching || !id || (id === st.activeId && !st.sessionUncertain)) return;
+  const epoch = ++store.epoch;
   setState(store, { switching: true });
   try {
     const session = await switchSessionApi(id);
-    const hist = await loadSessionHistory(session.id, null); // 目标会话最新块
-    setState(store, {
-      historySessionId: session.id,
-      earliestChunk: hist.chunk,
-      hasEarlier: hist.has_earlier,
-      messages: mapHistoryMessages(hist.messages, session.id, String(hist.chunk ?? 'cur')),
-      streaming: null,
-    });
+    await loadCurrentTimeline(store, session, epoch);
     await refreshSessions(store);
     void refreshUsage(store);
-  } catch (e) {
-    console.error('switch_session 失败:', e);
+  } catch (error) {
+    console.error('switch_session 失败:', error);
+    await recoverSessionOperation(store, epoch);
   } finally {
     setState(store, { switching: false });
   }
+}
+
+export async function retrySession(store: ChatStore) {
+  const st = store.state;
+  if (st.isBusy || st.activeSource !== null || st.compressing || st.resetting || st.switching) return;
+  setState(store, { switching: true });
+  try { await runInit(store); await refreshSessions(store); void refreshUsage(store); }
+  finally { setState(store, { switching: false }); }
 }
 
 /** 加载更早一块历史：以最早块号为 before_chunk 请求上一块，拼接到消息区头部 */
@@ -117,6 +102,7 @@ export async function loadEarlier(store: ChatStore) {
     });
   } catch (e) {
     console.error('load_session_history 失败:', e);
+    if (store.state.historySessionId === sessionId) setState(store, { sessionError: '较早的历史记录暂时无法读取，请重试。' });
   } finally {
     setState(store, { loadingEarlier: false });
   }
@@ -163,6 +149,7 @@ export async function compressNow(store: ChatStore) {
     st.isBusy ||
     st.activeSource !== null ||
     st.compressing ||
+    st.sessionUncertain ||
     st.resetting ||
     st.switching
   ) {
@@ -193,6 +180,7 @@ export async function send(
     st.isBusy ||
     st.activeSource !== null ||
     st.compressing ||
+    st.sessionUncertain ||
     st.resetting ||
     st.switching
   ) {

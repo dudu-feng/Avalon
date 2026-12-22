@@ -1,7 +1,7 @@
 // store 生命周期：初始化、会话/用量刷新、后台来源事件回填。
 
 import { listen } from '@tauri-apps/api/event';
-import type { SessionEventPayload } from '../../../../types/chat';
+import type { CurrentSession, SessionEventPayload } from '../../../../types/chat';
 import * as streamPerf from '../../../../lib/streamPerf';
 import {
   ensureSessionInitialized,
@@ -25,51 +25,84 @@ export function ensureInit(store: ChatStore) {
   void runInit(store);
 }
 
-/** 加载当前会话历史：未压缩消息（底部）+ 最新压缩块（顶部），按「旧→新」拼接。
- *  修复空会话 bug：压缩后 messages 被清空，历史全在 raw 块，需额外读最新块。 */
+/** 已确认当前身份时先显示尾部，历史页读取失败不回退到旧会话。 */
+export async function loadCurrentTimeline(store: ChatStore, s: CurrentSession, epoch: number) {
+  if (epoch !== store.epoch) return;
+  if (!s.id || s.status !== 'active') throw new Error('当前没有可确认的活跃会话');
+  store.sessionFingerprint = JSON.stringify(s);
+  const base = mapHistoryMessages(s.messages, s.id, 'cur');
+  setState(store, {
+    messages: base, streaming: null, historySessionId: s.id, activeId: s.id,
+    earliestChunk: null, hasEarlier: false, sessionError: null, sessionUncertain: false,
+  });
+  if (s.compress_round === 0) return;
+  try {
+    const hist = await loadSessionHistory(s.id, null);
+    if (epoch !== store.epoch || store.state.historySessionId !== s.id) return;
+    setState(store, {
+      messages: prependHistoryMessages(mapHistoryMessages(hist.messages, s.id, String(hist.chunk ?? 'cur')), base),
+      earliestChunk: hist.chunk, hasEarlier: hist.has_earlier,
+    });
+  } catch (error) {
+    console.error('load_session_history 失败:', error);
+    if (epoch === store.epoch && store.state.historySessionId === s.id) {
+      setState(store, { sessionError: '较早的历史记录暂时无法读取，已保留当前消息。请重试。' });
+    }
+  }
+}
+
+/** 命令可能在部分提交后报错，重新核对身份，不能盲目回滚旧界面。 */
+export async function recoverSessionOperation(store: ChatStore, epoch: number) {
+  try {
+    const session = await getCurrentSession();
+    if (epoch !== store.epoch) return;
+    if (session.id && session.status === 'active' && JSON.stringify(session) === store.sessionFingerprint) {
+      setState(store, { activeId: session.id, sessionUncertain: false, sessionError: '操作未完成，当前会话已保留。请重试。' });
+    } else {
+      await loadCurrentTimeline(store, session, epoch);
+      if (epoch === store.epoch && !store.state.sessionError) {
+        setState(store, { sessionError: '操作未完成，已恢复实际会话。请核对后继续。' });
+      }
+    }
+    await refreshSessions(store);
+    void refreshUsage(store);
+  } catch (error) {
+    console.error('恢复当前会话失败:', error);
+    if (epoch === store.epoch) setState(store, {
+      sessionUncertain: true, activeId: '', streaming: null,
+      sessionError: '无法确认当前会话，已暂停发送。请重试恢复。',
+    });
+  }
+}
+
 export async function runInit(store: ChatStore) {
   const epoch = ++store.epoch;
   try {
-    // 首次启动时本页 effect 可能早于 App 的 effect，必须自己等会话就绪
     await ensureSessionInitialized();
-    const s = await getCurrentSession();
-    const base = mapHistoryMessages(s.messages, s.id, 'cur'); // 未压缩的最新消息（底部）
-    let messages = base;
-    let earliestChunk: number | null = null;
-    let hasEarlier = false;
-    if (s.compress_round > 0) {
-      const hist = await loadSessionHistory(s.id, null); // 最新压缩块
-      earliestChunk = hist.chunk;
-      hasEarlier = hist.has_earlier;
-      // 时间线（旧→新）：[块 N 消息] + [current 未压缩消息]
-      messages = prependHistoryMessages(
-        mapHistoryMessages(hist.messages, s.id, String(hist.chunk ?? 'cur')), base,
-      );
-    }
-    if (epoch === store.epoch) {
-      // 用后端权威历史整份替换时，任何未提交的流式内容都作废（停止 / 回填场景）
-      setState(store, { messages, streaming: null, historySessionId: s.id, earliestChunk, hasEarlier });
-    } else if (store.state.historySessionId === s.id && !store.state.switching && !store.state.resetting) {
-      // 仅同一会话可补游标，避免旧请求覆盖新会话的历史位置。
-      setState(store, { earliestChunk, hasEarlier });
-    }
-  } catch (e) {
-    console.error('get_current_session 失败:', e);
-    // 没有权威历史可替换，残留的流式气泡可能是上一轮异常中断留下的，清掉避免永久停在“生成中”
-    if (epoch === store.epoch) setState(store, { streaming: null });
+    const session = await getCurrentSession();
+    await loadCurrentTimeline(store, session, epoch);
+  } catch (error) {
+    console.error('get_current_session 失败:', error);
+    if (epoch === store.epoch) setState(store, {
+      streaming: null, activeId: '', sessionUncertain: true,
+      sessionError: '无法确认当前会话，已暂停发送。请重试恢复。',
+    });
   } finally {
     store.initDone = true;
-    setState(store, { initialLoading: false }); // 骨架屏绝不能卡住，失败也要解除
+    setState(store, { initialLoading: false });
   }
 }
 
 /** 拉取会话历史列表（挂载 + 新建/切换/删除/重命名后刷新） */
 export async function refreshSessions(store: ChatStore) {
+  const epoch = store.epoch;
+  const requestId = ++store.sessionsRequestId;
   try {
-    setSessions(store, await listSessions());
+    const sessions = await listSessions();
+    if (epoch === store.epoch && requestId === store.sessionsRequestId) setSessions(store, sessions);
   } catch (e) {
     console.error('list_sessions 失败:', e);
-    setState(store, { sessionsLoading: false });
+    if (epoch === store.epoch && requestId === store.sessionsRequestId) setState(store, { sessionsLoading: false });
   }
 }
 

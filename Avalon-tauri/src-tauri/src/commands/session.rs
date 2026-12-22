@@ -11,8 +11,8 @@ use crate::vector::{RebuildProgress, RebuildStats};
 
 /// 初始化会话：active 复用 / 否则新建 main
 #[tauri::command]
-pub fn init_session(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
-    engine.init_session().map_err(|e| e.to_string())
+pub async fn init_session(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
+    engine.init_session().await.map_err(|e| e.to_string())
 }
 
 /// 新建会话：归档当前（若非空），创建新的 active 会话，返回新会话完整数据
@@ -108,14 +108,14 @@ pub async fn read_tool_result_page(
 
 /// 删除归档会话（目录 + 向量库该会话 chunk 一并清理）
 #[tauri::command]
-pub fn delete_session(id: String, engine: State<'_, Arc<Engine>>) -> Result<(), String> {
+pub async fn delete_session(id: String, engine: State<'_, Arc<Engine>>) -> Result<(), String> {
     ensure_idle(&engine, "删除会话")?;
-    engine.delete_session(&id).map_err(|e| e.to_string())
+    engine.delete_session(&id).await.map_err(|e| e.to_string())
 }
 
 /// 重命名会话标题（活跃或归档均可）
 #[tauri::command]
-pub fn rename_session(
+pub async fn rename_session(
     id: String,
     title: String,
     engine: State<'_, Arc<Engine>>,
@@ -125,6 +125,7 @@ pub fn rename_session(
     ensure_idle(&engine, "重命名会话")?;
     engine
         .rename_session(&id, &title)
+        .await
         .map_err(|e| e.to_string())
 }
 

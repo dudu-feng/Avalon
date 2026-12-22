@@ -14,6 +14,19 @@ type AssistantMessage = Extract<ChatMessage, { role: 'assistant' }>;
 type ToolMessage = Extract<ChatMessage, { role: 'tool' }>;
 type CompressMessage = Extract<ChatMessage, { role: 'compress' }>;
 
+/** 与 MessageOrigin::public_run_error 一致；旧错误链只投影为固定说明。 */
+function publicRunError(raw?: string): string {
+  const messages = [
+    '模型请求失败，本轮登记的附件未发送',
+    '模型请求失败，本轮回复未完成',
+    '模型工具调用未正常结束，本轮调用未执行，登记的附件未发送。',
+    '模型回复未正常结束，本轮登记的附件未发送。',
+    '模型回复未正常结束，以上是部分回复。',
+    '附件保存失败，本轮登记的附件未发送',
+  ];
+  return messages.find((message) => raw?.startsWith(message)) ?? '本轮未完成';
+}
+
 /** 后端历史消息（user/assistant/tool 平铺）→ 前端展示消息（逐条直映，无归并）。
  *  key 区分会话内的来源（块号 / 'cur'）。 */
 export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, key: string): ChatMessage[] {
@@ -42,7 +55,7 @@ export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, ke
         deliveryAttachments: delivery?.attachments,
         status: m.origin?.run_status === 'failed' ? 'error'
           : m.origin?.run_status === 'stopped' ? 'stopped' : 'done',
-        error: m.origin?.run_status === 'failed' ? m.origin.run_error ?? '本轮未完成' : undefined,
+        error: m.origin?.run_status === 'failed' ? publicRunError(m.origin.run_error) : undefined,
         thought: m.reasoning_content ?? '',
         content: m.content,
         tokenUsage: m.token_usage,

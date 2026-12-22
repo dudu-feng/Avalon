@@ -6,11 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 
 use super::{FileSessionStore, ACTIVE_SESSION_KEY};
-use crate::session::artifact;
-use crate::session::now_id_ts;
-use crate::session::types::{SessionData, SessionStatus};
+use crate::session::{artifact, now_id_ts, SessionData, SessionStatus};
 
-/// 原子写临时文件名：进程内自增，避免同一目标的并发写共用临时文件互相截断。
+/// 同一目标的每次写入使用自己的临时文件。
 pub(super) fn temp_path(path: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     path.with_extension(format!(
@@ -20,85 +18,85 @@ pub(super) fn temp_path(path: &Path) -> PathBuf {
     ))
 }
 
-/// 会话 ID 会直接拼进文件路径：仅允许文件名安全字符，拒绝 `..` / 分隔符 / 绝对路径。
 pub(super) fn ensure_safe_session_id(id: &str) -> Result<()> {
-    if artifact::is_safe_id(id) {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("非法会话 ID: {id}"))
-    }
+    anyhow::ensure!(artifact::is_safe_id(id), "非法会话 ID: {id}");
+    Ok(())
 }
 
 impl FileSessionStore {
-    // ============ 路径辅助 ============
-
     pub(super) fn session_path(&self) -> PathBuf {
         self.config.get().session_path()
     }
-
-    /// 当前会话固定写入 current/main.json（全局唯一活跃会话槽位）。
     pub(super) fn current_file(&self) -> PathBuf {
-        self.session_path()
-            .join("current")
-            .join(format!("{ACTIVE_SESSION_KEY}.json"))
+        self.session_path().join("current").join("main.json")
     }
-
     pub(super) fn history_dir(&self) -> PathBuf {
         self.session_path().join("history")
     }
 
-    // ============ 文件读写 ============
-
-    /// 读当前会话；文件不存在返回空会话（inactive）
+    /// 纯读取。只有明确不存在时才返回空会话，损坏数据不在读取时移动。
     pub(super) fn read_current(&self) -> Result<SessionData> {
         let path = self.current_file();
-        if !path.exists() {
-            return Ok(SessionData::empty());
-        }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("读取会话文件失败: {}", path.display()))?;
-        // 旧格式（扁平 ChatMessage / 三段标记）不再兼容，解析失败降级空会话，避免阻断启动
-        match serde_json::from_str(&content) {
+        match self.read_session_file(&path) {
             Ok(data) => Ok(data),
-            Err(e) => {
-                // 先备份再降级：后续 ensure_active 会用新会话覆盖 main.json，
-                // 不备份的话损坏但可能可修复的原文件会被永久销毁。
-                let backup = path.with_extension(format!("corrupt-{}", now_id_ts()));
-                if let Err(re) = std::fs::rename(&path, &backup) {
-                    log::warn!(
-                        target: "session",
-                        "会话文件解析失败且备份失败（{}）: {e}; {re}",
-                        path.display()
-                    );
-                } else {
-                    log::warn!(
-                        target: "session",
-                        "会话文件解析失败，已备份为 {}: {e}",
-                        backup.display()
-                    );
-                }
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 Ok(SessionData::empty())
             }
+            Err(e) => Err(e),
         }
     }
 
-    /// 写当前会话（原子：tmp + rename，自动建目录）
+    /// 仅初始化允许隔离坏 JSON；隔离失败则保留原件并中止。
+    pub(super) fn recover_current(&self) -> Result<SessionData> {
+        match self.read_current() {
+            Ok(data) => Ok(data),
+            Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
+                let backup = self.preserve_file(&self.current_file(), "corrupt", true)?;
+                log::warn!(target: "session", "损坏会话已保存在 {}", backup.display());
+                Ok(SessionData::empty())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 独占创建隔离目录，绝不覆盖之前的备份。只能清理本次创建的空目录。
+    pub(super) fn preserve_file(
+        &self,
+        path: &Path,
+        label: &str,
+        move_source: bool,
+    ) -> Result<PathBuf> {
+        loop {
+            let directory = path.with_extension(format!(
+                "{label}-{}-{:032x}",
+                now_id_ts(),
+                rand::random::<u128>()
+            ));
+            match std::fs::create_dir(&directory) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result.context("创建会话备份目录失败")?,
+            }
+            let target = directory.join(path.file_name().context("会话备份缺少文件名")?);
+            let result = if move_source {
+                std::fs::rename(path, &target)
+            } else {
+                std::fs::copy(path, &target).map(|_| ())
+            };
+            if let Err(e) = result {
+                let _ = std::fs::remove_dir(&directory);
+                return Err(e).context("无法保全会话原件，操作已中止");
+            }
+            return Ok(target);
+        }
+    }
+
     pub(super) fn write_current(&self, data: &SessionData) -> Result<()> {
-        let path = self.current_file();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建会话目录失败: {}", parent.display()))?;
-        }
-        let content = serde_json::to_string_pretty(data).context("序列化会话数据失败")?;
-        let tmp = temp_path(&path);
-        std::fs::write(&tmp, &content)
-            .with_context(|| format!("写入会话临时文件失败: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("原子替换会话文件失败: {}", path.display()))?;
-        Ok(())
+        self.write_session_file(&self.current_file(), data)
     }
 
-    /// 确保会话就绪：active 则复用，否则新建（含 history 初始存档）
     pub(super) fn ensure_active(&self) -> Result<SessionData> {
         let data = self.read_current()?;
         if data.status == SessionStatus::Active && !data.id.is_empty() {
@@ -107,46 +105,91 @@ impl FileSessionStore {
         self.create_active_session()
     }
 
-    /// 新建一个 active 会话：写 current + 写 history/{id}/index.json（初始存档）
+    /// 独占预留目录，秒级时间仅作排序；目录已占用时递增后缀。
+    pub(super) fn allocate_session(&self, timestamp: &str) -> Result<SessionData> {
+        let current = self.read_current()?;
+        std::fs::create_dir_all(self.history_dir())?;
+        for suffix in 0u64.. {
+            let base = format!("{ACTIVE_SESSION_KEY}_{timestamp}");
+            let id = if suffix == 0 {
+                base
+            } else {
+                format!("{base}-{suffix:06}")
+            };
+            ensure_safe_session_id(&id)?;
+            if current.id == id
+                || self
+                    .session_path()
+                    .join("artifacts")
+                    .join(&id)
+                    .try_exists()?
+            {
+                continue;
+            }
+            match std::fs::create_dir(self.history_dir().join(&id)) {
+                Ok(()) => return Ok(SessionData::new_active(id)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("预留新会话目录失败"),
+            }
+        }
+        unreachable!()
+    }
+
     pub(super) fn create_active_session(&self) -> Result<SessionData> {
-        let fresh = SessionData::new_active(format!("{ACTIVE_SESSION_KEY}_{}", now_id_ts()));
+        let fresh = self.allocate_session(&now_id_ts())?;
+        let mut prepared = fresh.clone();
+        prepared.status = SessionStatus::Inactive;
+        self.write_session_index(&prepared)?;
         self.write_current(&fresh)?;
-        self.write_session_index(&fresh)?;
+        self.finish_current_commit(&fresh, None);
         Ok(fresh)
     }
 
-    /// 写会话 index 文件（history/{id}/index.json），自动建目录
     pub(super) fn write_session_index(&self, data: &SessionData) -> Result<()> {
-        // id 可能来自磁盘上的 index.json（可被外部编辑），落盘前必须校验，
-        // 否则绝对路径 / `..` 会把文件写到 history 目录之外。
-        if !artifact::is_safe_id(&data.id) {
-            anyhow::bail!("非法会话 ID，拒绝写入: {}", data.id);
-        }
-        let dir = self.history_dir().join(&data.id);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("创建会话目录失败: {}", dir.display()))?;
-        self.write_session_file(&dir.join("index.json"), data)
+        ensure_safe_session_id(&data.id)?;
+        self.write_session_file(&self.history_dir().join(&data.id).join("index.json"), data)
     }
 
-    /// 原子写任意会话文件（迁移与启动清洗按文件路径就地写回，避免全部落到 main）
     pub(super) fn write_session_file(&self, path: &Path, data: &SessionData) -> Result<()> {
+        self.write_atomic(
+            path,
+            &serde_json::to_vec_pretty(data).context("序列化会话失败")?,
+        )
+    }
+
+    pub(super) fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建会话目录失败: {}", parent.display()))?;
+            std::fs::create_dir_all(parent)?;
         }
-        let content = serde_json::to_string_pretty(data).context("序列化会话数据失败")?;
         let tmp = temp_path(path);
-        std::fs::write(&tmp, &content)
-            .with_context(|| format!("写入会话临时文件失败: {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("原子替换会话文件失败: {}", path.display()))?;
-        Ok(())
+        let result = (|| {
+            std::fs::write(&tmp, bytes).context("写入会话临时文件失败")?;
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("原子替换会话文件失败: {}", path.display()))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     pub(super) fn read_session_file(&self, path: &Path) -> Result<SessionData> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("读取会话文件失败: {}", path.display()))?;
-        serde_json::from_str(&content)
-            .with_context(|| format!("解析会话文件失败: {}", path.display()))
+        let value: serde_json::Value = serde_json::from_str(&content)
+            .with_context(|| format!("解析会话文件失败: {}", path.display()))?;
+        let mut data: SessionData = serde_json::from_value(value.clone())?;
+        if !data.id.is_empty() {
+            ensure_safe_session_id(&data.id)?;
+        }
+        // 缺字段的旧记录以现有连续块推定；写回时保存推定轮次，避免默认为 0 后屏蔽历史。
+        if value.get("compress_round").is_none() && !data.id.is_empty() {
+            let nums = self.raw_chunk_nums(&data.id)?;
+            for (index, &n) in nums.iter().enumerate() {
+                anyhow::ensure!(n == index as u64 + 1, "旧会话原始历史缺失块 {}", index + 1);
+            }
+            data.compress_round = nums.len();
+        }
+        Ok(data)
     }
 }
