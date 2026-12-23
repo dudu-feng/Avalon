@@ -143,9 +143,10 @@ pub struct SessionScan {
     pub session_files: usize,
     /// 可被向量化的普通块总数（index_text 非空）
     pub total_chunks: usize,
-    /// schema_version < 2 的普通块数
+    /// 历史扫描对照仍验证旧形状统计；生产维护改用独立目标分类。
+    #[cfg(test)]
     pub old_chunks: usize,
-    /// 仍是旧普通块形状的阶段记忆数量
+    #[cfg(test)]
     pub old_stage: usize,
     /// 文件字节数
     pub bytes: u64,

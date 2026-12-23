@@ -1,20 +1,62 @@
-// 维护运行的备份写入器。
-//
-// 备份目录：data/maintenance/backups/{run_id}/，按源文件相对 data_root 的路径镜像。
-// 只备份本步骤真正会改写的文件；写入前全部备份，任一失败则中止本次步骤。
-// 向量索引与缓存不备份（可按会话文件重建）。
+// 维护运行的备份写入器。独占目录内先保存原件，整批校验并发布清单后才可恢复。
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const MANIFEST: &str = "manifest.json";
+const INCOMPLETE: &str = ".incomplete";
+const FORMAT: &str = ".avalon-backup-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupFile {
+    pub relative: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    version: u32,
+    run_id: String,
+    files: Vec<BackupFile>,
+}
+
+pub struct VerifiedBackup {
+    pub files: Vec<BackupFile>,
+    /// 旧无清单备份只保证当前结构可读，不宣称其历史字节完整性。
+    pub manifested: bool,
+}
 
 pub struct BackupWriter {
     root: PathBuf,
     data_root: PathBuf,
-    files: usize,
-    bytes: u64,
+    entries: BTreeMap<PathBuf, BackupFile>,
+    reserved: bool,
+    published: bool,
+    failed: bool,
+}
+
+pub(super) fn valid_backup_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 时间前缀保持原有排序，随机部分跨重启；目录独占创建仍是最终裁决。
+pub fn new_id(prefix: &str) -> String {
+    format!(
+        "{}-{prefix}-{:016x}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        rand::random::<u64>()
+    )
 }
 
 impl BackupWriter {
@@ -22,93 +64,381 @@ impl BackupWriter {
         Self {
             root,
             data_root,
-            files: 0,
-            bytes: 0,
+            entries: BTreeMap::new(),
+            reserved: false,
+            published: false,
+            failed: false,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.root
     }
-
     pub fn files(&self) -> usize {
-        self.files
+        self.entries.len()
     }
-
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        self.entries.values().map(|file| file.bytes).sum()
+    }
+    pub fn is_published(&self) -> bool {
+        self.published
     }
 
-    /// 把源文件复制到备份目录。同一文件重复调用只复制一次。
-    ///
-    /// 源文件必须位于 data_root 之内：备份路径按相对路径推导，
-    /// 避免 `..` 或盘符进入备份目录结构。
-    pub fn backup(&mut self, source: &Path) -> Result<()> {
-        let relative = source.strip_prefix(&self.data_root).with_context(|| {
-            format!(
-                "拒绝备份数据根目录之外的文件: {}（data_root={}）",
-                source.display(),
-                self.data_root.display()
-            )
-        })?;
-        if relative.as_os_str().is_empty() {
-            bail!("备份源路径为空: {}", source.display());
-        }
-
-        let metadata = fs::metadata(source)
-            .with_context(|| format!("读取待备份文件失败: {}", source.display()))?;
-        if !metadata.is_file() {
-            bail!("待备份路径不是文件: {}", source.display());
-        }
-
-        let dest = self.root.join(relative);
-        if dest.exists() {
+    fn reserve(&mut self) -> Result<()> {
+        if self.reserved {
             return Ok(());
         }
+        let parent = self.root.parent().context("备份目录缺少父目录")?;
+        fs::create_dir_all(parent).context("创建备份根目录失败")?;
+        fs::create_dir(&self.root)
+            .with_context(|| format!("独占创建备份目录失败: {}", self.root.display()))?;
+        // 先有未完成标志，故障留下的目录不能走旧版无清单兼容路径。
+        let marker = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.root.join(INCOMPLETE))?;
+        marker.sync_all()?;
+        let format = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.root.join(FORMAT))?;
+        format.sync_all()?;
+        self.reserved = true;
+        Ok(())
+    }
+
+    /// 服务分配目录时重名重试；直接 new 的 writer 不接管任何已有目录。
+    pub fn reserve_unique(&mut self) -> Result<()> {
+        for _ in 0..32 {
+            match self.reserve() {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+                {
+                    self.root = self
+                        .root
+                        .parent()
+                        .context("备份目录缺少父目录")?
+                        .join(new_id("backup"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        bail!("分配独占备份目录重试次数已耗尽")
+    }
+
+    /// 仅本 writer 已经成功写入并核验的项目可以去重。
+    pub fn backup(&mut self, source: &Path) -> Result<()> {
+        let result = self.backup_inner(source);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn backup_inner(&mut self, source: &Path) -> Result<()> {
+        let relative = source
+            .strip_prefix(&self.data_root)
+            .with_context(|| format!("拒绝备份数据根目录之外的文件: {}", source.display()))?
+            .to_path_buf();
+        safe_relative(&relative)?;
+        if relative == Path::new(MANIFEST)
+            || relative == Path::new(INCOMPLETE)
+            || relative == Path::new(FORMAT)
+        {
+            bail!("备份源路径与控制文件冲突");
+        }
+        ensure_safe_path(&self.data_root, &relative)?;
+        if let Some(file) = self.entries.get(&relative) {
+            verify_file(&self.root.join(&relative), file)?;
+            return Ok(());
+        }
+        if self.published {
+            bail!("已发布的备份不能增加文件");
+        }
+        self.reserve()?;
+        let dest = self.root.join(&relative);
+        ensure_safe_path(&self.root, &relative)?;
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("创建备份目录失败: {}", parent.display()))?;
+            fs::create_dir_all(parent)?;
         }
-        fs::copy(source, &dest)
-            .with_context(|| format!("备份文件失败: {} → {}", source.display(), dest.display()))?;
-
-        let copied =
-            fs::metadata(&dest).with_context(|| format!("校验备份文件失败: {}", dest.display()))?;
-        if copied.len() != metadata.len() {
-            bail!(
-                "备份文件大小不一致: {}（源 {} 字节，备份 {} 字节）",
-                dest.display(),
-                metadata.len(),
-                copied.len()
-            );
+        let expected = fingerprint(source, relative.clone())?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .with_context(|| format!("独占写入备份失败: {}", dest.display()))?;
+        let result = (|| -> Result<()> {
+            let mut input = fs::File::open(source)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+            verify_file(&dest, &expected)?;
+            verify_file(source, &expected)?;
+            Ok(())
+        })();
+        drop(output);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&dest);
+            return Err(error);
         }
+        self.entries.insert(relative, expected);
+        Ok(())
+    }
 
-        self.files += 1;
-        self.bytes += metadata.len();
+    /// 整批备份成功后发布。改写调用方必须在第一笔业务写入之前调用。
+    pub fn publish(&mut self) -> Result<()> {
+        if self.failed {
+            bail!("本批备份曾失败，拒绝发布不完整备份");
+        }
+        if self.published || self.entries.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<_> = self.entries.values().cloned().collect();
+        if relative_files(&self.root)?
+            != files
+                .iter()
+                .map(|file| file.relative.clone())
+                .collect::<Vec<_>>()
+        {
+            bail!("备份实际文件集与本批清单不一致");
+        }
+        for file in &files {
+            verify_file(&self.root.join(&file.relative), file)?;
+        }
+        let manifest = Manifest {
+            version: 1,
+            run_id: self
+                .root
+                .file_name()
+                .context("备份目录缺少名称")?
+                .to_string_lossy()
+                .into_owned(),
+            files,
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        atomic_write(&self.root.join(MANIFEST), &bytes)?;
+        fs::remove_file(self.root.join(INCOMPLETE)).context("发布备份完成标志失败")?;
+        self.published = true;
         Ok(())
     }
 }
 
-/// 复制并校验长度，避免磁盘写满时把截断文件当成成功。
-pub fn copy_verified(source: &Path, target: &Path) -> Result<u64> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+fn safe_relative(relative: &Path) -> Result<()> {
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        bail!("备份包含非法相对路径: {}", relative.display());
     }
-    fs::copy(source, target).with_context(|| format!("复制失败: {}", source.display()))?;
-    let source_len = fs::metadata(source)
-        .with_context(|| format!("读取源文件信息失败: {}", source.display()))?
-        .len();
-    let target_len = fs::metadata(target)
-        .with_context(|| format!("读取目标文件信息失败: {}", target.display()))?
-        .len();
-    if source_len != target_len {
-        bail!("复制后长度不一致（{source_len} != {target_len}）");
+    // Windows 的盘符、流名称、尾部点/空格不能制造别名。
+    if relative.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.contains(':') || name.contains('\\') || name.ends_with('.') || name.ends_with(' ')
+    }) {
+        bail!("备份路径包含不安全名称: {}", relative.display());
     }
-    Ok(target_len)
+    Ok(())
 }
 
-/// 备份目录的占用概览。
+/// 不跟随现存的链接或重解析目录；中间路径必须是目录。
+pub fn ensure_safe_path(root: &Path, relative: &Path) -> Result<()> {
+    safe_relative(relative)?;
+    let mut current = root.to_path_buf();
+    let parts: Vec<_> = relative.components().collect();
+    for index in 0..=parts.len() {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || (index < parts.len() && !meta.is_dir()) {
+                    bail!("路径包含链接或非目录: {}", current.display());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("检查路径失败: {}", current.display()))
+            }
+        }
+        if let Some(part) = parts.get(index) {
+            current.push(part.as_os_str());
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint(path: &Path, relative: PathBuf) -> Result<BackupFile> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        bail!("备份项目不是普通文件: {}", path.display());
+    }
+    let mut input =
+        fs::File::open(path).with_context(|| format!("读取文件失败: {}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+        bytes += count as u64;
+    }
+    Ok(BackupFile {
+        relative,
+        bytes,
+        sha256: format!("{:x}", hash.finalize()),
+    })
+}
+
+fn verify_file(path: &Path, expected: &BackupFile) -> Result<()> {
+    if fingerprint(path, expected.relative.clone())? != *expected {
+        bail!("文件完整性校验失败: {}", path.display());
+    }
+    Ok(())
+}
+
+fn exclusive_temp(target: &Path) -> Result<(PathBuf, fs::File)> {
+    let parent = target.parent().context("目标文件缺少父目录")?;
+    fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    for _ in 0..32 {
+        let path = parent.join(format!(".avalon-{:016x}.tmp", rand::random::<u64>()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("独占创建同目录临时文件失败"),
+        }
+    }
+    bail!("分配临时文件重试次数已耗尽")
+}
+
+fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
+    let (temp, mut file) = exclusive_temp(target)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if fs::read(&temp)? != bytes {
+            bail!("临时文件核验失败");
+        }
+        drop(file);
+        fs::rename(&temp, target).context("原子发布备份清单失败")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// 同目录独占临时写入、sync 和内容核验后 rename；失败不预先删除目标。
+pub fn copy_verified(source: &Path, target: &Path) -> Result<u64> {
+    let expected = fingerprint(source, PathBuf::new())?;
+    copy_verified_expected(source, target, &expected)
+}
+
+pub fn copy_verified_expected(source: &Path, target: &Path, expected: &BackupFile) -> Result<u64> {
+    verify_file(source, expected)?;
+    let (temp, mut output) = exclusive_temp(target)?;
+    let result = (|| -> Result<u64> {
+        let mut input = fs::File::open(source)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        verify_file(&temp, expected)?;
+        drop(output);
+        fs::rename(&temp, target).with_context(|| format!("原子替换失败: {}", target.display()))?;
+        Ok(expected.bytes)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// 只读预检：新备份必须有已发布且匹配全部文件的清单；旧备份逐文件解析结构。
+pub fn validate(root: &Path) -> Result<VerifiedBackup> {
+    if !root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(valid_backup_id)
+    {
+        bail!("非法的备份标识");
+    }
+    if fs::symlink_metadata(root)?.file_type().is_symlink() {
+        bail!("备份目录不能是链接");
+    }
+    if root.join(INCOMPLETE).try_exists()? {
+        bail!("备份尚未完整发布");
+    }
+    let actual = relative_files(root)?;
+    if actual.is_empty() {
+        bail!("备份为空");
+    }
+    let manifested = root.join(MANIFEST).try_exists()?;
+    if root.join(FORMAT).try_exists()? && !manifested {
+        bail!("新版备份缺少完整性清单");
+    }
+    let files = if manifested {
+        if !fs::symlink_metadata(root.join(FORMAT)).is_ok_and(|meta| meta.is_file()) {
+            bail!("新版备份缺少格式归属标识");
+        }
+        ensure_safe_path(root, Path::new(MANIFEST))?;
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(root.join(MANIFEST))?).context("备份清单损坏")?;
+        if manifest.version != 1 || Some(std::ffi::OsStr::new(&manifest.run_id)) != root.file_name()
+        {
+            bail!("备份清单版本或归属不符");
+        }
+        let mut declared: Vec<_> = manifest
+            .files
+            .iter()
+            .map(|file| file.relative.clone())
+            .collect();
+        for path in &declared {
+            safe_relative(path)?;
+        }
+        declared.sort();
+        if declared != actual {
+            bail!("备份文件缺失、重复或有清单外文件");
+        }
+        manifest.files
+    } else {
+        actual
+            .into_iter()
+            .map(|relative| fingerprint(&root.join(&relative), relative))
+            .collect::<Result<Vec<_>>>()?
+    };
+    for file in &files {
+        ensure_safe_path(root, &file.relative)?;
+        verify_file(&root.join(&file.relative), file)?;
+        validate_structure(&file.relative, &fs::read(root.join(&file.relative))?)?;
+    }
+    Ok(VerifiedBackup { files, manifested })
+}
+
+fn validate_structure(relative: &Path, bytes: &[u8]) -> Result<()> {
+    use crate::session::types::{CompressedChunk, SessionData};
+    let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
+    let valid_session = matches!(parts.as_slice(), [memory, session, current, name]
+        if memory == "memory" && session == "session" && current == "current" && name.ends_with(".json"))
+        || matches!(parts.as_slice(), [memory, session, history, _, index]
+        if memory == "memory" && session == "session" && history == "history" && index == "index.json");
+    let valid_chunk = matches!(parts.as_slice(), [memory, session, history, _, chunks, name]
+        if memory == "memory" && session == "session" && history == "history" && chunks == "chunks" && name.ends_with(".json"));
+    if valid_session {
+        let _: SessionData = serde_json::from_slice(bytes)
+            .with_context(|| format!("备份会话结构非法: {}", relative.display()))?;
+    } else if valid_chunk {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        if !value.is_object() || value.get("chunk").is_none() {
+            bail!("备份压缩块缺少结构字段");
+        }
+        let _: CompressedChunk = serde_json::from_value(value)?;
+    } else {
+        bail!("备份包含不支持的恢复路径: {}", relative.display());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct BackupUsage {
     pub run_id: String,
@@ -117,24 +447,19 @@ pub struct BackupUsage {
     pub modified: Option<SystemTime>,
 }
 
-/// 列出备份根目录下的各次运行备份（按 run_id 新的在前）。
+/// 列表仅展示当前完整性/结构预检通过的非空备份。
 pub fn list(root: &Path) -> Vec<BackupUsage> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut out: Vec<BackupUsage> = entries
+    let mut out: Vec<_> = entries
         .flatten()
         .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let run_id = path.file_name()?.to_string_lossy().into_owned();
-            let (files, bytes) = usage(&path);
+            let verified = validate(&entry.path()).ok()?;
             Some(BackupUsage {
-                run_id,
-                files,
-                bytes,
+                run_id: entry.file_name().to_string_lossy().into_owned(),
+                files: verified.files.len(),
+                bytes: verified.files.iter().map(|file| file.bytes).sum(),
                 modified: entry.metadata().ok().and_then(|m| m.modified().ok()),
             })
         })
@@ -143,32 +468,7 @@ pub fn list(root: &Path) -> Vec<BackupUsage> {
     out
 }
 
-/// 递归统计备份目录内的文件数与字节数。
-pub fn usage(dir: &Path) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => {
-                let (n, b) = usage(&path);
-                files += n;
-                bytes += b;
-            }
-            Ok(t) if t.is_file() => {
-                files += 1;
-                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-            _ => {}
-        }
-    }
-    (files, bytes)
-}
-
-/// 收集备份目录内的相对文件路径（排序稳定），供恢复使用。
+/// 收集业务文件；控制文件不参与恢复。链接及枚举失败均拒绝。
 pub fn relative_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     collect_files(root, Path::new(""), &mut out)?;
@@ -177,72 +477,57 @@ pub fn relative_files(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn collect_files(root: &Path, relative: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries =
-        fs::read_dir(root).with_context(|| format!("读取备份目录失败: {}", root.display()))?;
-    for entry in entries {
+    for entry in
+        fs::read_dir(root).with_context(|| format!("读取备份目录失败: {}", root.display()))?
+    {
         let entry = entry.context("读取备份条目失败")?;
-        let file_type = entry.file_type().context("读取备份条目类型失败")?;
-        let name = entry.file_name();
-        let rel = relative.join(name);
-        if file_type.is_symlink() {
-            continue;
+        let kind = entry.file_type()?;
+        let rel = relative.join(entry.file_name());
+        if kind.is_symlink() {
+            bail!("备份包含链接: {}", rel.display());
         }
-        if file_type.is_dir() {
+        if kind.is_dir() {
             collect_files(&entry.path(), &rel, out)?;
-        } else if file_type.is_file() {
-            out.push(rel);
+        } else if kind.is_file() {
+            if rel != Path::new(MANIFEST)
+                && rel != Path::new(INCOMPLETE)
+                && rel != Path::new(FORMAT)
+            {
+                out.push(rel);
+            }
+        } else {
+            bail!("备份包含非普通文件: {}", rel.display());
         }
     }
     Ok(())
 }
 
-/// 备份保留策略的执行结果。
 #[derive(Debug, Default)]
 pub struct PruneReport {
     pub removed: usize,
     pub errors: Vec<String>,
 }
 
-/// 清理旧备份：只有同时「超出保留数量」且「超过最大天数」的目录才会删除。
-///
-/// 采用双条件而不是任一条件，是为了避免一次批量运行后立刻清掉仍可能
-/// 用于恢复的近期备份；`protect` 指定的本次运行目录永远不删。
+/// 数量、天数双条件；仅清理归属与完整性可确认的新备份，保留旧版及异常目录。
 pub fn prune(root: &Path, keep: usize, max_age_days: i64, protect: &str) -> PruneReport {
-    let keep = keep.max(1);
     let cutoff = u64::try_from(max_age_days)
         .ok()
         .and_then(|days| days.checked_mul(24 * 60 * 60))
         .and_then(|secs| SystemTime::now().checked_sub(Duration::from_secs(secs)));
-    let Ok(entries) = fs::read_dir(root) else {
-        return PruneReport::default();
-    };
-    let mut dirs: Vec<(String, PathBuf, Option<SystemTime>)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            Some((
-                name,
-                path,
-                entry.metadata().ok().and_then(|m| m.modified().ok()),
-            ))
-        })
-        .collect();
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-
     let mut report = PruneReport::default();
-    for (index, (name, path, modified)) in dirs.into_iter().enumerate() {
-        if index < keep || name == protect {
+    for (index, entry) in list(root).into_iter().enumerate() {
+        if index < keep.max(1) || entry.run_id == protect {
             continue;
         }
-        let Some(cutoff) = cutoff else {
+        if !entry
+            .modified
+            .zip(cutoff)
+            .is_some_and(|(time, cutoff)| time < cutoff)
+        {
             continue;
-        };
-        let old = modified.is_some_and(|time| time < cutoff);
-        if !old {
+        }
+        let path = root.join(&entry.run_id);
+        if !validate(&path).is_ok_and(|backup| backup.manifested) {
             continue;
         }
         match fs::remove_dir_all(&path) {
@@ -257,8 +542,6 @@ pub fn prune(root: &Path, keep: usize, max_age_days: i64, protect: &str) -> Prun
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     fn temp_root(name: &str) -> PathBuf {
@@ -272,39 +555,39 @@ mod tests {
     #[test]
     fn copies_file_and_is_idempotent() {
         let root = temp_root("copy");
+        let _ = fs::remove_dir_all(&root);
         let data = root.join("data");
         let session = data.join("memory/session/history/s_1/index.json");
         fs::create_dir_all(session.parent().unwrap()).unwrap();
         fs::write(&session, b"{\"id\":\"s_1\"}").unwrap();
-
-        let mut writer = BackupWriter::new(root.join("backups/run-1"), data.clone());
+        let mut writer = BackupWriter::new(root.join("backups/run-1"), data);
         writer.backup(&session).unwrap();
-        let dest = root
-            .join("backups/run-1")
-            .join("memory/session/history/s_1/index.json");
-        assert_eq!(fs::read(&dest).unwrap(), b"{\"id\":\"s_1\"}");
+        assert_eq!(
+            fs::read(writer.path().join("memory/session/history/s_1/index.json")).unwrap(),
+            b"{\"id\":\"s_1\"}"
+        );
         assert_eq!(writer.files(), 1);
         assert_eq!(writer.bytes(), 12);
-
-        // 重复备份同一文件不重复计数
         writer.backup(&session).unwrap();
         assert_eq!(writer.files(), 1);
-
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn prune_removes_only_beyond_count_and_age() {
         let root = temp_root("prune");
-        for name in ["a", "b", "c"] {
-            fs::create_dir_all(root.join("backups").join(name)).unwrap();
-        }
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let source = data.join("memory/session/current/main.json");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, br#"{"id":"s_1","status":"active"}"#).unwrap();
         let backups = root.join("backups");
-
-        // 只超出数量但未超过天数：保留
+        for name in ["a", "b", "c"] {
+            let mut writer = BackupWriter::new(backups.join(name), data.clone());
+            writer.backup(&source).unwrap();
+            writer.publish().unwrap();
+        }
         assert_eq!(prune(&backups, 1, 30, "a").removed, 0);
-
-        // 同时超出数量和天数：删除 b，但保留本次运行 a
         let report = prune(&backups, 1, 0, "a");
         assert_eq!(report.removed, 1);
         assert!(report.errors.is_empty());
@@ -338,10 +621,9 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let outside = root.join("outside.json");
         fs::write(&outside, b"x").unwrap();
-
         let mut writer = BackupWriter::new(root.join("backups/run-2"), data);
         assert!(writer.backup(&outside).is_err());
-        assert!(!Path::new(&root.join("backups/run-2")).exists());
+        assert!(!root.join("backups/run-2").exists());
         let _ = fs::remove_dir_all(root);
     }
 }

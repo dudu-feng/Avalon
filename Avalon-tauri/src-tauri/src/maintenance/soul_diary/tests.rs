@@ -1,6 +1,10 @@
 use super::*;
 use std::cell::Cell;
 
+mod upgrade_review5 {
+    include!("upgrade_review5_tests.rs");
+}
+
 const BODY: &str = "第一行🙂\r\n\r\n保持原文";
 
 struct Fixture {

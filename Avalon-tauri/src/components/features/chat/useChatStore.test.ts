@@ -8,8 +8,8 @@ import type { DeliveryAttachment, EngineEvent, HistoryMessage, MessageSource, Se
 import { MessageBubble } from "./MessageBubble";
 import { SessionList } from "./SessionList";
 import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, loadEarlier, send, switchSession, type ChatStore } from "./useChatStore";
-import { runInit, refreshSessions } from "./store/lifecycle";
-import { newSession } from "./store/actions";
+import { runInit, refreshSessions, restoreWithSessionRefresh } from "./store/lifecycle";
+import { newSession, deleteSession, renameSession } from "./store/actions";
 import { mapHistoryMessages } from "./store/reducer";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
@@ -657,6 +657,83 @@ describe("工具事件流", () => {
     expect(store.state).toBe(stopped);
     expect(store.state.activeSource).toBeNull();
     await vi.waitFor(() => expect(store.state.initialLoading).toBe(false));
+  });
+});
+
+
+describe("upgrade_review5 维护恢复同步", () => {
+  const session = { id: 'actual', status: 'active' as const, compress_round: 0, messages: [{role: 'user' as const, time: 't', content: 'restored'}] };
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  it('恢复期间和重新读取期间均拒绝发送', async () => {
+    const store = createStore();
+    store.state = {...store.state, activeId: 'before', initialLoading: false};
+    let finish!: () => void;
+    let read!: (value: typeof session) => void;
+    vi.mocked(chatApi.getCurrentSession).mockReturnValueOnce(new Promise(r => { read = r; }));
+    const restoring = restoreWithSessionRefresh(store, () => new Promise<void>(r => { finish = r; }));
+    expect(store.state.resetting).toBe(true);
+    await send(store, 'during restore');
+    expect(chatApi.chat).not.toHaveBeenCalled();
+    await renameSession(store, 'before', 'unsafe rename');
+    await deleteSession(store, 'archive');
+    expect(chatApi.renameSession).not.toHaveBeenCalled();
+    expect(chatApi.deleteSession).not.toHaveBeenCalled();
+    finish();
+    await vi.waitFor(() => expect(chatApi.getCurrentSession).toHaveBeenCalled());
+    await send(store, 'during read');
+    expect(chatApi.chat).not.toHaveBeenCalled();
+    read(session);
+    await restoring;
+    expect(store.state.activeId).toBe('actual');
+    expect(store.state.messages).toMatchObject([{content: 'restored'}]);
+    expect(store.state.resetting).toBe(false);
+    expect(store.state.sessionUncertain).toBe(false);
+  });
+  it('部分恢复报错后仍按实际磁盘会话刷新', async () => {
+    const store = createStore();
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session);
+    await expect(restoreWithSessionRefresh(store, async () => { throw new Error('partial'); })).rejects.toThrow('partial');
+    expect(store.state.activeId).toBe('actual');
+    expect(store.state.messages).toMatchObject([{content: 'restored'}]);
+    expect(store.state.resetting).toBe(false);
+  });
+  it('读取失败保留暂停状态，不能继续向旧会话发送', async () => {
+    const store = createStore();
+    store.state = {...store.state, activeId: 'old', initialLoading: false};
+    vi.mocked(chatApi.getCurrentSession).mockRejectedValueOnce(new Error('unreadable'));
+    await restoreWithSessionRefresh(store, async () => ({files: 1}));
+    expect(store.state.sessionUncertain).toBe(true);
+    expect(store.state.activeId).toBe('');
+    expect(store.state.sessionError).toContain('暂停发送');
+    await send(store, 'unsafe');
+    expect(chatApi.chat).not.toHaveBeenCalled();
+  });
+  it('恢复前启动的旧读取晚到时不覆盖恢复结果', async () => {
+    const store = createStore();
+    let oldRead!: (value: typeof session) => void;
+    vi.mocked(chatApi.getCurrentSession).mockReturnValueOnce(new Promise(r => { oldRead = r; }));
+    const oldInit = runInit(store);
+    await vi.waitFor(() => expect(oldRead).toBeDefined());
+    vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce(session);
+    await restoreWithSessionRefresh(store, async () => ({files: 1}));
+    oldRead({...session, id: 'stale', messages: []});
+    await oldInit;
+    expect(store.state.activeId).toBe('actual');
+    expect(store.state.messages).toMatchObject([{content: 'restored'}]);
+    expect(store.state.sessionUncertain).toBe(false);
+  });
+  it('已有会话操作或对话时不发起恢复', async () => {
+    for (const patch of [{isBusy: true}, {resetting: true}, {switching: true}, {activeSource: 'qq' as const}]) {
+      const store = createStore();
+      store.state = {...store.state, ...patch};
+      const operation = vi.fn().mockResolvedValue({});
+      await expect(restoreWithSessionRefresh(store, operation)).rejects.toThrow();
+      expect(operation).not.toHaveBeenCalled();
+    }
   });
 });
 

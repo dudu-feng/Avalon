@@ -93,6 +93,34 @@ export async function runInit(store: ChatStore) {
   }
 }
 
+/** 恢复期间禁止会话写操作；包括部分失败在内，结束后以磁盘身份重载。 */
+export async function restoreWithSessionRefresh<T>(store: ChatStore, operation: () => Promise<T>): Promise<T> {
+  if (store.state.isBusy || store.state.activeSource || store.state.resetting || store.state.switching) {
+    throw new Error('请等待当前对话或会话操作结束后再恢复');
+  }
+  ++store.epoch;
+  setState(store, { resetting: true, sessionUncertain: true, sessionError: '正在恢复并重新读取会话，请稍候。' });
+  try {
+    return await operation();
+  } finally {
+    const epoch = ++store.epoch;
+    try {
+      const session = await getCurrentSession();
+      await loadCurrentTimeline(store, session, epoch);
+      await refreshSessions(store);
+      void refreshUsage(store);
+    } catch (error) {
+      console.error('恢复后读取当前会话失败:', error);
+      if (epoch === store.epoch) setState(store, {
+        activeId: '', sessionUncertain: true, streaming: null,
+        sessionError: '无法确认恢复后的会话，已暂停发送。请重试恢复。',
+      });
+    } finally {
+      setState(store, { resetting: false, initialLoading: false });
+    }
+  }
+}
+
 /** 拉取会话历史列表（挂载 + 新建/切换/删除/重命名后刷新） */
 export async function refreshSessions(store: ChatStore) {
   const epoch = store.epoch;
@@ -196,7 +224,22 @@ export function initSessionEvents() {
     if (store.state.isBusy) return;
     applyBackgroundEvent(payload);
   }).catch((e) => console.error('订阅 session-event 失败:', e));
-  listen<{ run_id?: string }>('session-updated', (event) => {
+  listen<{ run_id?: string; maintenance_restore?: boolean }>('session-updated', (event) => {
+    if (event.payload?.maintenance_restore) {
+      // 发起窗口由恢复入口同步；其它窗口作废旧查询并立即暂停发送。
+      if (store.state.resetting) return;
+      ++store.epoch;
+      setState(store, { activeId: '', sessionUncertain: true, sessionError: '正在重新读取恢复后的会话。' });
+      if (store.state.isBusy) {
+        staleWhileBusy = true;
+      } else {
+        void runInit(store).then(() => {
+          void refreshSessions(store);
+          void refreshUsage(store);
+        });
+      }
+      return;
+    }
     const runId = event.payload?.run_id ?? '';
     // 自己发起的 run 由命令流渲染，收尾的这条广播跳过
     // （currentRunId 收尾后会被清空，desktopRunIds 才是持久标记）

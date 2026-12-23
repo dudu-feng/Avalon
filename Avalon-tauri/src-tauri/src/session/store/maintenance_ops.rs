@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::files::temp_path;
 use super::FileSessionStore;
-use crate::session::types::{super_value_is_legacy, CompressedChunk, SessionData};
+use crate::session::types::{super_value_is_legacy, CompressedChunk};
+#[cfg(test)]
+use crate::session::SessionData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkMigrationMode {
@@ -33,6 +34,8 @@ pub enum ChunkMigrationMode {
 pub struct ChunkMigrationStats {
     /// 扫描到的会话文件数
     pub files: usize,
+    /// 预计需要保护的目标文件字节数。
+    pub bytes: u64,
     /// 扫描到的普通块数（含 non-archived 与归档块文件）
     pub chunks: usize,
     /// 其中 schema_version < 2 的普通块数
@@ -87,11 +90,21 @@ impl FileSessionStore {
         cancel: Option<&AtomicBool>,
         on_progress: &(dyn Fn(ChunkMigrationProgress) + Send + Sync),
         backup_file: &mut dyn FnMut(&Path) -> Result<()>,
+        publish_backup: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ChunkMigrationStats> {
         let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-        let files = self.memory_files();
+        let (files, notes) = match self.memory_files() {
+            Ok(value) => value,
+            Err(e) => {
+                return Ok(ChunkMigrationStats {
+                    errors: vec![format!("{e:#}")],
+                    ..Default::default()
+                })
+            }
+        };
         let mut stats = ChunkMigrationStats {
             files: files.len(),
+            errors: notes,
             ..Default::default()
         };
         let mut targets: Vec<MemoryFile> = Vec::new();
@@ -123,6 +136,8 @@ impl FileSessionStore {
             }
             backup_file(&file.path)?;
         }
+        // 整批原件完整发布后才允许第一笔改写；不改变维护读取/改写语义。
+        publish_backup()?;
 
         // ③ 改写
         let total = targets.len();
@@ -149,56 +164,106 @@ impl FileSessionStore {
         Ok(stats)
     }
 
-    /// 枚举维护范围内的会话文件：current/*.json、history/*/index.json、history/*/chunks/*.json。
-    /// 排序保证运行记录与进度稳定。
-    fn memory_files(&self) -> Vec<MemoryFile> {
+    /// 维护目标独立于可向量化文本数量，仍共用可信来源冲突与扫描上限保护。
+    fn memory_files(&self) -> Result<(Vec<MemoryFile>, Vec<String>)> {
+        use crate::session::SessionStatus;
         let root = self.session_path();
+        let source =
+            super::index_source::scan(&root, crate::maintenance::scan::DEFAULT_CHUNK_SCAN_CAP);
+        anyhow::ensure!(
+            source.errors.is_empty(),
+            "维护来源校验失败: {}",
+            source.errors.join("；")
+        );
+        anyhow::ensure!(!source.truncated, "维护来源超过扫描上限，本次不改写");
         let mut out = Vec::new();
-
-        let current = root.join("current");
-        if let Ok(entries) = fs::read_dir(&current) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if is_json(&path) {
+        let mut notes = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let main = self.read_current()?;
+        if !main.id.is_empty() && main.status == SessionStatus::Active {
+            ids.insert(main.id.clone());
+            out.push(MemoryFile {
+                path: self.current_file(),
+                kind: FileKind::Session,
+            });
+        }
+        for entry in directory_entries(&root.join("current"))? {
+            if is_json(&entry.path()) && entry.file_name() != "main.json" {
+                notes.push(format!("旧渠道待迁移，保留: {}", entry.path().display()));
+            }
+        }
+        for entry in directory_entries(&self.history_dir())? {
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            let path = dir.join("index.json");
+            if !path.try_exists()? {
+                continue;
+            }
+            let data = self.read_session_file(&path)?;
+            anyhow::ensure!(
+                Some(data.id.as_str()) == dir.file_name().and_then(|v| v.to_str()),
+                "会话索引与目录不符"
+            );
+            if data.id == main.id {
+                continue;
+            }
+            if data.status != SessionStatus::Archived {
+                notes.push(format!("待恢复快照保留，不执行维护: {}", data.id));
+                continue;
+            }
+            ids.insert(data.id);
+            out.push(MemoryFile {
+                path,
+                kind: FileKind::Session,
+            });
+        }
+        for id in ids {
+            for entry in directory_entries(&self.history_dir().join(id).join("chunks"))? {
+                if is_json(&entry.path()) {
+                    anyhow::ensure!(entry.file_type()?.is_file(), "普通块不是文件");
                     out.push(MemoryFile {
-                        path,
-                        kind: FileKind::Session,
+                        path: entry.path(),
+                        kind: FileKind::Chunk,
                     });
                 }
             }
         }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok((out, notes))
+    }
 
-        let history = root.join("history");
-        if let Ok(entries) = fs::read_dir(&history) {
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                if !dir.is_dir() {
-                    continue;
+    pub(crate) fn inspect_chunk_migration(&self, mode: ChunkMigrationMode) -> ChunkMigrationStats {
+        let (files, notes) = match self.memory_files() {
+            Ok(v) => v,
+            Err(e) => {
+                return ChunkMigrationStats {
+                    errors: vec![format!("{e:#}")],
+                    ..Default::default()
                 }
-                let index = dir.join("index.json");
-                if index.is_file() {
-                    out.push(MemoryFile {
-                        path: index,
-                        kind: FileKind::Session,
-                    });
-                }
-                let chunks = dir.join("chunks");
-                if let Ok(chunk_entries) = fs::read_dir(&chunks) {
-                    for chunk_entry in chunk_entries.flatten() {
-                        let path = chunk_entry.path();
-                        if is_json(&path) {
-                            out.push(MemoryFile {
-                                path,
-                                kind: FileKind::Chunk,
-                            });
-                        }
+            }
+        };
+        let mut stats = ChunkMigrationStats {
+            files: files.len(),
+            errors: notes,
+            ..Default::default()
+        };
+        for file in files {
+            match self.inspect_memory_file(&file, mode) {
+                Ok(info) => {
+                    stats.chunks += info.chunks;
+                    stats.old_chunks += info.old_chunks;
+                    stats.old_stage += info.old_stage;
+                    stats.changed += info.changed;
+                    if info.changed > 0 {
+                        stats.bytes += fs::metadata(&file.path).map(|m| m.len()).unwrap_or(0);
                     }
                 }
+                Err(e) => stats.errors.push(format!("{}: {e:#}", file.path.display())),
             }
         }
-
-        out.sort_by(|a, b| a.path.cmp(&b.path));
-        out
+        stats
     }
 
     fn inspect_memory_file(
@@ -206,72 +271,95 @@ impl FileSessionStore {
         file: &MemoryFile,
         mode: ChunkMigrationMode,
     ) -> Result<FileInspect> {
-        match file.kind {
-            FileKind::Session => {
-                let (mut data, stage_legacy) = read_session_value(&file.path)?;
-                Ok(rewrite_session_data(&mut data, mode, stage_legacy))
-            }
-            FileKind::Chunk => {
-                let mut chunk: CompressedChunk = read_json(&file.path, "压缩块")?;
-                Ok(rewrite_chunk(&mut chunk, mode))
-            }
-        }
+        self.prepare_memory_file(file, mode).map(|(_, info)| info)
     }
 
     fn rewrite_memory_file(&self, file: &MemoryFile, mode: ChunkMigrationMode) -> Result<usize> {
+        let (value, info) = self.prepare_memory_file(file, mode)?;
+        if info.changed > 0 {
+            super::index_state::save(&self.config.get().data_root(), true)?;
+            self.write_atomic(&file.path, &serde_json::to_vec_pretty(&value)?)?;
+        }
+        Ok(info.changed)
+    }
+
+    fn prepare_memory_file(
+        &self,
+        file: &MemoryFile,
+        mode: ChunkMigrationMode,
+    ) -> Result<(Value, FileInspect)> {
+        let mut value: Value = read_json(&file.path, "维护来源")?;
+        let mut info = FileInspect::default();
         match file.kind {
+            FileKind::Chunk => info = rewrite_chunk_value(&mut value, mode)?,
             FileKind::Session => {
-                let (mut data, stage_legacy) = read_session_value(&file.path)?;
-                let info = rewrite_session_data(&mut data, mode, stage_legacy);
-                if info.changed == 0 {
-                    return Ok(0);
+                let data = self.parse_session_value(&value)?;
+                // 仅固化已有连续提交边界，不把有损阅读投影序列化成唯一存档。
+                if value.get("compress_round").is_none() {
+                    value["compress_round"] = serde_json::json!(data.compress_round);
                 }
-                self.write_session_file(&file.path, &data)
-                    .with_context(|| format!("写回会话文件失败: {}", file.path.display()))?;
-                Ok(info.changed)
-            }
-            FileKind::Chunk => {
-                let mut chunk: CompressedChunk = read_json(&file.path, "压缩块")?;
-                let info = rewrite_chunk(&mut chunk, mode);
-                if info.changed == 0 {
-                    return Ok(0);
+                if let Some(items) = value.get_mut("compressed").and_then(Value::as_array_mut) {
+                    for chunk in items {
+                        let changed = rewrite_chunk_value(chunk, mode)?;
+                        info.chunks += changed.chunks;
+                        info.old_chunks += changed.old_chunks;
+                        info.changed += changed.changed;
+                    }
                 }
-                write_json(&file.path, &chunk)
-                    .with_context(|| format!("写回归档块失败: {}", file.path.display()))?;
-                Ok(info.changed)
+                if super_value_is_legacy(&value) {
+                    // 数组、未知字段及长阶段正文无法经阅读模型无损映射，保留原形并提示。
+                    info.old_stage = 1;
+                } else if mode == ChunkMigrationMode::Backfill {
+                    if let Some(stage) = value.get_mut("super_compressed").filter(|s| s.is_object())
+                    {
+                        let mut parsed: crate::session::SuperChunk =
+                            serde_json::from_value(stage.clone())?;
+                        if parsed.backfill_v2() {
+                            let next = serde_json::to_value(parsed)?;
+                            for key in ["schema_version", "title", "keywords"] {
+                                stage[key] = next[key].clone();
+                            }
+                            info.changed += 1;
+                        }
+                    }
+                }
             }
         }
+        Ok((value, info))
     }
 }
 
-/// 解析会话文件，同时判断磁盘上的阶段记忆是否为旧形状。
-fn read_session_value(path: &Path) -> Result<(SessionData, bool)> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("读取会话文件失败: {}", path.display()))?;
-    let value: Value = serde_json::from_str(&content)
-        .with_context(|| format!("解析会话 JSON 失败: {}", path.display()))?;
-    let stage_legacy = super_value_is_legacy(&value);
-    let data = serde_json::from_value(value)
-        .with_context(|| format!("解析会话数据失败: {}", path.display()))?;
-    Ok((data, stage_legacy))
+fn directory_entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
+    match fs::read_dir(path) {
+        Ok(entries) => Ok(entries.collect::<std::io::Result<Vec<_>>>()?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("读取维护目录失败: {}", path.display())),
+    }
+}
+
+fn rewrite_chunk_value(value: &mut Value, mode: ChunkMigrationMode) -> Result<FileInspect> {
+    let mut chunk: CompressedChunk = serde_json::from_value(value.clone())?;
+    let info = rewrite_chunk(&mut chunk, mode);
+    if info.changed > 0 {
+        let next = serde_json::to_value(chunk)?;
+        let object = value.as_object_mut().context("普通块形状非法")?;
+        if mode == ChunkMigrationMode::Backfill {
+            for key in ["schema_version", "title", "keywords"] {
+                object.insert(key.into(), next[key].clone());
+            }
+        } else {
+            for (key, item) in next.as_object().context("普通块形状非法")? {
+                object.insert(key.clone(), item.clone());
+            }
+        }
+    }
+    Ok(info)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T> {
     let content =
         fs::read_to_string(path).with_context(|| format!("读取{what}失败: {}", path.display()))?;
     serde_json::from_str(&content).with_context(|| format!("解析{what}失败: {}", path.display()))
-}
-
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
-    }
-    let content = serde_json::to_string_pretty(value).context("序列化维护数据失败")?;
-    let tmp = temp_path(path);
-    fs::write(&tmp, &content).with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("原子替换文件失败: {}", path.display()))?;
-    Ok(())
 }
 
 /// 改写单个普通块，返回该块是否变化。
@@ -296,6 +384,7 @@ fn rewrite_chunk(chunk: &mut CompressedChunk, mode: ChunkMigrationMode) -> FileI
 
 /// 改写一个会话文件（不落盘）。`stage_legacy` 必须来自磁盘原始 JSON，
 /// 因为反序列化会把旧阶段记忆转换成新结构，之后无法再判断。
+#[cfg(test)]
 fn rewrite_session_data(
     data: &mut SessionData,
     mode: ChunkMigrationMode,
@@ -533,6 +622,7 @@ mod tests {
                     backups.push(path.to_path_buf());
                     Ok(())
                 },
+                &mut || Ok(()),
             )
             .unwrap();
 
@@ -560,6 +650,7 @@ mod tests {
                     second_backups.push(path.to_path_buf());
                     Ok(())
                 },
+                &mut || Ok(()),
             )
             .unwrap();
         assert_eq!(again.changed, 0);

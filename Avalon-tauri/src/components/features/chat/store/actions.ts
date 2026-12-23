@@ -115,6 +115,7 @@ export async function loadEarlier(store: ChatStore) {
 
 /** 删除归档会话：后端清目录 + 向量 chunk，随后刷新列表 */
 export async function deleteSession(store: ChatStore, id: string) {
+  if (store.state.resetting || store.state.sessionUncertain) return;
   try {
     await deleteSessionApi(id);
   } catch (e) {
@@ -126,6 +127,7 @@ export async function deleteSession(store: ChatStore, id: string) {
 
 /** 重命名会话标题（活跃或归档均可），随后刷新列表 */
 export async function renameSession(store: ChatStore, id: string, title: string) {
+  if (store.state.resetting || store.state.sessionUncertain) return;
   const trimmed = title.trim();
   if (!trimmed) return;
   try {

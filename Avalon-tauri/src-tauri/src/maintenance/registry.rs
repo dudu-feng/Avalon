@@ -63,7 +63,7 @@ pub const STEPS: &[StepDef] = &[
     // 顺序与历史启动流程一致：先清洗半条工具链，再合并各渠道 current。
     StepDef {
         id: "session.toolchain_cleanup",
-        version: 1,
+        version: 2,
         label: "旧工具链清洗",
         description: "删除旧版本取消时留下的不完整工具链消息；启动自动执行，标记缺失时可在此重试。",
         domain: Domain::Session,
@@ -97,7 +97,7 @@ pub const STEPS: &[StepDef] = &[
         id: "session.chunks_v2_backfill",
         version: 1,
         label: "压缩块 v2 无损回填",
-        description: "为旧普通块补齐 schema_version/title/keywords，并把旧阶段记忆转换为 v2 结构；不裁剪任何既有摘要，可重复执行。",
+        description: "补齐普通块 schema_version/title/keywords；无法无损映射的旧阶段保留原形并提示，不裁剪既有摘要。",
         domain: Domain::Session,
         risk: Risk::Rewrite,
         action_label: Some("无损回填"),
@@ -122,7 +122,7 @@ pub const STEPS: &[StepDef] = &[
         needs_backup: true,
         advanced: true,
         requires: &[],
-        check: steps::session::chunks_v2_check,
+        check: steps::session::chunks_compact_check,
         apply: Some(steps::session::compact_apply),
     },
     StepDef {

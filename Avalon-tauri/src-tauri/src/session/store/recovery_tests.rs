@@ -11,6 +11,9 @@ mod memory_review4 {
 mod memory_review4_index {
     include!("memory_review4_index_tests.rs");
 }
+mod upgrade_review5 {
+    include!("upgrade_review5_tests.rs");
+}
 
 struct Fixture {
     root: PathBuf,
@@ -23,6 +26,7 @@ impl Fixture {
             std::env::temp_dir().join(format!("avalon-recovery-{:032x}", rand::random::<u128>()));
         fs::create_dir(&root).unwrap();
         let mut cfg = default_config();
+        cfg.config_path = root.join("synthetic.toml");
         cfg.paths.data_root = root.clone();
         cfg.paths.file_root = root.join("files");
         let config = ConfigStore::from_config(cfg.clone());

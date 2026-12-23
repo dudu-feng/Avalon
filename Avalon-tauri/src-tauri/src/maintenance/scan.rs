@@ -51,8 +51,11 @@ pub fn scan_sessions_at(session_root: &Path, cap: usize) -> SessionScan {
     SessionScan {
         session_files: source.session_files,
         total_chunks: source.chunks.len(),
+        #[cfg(test)]
         old_chunks: source.chunks.iter().filter(|c| c.chunk.schema_version < 2).count(),
-        old_stage: source.old_stage, bytes: source.bytes,
+        #[cfg(test)]
+        old_stage: source.old_stage,
+        bytes: source.bytes,
         truncated: source.truncated, errors: source.errors,
         document_ids: source.chunks.iter().map(|c|format!("{}_chunk_{}",c.session_id,c.chunk.chunk)).collect(),
     }

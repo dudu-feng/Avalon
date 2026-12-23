@@ -8,7 +8,6 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::maintenance::scan::scan_sessions;
 use crate::maintenance::types::{
     CheckResult, ItemState, MaintenanceCtx, ProgressPhase, ProgressSink, StepApply,
 };
@@ -97,47 +96,41 @@ pub fn toolchain_cleanup_apply(
     })
 }
 
-/// 压缩块 v2 结构检测（无损回填与紧凑化共用）。
+/// 检查、计划和执行使用同一份维护目标与真实变更判定。
 pub fn chunks_v2_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
-    let scan = scan_sessions(ctx);
-    let mut notes = Vec::new();
-    if scan.old_chunks > 0 {
+    chunks_check(ctx, ChunkMigrationMode::Backfill)
+}
+pub fn chunks_compact_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
+    chunks_check(ctx, ChunkMigrationMode::Compact)
+}
+fn chunks_check(ctx: &MaintenanceCtx<'_>, mode: ChunkMigrationMode) -> CheckResult {
+    let stats = ctx.sessions.inspect_chunk_migration(mode);
+    let mut notes = stats.errors.clone();
+    if stats.old_stage > 0 {
         notes.push(format!(
-            "{} 个普通块仍是旧版结构（schema_version < 2）",
-            scan.old_chunks
+            "{} 处旧阶段保留原始形状，未做有损转换",
+            stats.old_stage
         ));
     }
-    if scan.old_stage > 0 {
-        notes.push(format!("{} 处阶段记忆仍是旧普通块形状", scan.old_stage));
-    }
-    if scan.truncated {
-        notes.push("归档块数量超过扫描上限，统计为抽样结果".to_string());
-    }
-    if !scan.errors.is_empty() {
-        notes.push(format!("{} 个文件无法读取或解析", scan.errors.len()));
-    }
-
-    let state = if !scan.errors.is_empty() {
+    let state = if !notes.is_empty() {
         ItemState::Warning
-    } else if scan.old_chunks > 0 || scan.old_stage > 0 {
+    } else if stats.changed > 0 {
         ItemState::Pending
     } else {
         ItemState::Ok
     };
-    let detail = if notes.is_empty() {
-        format!(
-            "已检查 {} 个会话文件，{} 个普通块均为 v2 结构",
-            scan.session_files, scan.total_chunks
-        )
-    } else {
-        format!(
-            "已检查 {} 个会话文件、{} 个普通块：{}",
-            scan.session_files,
-            scan.total_chunks,
-            notes.join("；")
-        )
-    };
-    CheckResult::new(state, detail).with_counts(scan.session_files, scan.total_chunks, scan.bytes)
+    let detail = format!(
+        "已检查 {} 个维护文件、{} 个普通块，预计变更 {} 项{}",
+        stats.files,
+        stats.chunks,
+        stats.changed,
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!("；{}", notes.join("；"))
+        }
+    );
+    CheckResult::new(state, detail).with_counts(stats.files, stats.changed, stats.bytes)
 }
 
 pub fn artifact_integrity_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
@@ -206,6 +199,10 @@ fn migrate_chunks(
             );
         },
         &mut backup_file,
+        &mut || match ctx.backup {
+            Some(cell) => cell.borrow_mut().publish(),
+            None => Ok(()),
+        },
     )?;
 
     Ok(StepApply {

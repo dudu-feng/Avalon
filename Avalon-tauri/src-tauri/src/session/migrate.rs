@@ -72,45 +72,59 @@ pub fn fill_group_origin(group: &mut [Message]) {
     }
 }
 
-/// 合并去重键：来源 + 时间 + 角色 + 正文。
-pub fn dedup_key(message: &Message) -> (MessageSource, String, &'static str, String) {
-    match message {
-        Message::User {
-            time,
-            content,
-            meta,
-        } => {
-            let source = meta
-                .as_ref()
-                .map(|m| m.source)
-                .unwrap_or(MessageSource::Desktop);
-            (source, time.clone(), "user", content.clone())
-        }
-        Message::Assistant {
-            time,
-            content,
-            origin,
-            ..
-        } => {
-            let source = origin
-                .as_ref()
-                .map(|m| m.source)
-                .unwrap_or(MessageSource::Desktop);
-            (source, time.clone(), "assistant", content.clone())
-        }
-        Message::Tool {
-            time,
-            content,
-            origin,
-            ..
-        } => {
-            let source = origin
-                .as_ref()
-                .map(|m| m.source)
-                .unwrap_or(MessageSource::Desktop);
-            (source, time.clone(), "tool", content.clone())
+/// 完整轮次的身份、调用、参数、结果及扩展字段共同参与去重，不能逐消息拆组。
+pub fn dedup_key(group: &[Message]) -> serde_json::Result<String> {
+    serde_json::to_string(group)
+}
+
+/// 主槽位与旧输入使用相同的来源规范化；无原始身份时仅凭旧会话和轮次定位重试。
+pub fn prepare_merge_group(group: &mut [Message], legacy: Option<(&str, usize)>) {
+    fill_group_origin(group);
+    let identified = group.iter().any(|message| {
+        let origin = match message {
+            Message::User { meta, .. } => meta,
+            Message::Assistant { origin, .. } | Message::Tool { origin, .. } => origin,
+        };
+        origin.as_ref().is_some_and(|o| {
+            o.message_id.as_ref().is_some_and(|s| !s.is_empty())
+                || o.run_id.as_ref().is_some_and(|s| !s.is_empty())
+        })
+    });
+    for message in group {
+        let origin = match message {
+            Message::User { meta, .. } => meta,
+            Message::Assistant { origin, .. } | Message::Tool { origin, .. } => origin,
+        };
+        if let Some(origin) = origin {
+            normalize_legacy_trust(origin);
+            if let Some((id, turn)) = legacy.filter(|_| !identified) {
+                origin.extra.insert(
+                    "avalon_legacy_turn".into(),
+                    serde_json::json!({"session_id":id,"turn":turn}),
+                );
+            }
         }
     }
+}
+
+/// 验证原生请求中的工具配对；一个批次内重复调用 ID 不能靠结果集合掩盖。
+pub fn complete_tool_turn(group: &[Message]) -> bool {
+    let mut clean = group.to_vec();
+    if sanitize_tool_chains(&mut clean) != 0 {
+        return false;
+    }
+    group.iter().all(|message| match message {
+        Message::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } => {
+            let mut ids = HashSet::new();
+            calls
+                .iter()
+                .all(|call| !call.id.is_empty() && ids.insert(&call.id))
+        }
+        _ => true,
+    })
 }
 
 /// 旧数据里外部来源缺少可信级别时，统一落成 Unknown；任务/桌面按主人。
@@ -118,10 +132,7 @@ pub fn normalize_legacy_trust(origin: &mut MessageOrigin) {
     if origin.trust != TrustLevel::Unknown {
         return;
     }
-    if matches!(
-        origin.source,
-        MessageSource::Desktop | MessageSource::Task
-    ) {
+    if matches!(origin.source, MessageSource::Desktop | MessageSource::Task) {
         origin.trust = TrustLevel::Owner;
     }
 }

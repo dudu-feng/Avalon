@@ -15,7 +15,7 @@
 //   - enabled 控制是否注入，agent_editable 控制模型能否修改；用户不受模型编辑权限限制。
 //   - 模型仅使用局部替换/追加维护已有核心，经历记录到独立日记；结构管理仅对桌面用户开放。
 //   - PromptAssembler 读本注册表拼 system prompt（含 system 基本设定），不扫目录 .md、不硬编码。
-//   - 首次启动从旧分节 .md（soul.md / user_profile.md）迁移 seed 条目并删除旧文件；
+//   - 首次启动从旧分节 .md（soul.md / user_profile.md）迁移 seed 条目，逐字备份后删除旧路径；
 //     旧版 registry.json（内嵌 content）也会自动迁移为「索引 + 独立 md」。
 
 use std::path::PathBuf;
@@ -24,6 +24,8 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+
+mod upgrade;
 
 /// 系统注入条目（基本设定）的标题
 pub const SYSTEM_BASIC_TITLE: &str = "基本设定";
@@ -211,30 +213,15 @@ impl SoulRegistry {
     }
 
     /// 初始化 + 迁移（幂等）：
-    ///   1. registry.json 缺失 → 从旧分节 .md 迁移 seed 条目 + 写入 system 条目，删旧 .md；
-    ///   2. registry.json 存在但内嵌 content（旧版）→ 把正文拆到 entries/*.md，重写为索引；
-    ///   3. 已是「索引 + 独立 md」→ 跳过。
+    ///   1. registry.json 缺失 → 仅真空目录或可安全迁移的旧文档可播种，原文逐字备份；
+    ///   2. registry.json 全为内嵌 content（旧版）→ 整批预检后拆正文，最后发布索引；
+    ///   3. 已是「索引 + 独立 md」→ 校验形状与路径；混合或异常状态保留并报错。
     pub fn init(&self) -> Result<()> {
-        if !self.path.exists() {
-            let items = self.build_initial_entries()?;
-            let mut entries = Vec::with_capacity(items.len());
-            for (entry, content) in items {
-                self.write_content(&entry.content_file, &content)?;
-                entries.push(entry);
-            }
-            self.write_all(&entries)?;
-            for legacy in [LEGACY_SOUL_FILE, LEGACY_PROFILE_FILE] {
-                let p = self.prompt_dir.join(legacy);
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-            return Ok(());
+        let _guard = self.migration_lock()?;
+        if !self.path.try_exists()? {
+            return self.initialize_missing_index();
         }
-        if self.needs_content_migration()? {
-            self.migrate_content_to_files()?;
-        }
-        Ok(())
+        self.upgrade_existing_index()
     }
 
     // 跨库迁移固定先取灵魂写锁，再取日记写锁。
@@ -261,9 +248,10 @@ impl SoulRegistry {
         Ok(self.content_path(&entry.content_file))
     }
 
-    /// 读取全部条目（按 order 排序，含 system）；文件不存在返回空列表
+    /// 读取全部条目（按 order 排序，含 system）；仅真空目录可返回空列表。
     pub fn list(&self) -> Result<Vec<SoulEntry>> {
-        if !self.path.exists() {
+        if !self.path.try_exists()? {
+            self.check_unindexed_directory(false)?;
             return Ok(Vec::new());
         }
         let raw = std::fs::read_to_string(&self.path)
@@ -352,6 +340,11 @@ impl SoulRegistry {
         }
 
         let _guard = self.write_lock.lock().unwrap();
+        if !self.path.try_exists()? {
+            return Err(anyhow!(
+                "灵魂注册表索引缺失，请先初始化或恢复索引；未写入任何条目"
+            ));
+        }
         let mut entries = self.list()?;
         let next_order = entries.iter().map(|e| e.order).max().map_or(0, |o| o + 1);
         let id = self.new_id(category);
@@ -635,7 +628,11 @@ impl SoulRegistry {
     }
 
     /// 从旧分节 .md 构建初始条目（system + seed），返回 (条目, 正文) 列表
-    fn build_initial_entries(&self) -> Result<Vec<(SoulEntry, String)>> {
+    fn build_initial_entries(
+        &self,
+        soul_sections: Vec<(String, String)>,
+        profile_sections: Vec<(String, String)>,
+    ) -> Vec<(SoulEntry, String)> {
         let mut items = Vec::new();
         let mut order = 0u32;
 
@@ -655,7 +652,7 @@ impl SoulRegistry {
         ));
         order += 1;
 
-        for (title, content) in self.legacy_sections(LEGACY_SOUL_FILE, SOUL_SEED) {
+        for (title, content) in soul_sections {
             let id = format!("seed-soul-{order}");
             items.push((
                 SoulEntry {
@@ -673,7 +670,7 @@ impl SoulRegistry {
             order += 1;
         }
 
-        for (title, content) in self.legacy_sections(LEGACY_PROFILE_FILE, PROFILE_SEED) {
+        for (title, content) in profile_sections {
             let id = format!("seed-profile-{order}");
             items.push((
                 SoulEntry {
@@ -691,27 +688,7 @@ impl SoulRegistry {
             order += 1;
         }
 
-        Ok(items)
-    }
-
-    /// 读取旧 .md 提取节；文件缺失/为空则返回内置种子
-    fn legacy_sections(&self, file: &str, fallback: &[(&str, &str)]) -> Vec<(String, String)> {
-        let path = self.prompt_dir.join(file);
-        let fallback = fallback
-            .iter()
-            .map(|(t, c)| (t.to_string(), c.to_string()))
-            .collect::<Vec<_>>();
-        match std::fs::read_to_string(&path) {
-            Ok(text) if !text.trim().is_empty() => {
-                let sections = extract_sections(&text);
-                if sections.is_empty() {
-                    fallback
-                } else {
-                    sections
-                }
-            }
-            _ => fallback,
-        }
+        items
     }
 
     fn new_id(&self, category: EntryCategory) -> String {
@@ -751,54 +728,6 @@ impl SoulRegistry {
         std::fs::write(&tmp, content)
             .with_context(|| format!("写入灵魂条目临时正文失败: {}", tmp.display()))?;
         std::fs::rename(&tmp, &p).with_context(|| format!("替换灵魂条目正文失败: {}", p.display()))
-    }
-
-    /// 检测 registry.json 是否为旧版（内嵌 content 字段）。
-    /// 不能对原始文本做 `"content"` 子串匹配：新格式里标题恰好叫 content 时
-    /// 会误判，随后按旧版解析（content 缺省为空串）把所有正文覆盖成空。
-    /// 改为真正解析 JSON：存在 content 字符串且没有 content_file 才算旧版。
-    fn needs_content_migration(&self) -> Result<bool> {
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("读取灵魂注册表失败: {}", self.path.display()))?;
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return Ok(false); // 结构损坏交给正常加载流程报错，不能当旧版覆盖
-        };
-        let legacy = value.as_array().is_some_and(|arr| {
-            arr.iter().any(|e| {
-                e.get("content")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some()
-                    && e.get("content_file").is_none()
-            })
-        });
-        Ok(legacy)
-    }
-
-    /// 旧版 registry.json（内嵌 content）→ 索引 + 独立 md
-    fn migrate_content_to_files(&self) -> Result<()> {
-        let _guard = self.write_lock.lock().unwrap();
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("读取灵魂注册表失败: {}", self.path.display()))?;
-        let legacy: Vec<LegacyEntry> = serde_json::from_str(&raw)
-            .with_context(|| format!("解析旧版灵魂注册表失败: {}", self.path.display()))?;
-        let mut entries = Vec::with_capacity(legacy.len());
-        for e in legacy {
-            let content_file = Self::content_file_for(&e.id);
-            self.write_content(&content_file, &e.content)?;
-            entries.push(SoulEntry {
-                id: e.id,
-                kind: e.kind,
-                category: e.category,
-                title: e.title,
-                content_file,
-                order: e.order,
-                enabled: e.enabled,
-                agent_editable: e.kind != EntryKind::System
-                    && e.agent_editable.unwrap_or(e.kind == EntryKind::Seed),
-            });
-        }
-        self.write_all(&entries)?;
-        Ok(())
     }
 
     fn write_all(&self, entries: &[SoulEntry]) -> Result<()> {
@@ -852,7 +781,6 @@ struct LegacyEntry {
     kind: EntryKind,
     category: EntryCategory,
     title: String,
-    #[serde(default)]
     content: String,
     order: u32,
     #[serde(default = "default_true")]
@@ -872,7 +800,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 从 markdown 提取 `## title` 节（前置 `### ` 等归入丢弃，节标题行不进正文），
+/// 从 markdown 提取 `## title` 节（前置文字不进入条目，调用方另存原字节；标题行不进正文），
 /// 返回 (标题, 正文) 列表。仅用于旧 .md 迁移，不做更新/重组。
 pub fn extract_sections(text: &str) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
@@ -896,6 +824,11 @@ pub fn extract_sections(text: &str) -> Vec<(String, String)> {
     }
 
     sections
+}
+
+#[cfg(test)]
+mod upgrade_review5 {
+    include!("upgrade_review5_tests.rs");
 }
 
 #[cfg(test)]

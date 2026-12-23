@@ -61,6 +61,7 @@ impl FileSessionStore {
             });
         }
         self.vector.replace_index(docs, revision)?;
+        super::index_state::save(&self.config.get().data_root(), false)?;
         stats.cleared = true;
         stats.total_chunks = total;
         stats.active_sessions = active.len();

@@ -7,7 +7,7 @@ use crate::embedding::Embedder;
 use crate::tool::memory_tools::{read_memory_chunk, search_session_memory};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
-struct Emb(Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>);
+pub(super) struct Emb(pub(super) Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>);
 impl Embedder for Emb {
     fn dim(&self) -> usize {
         512
@@ -34,7 +34,7 @@ impl Embedder for Emb {
         unreachable!()
     }
 }
-fn open(f: &Fixture, emb: Emb) -> (FileSessionStore, Arc<dyn vector::MemoryIndex>) {
+pub(super) fn open(f: &Fixture, emb: Emb) -> (FileSessionStore, Arc<dyn vector::MemoryIndex>) {
     let cfg = f.store.config.get();
     let (v, m) = vector::build(&cfg, EmbedderHandle::from_embedder(Arc::new(emb))).unwrap();
     (
@@ -42,10 +42,10 @@ fn open(f: &Fixture, emb: Emb) -> (FileSessionStore, Arc<dyn vector::MemoryIndex
         m,
     )
 }
-fn chunk(n: usize, s: &str) -> CompressedChunk {
+pub(super) fn chunk(n: usize, s: &str) -> CompressedChunk {
     serde_json::from_value(json!({"schema_version":2,"chunk":n,"summary":[s]})).unwrap()
 }
-fn archive(s: &FileSessionStore, id: &str, t: &str) -> SessionData {
+pub(super) fn archive(s: &FileSessionStore, id: &str, t: &str) -> SessionData {
     let mut a = SessionData::new_active(id.into());
     a.status = SessionStatus::Archived;
     a.compress_round = 1;
@@ -64,7 +64,7 @@ fn query(m: &dyn vector::MemoryIndex) -> String {
 }
 const A: &str = "main_2024-01-01-01_02_03";
 const AD: &str = "main_2024-01-01-01_02_03_chunk_1";
-fn make_engine(f: &Fixture, session: Arc<FileSessionStore>) -> Arc<crate::engine::Engine> {
+pub(super) fn make_engine(f: &Fixture, session: Arc<FileSessionStore>) -> Arc<crate::engine::Engine> {
     use crate::{
         channel::contact::ContactStore, engine::Engine, file::FileStore, prompt::PromptAssembler,
         soul::SoulRegistry, usage::UsageStore, vision::VisionService,

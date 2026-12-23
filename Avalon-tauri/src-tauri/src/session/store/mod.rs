@@ -7,10 +7,13 @@
 
 mod artifact_audit;
 mod compress_ops;
+mod deletion;
 mod files;
 mod history;
 mod index;
 pub(crate) mod index_source;
+pub(crate) mod index_state;
+mod restore;
 pub(crate) mod maintenance_ops;
 mod migration;
 mod recall;
@@ -40,7 +43,7 @@ use super::{artifact, ArtifactRead, RecallAccess, RecallTarget};
 use files::ensure_safe_session_id;
 
 /// 旧会话工具链清洗标记：存在即表示已扫描过，无需每次启动重复读全部历史
-pub(crate) const TOOLCHAIN_CLEANUP_MARKER: &str = ".toolchain_cleanup_v1";
+pub(crate) const TOOLCHAIN_CLEANUP_MARKER: &str = ".toolchain_cleanup_v2";
 
 /// 统一会话的唯一活跃槽位文件（current/main.json）。
 /// channel 只作为消息属性存在，不再参与文件分区。
@@ -410,49 +413,7 @@ impl SessionStore for FileSessionStore {
     }
 
     fn delete_session(&self, id: &str) -> Result<()> {
-        ensure_safe_session_id(id)?;
-        let dir = self.history_dir().join(id);
-        let index = dir.join("index.json");
-
-        let current = self.read_current()?;
-        anyhow::ensure!(current.id != id, "当前会话不能删除");
-        // 仅归档会话可删除（active 会话的 index 在 current / 或为占位，raw 需保留）
-        let archived = index.is_file()
-            && self
-                .read_session_file(&index)
-                .map(|d| d.id == id && d.status == SessionStatus::Archived)
-                .unwrap_or(false);
-        if !archived {
-            return Err(anyhow::anyhow!("会话 '{id}' 非归档状态，无法删除"));
-        }
-
-        // 已有归档块若损坏仍拒绝删除，保留第三轮的原件保护。
-        // 实际索引键由向量库枚举，不能依赖源文件清单完整。
-        let chunk_dir = dir.join("chunks");
-        if chunk_dir.try_exists()? {
-            for entry in std::fs::read_dir(&chunk_dir)? {
-                let path = entry?.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
-                let content = std::fs::read_to_string(&path)?;
-                let _: CompressedChunk = serde_json::from_str(&content)?;
-            }
-        }
-        // 即使内存已删除，重试仍须落盘成功后才移除源记录。
-        self.vector.delete_session(id).context("记忆索引清理失败，会话原件已保留，请重试")?;
-
-        // ② 删目录
-        if dir.is_dir() {
-            std::fs::remove_dir_all(&dir)
-                .with_context(|| format!("删除会话目录失败: {}", dir.display()))?;
-        }
-
-        // ③ 删该会话的工具结果 artifact（与 history 分开存放，需单独清理）
-        let artifacts = self.session_path().join("artifacts").join(id);
-        if artifacts.is_dir() {
-            std::fs::remove_dir_all(&artifacts)
-                .with_context(|| format!("删除工具结果目录失败: {}", artifacts.display()))?;
-        }
-        Ok(())
+        self.delete_archived_session(id)
     }
 
     fn rename_session(&self, id: &str, title: &str) -> Result<()> {

@@ -14,7 +14,7 @@ use crate::session::{
 const MAX_RAW_CHUNKS: usize = 64;
 const MAX_RAW_ENTRIES: usize = 256;
 pub(super) const MAX_RECORD_FILE: usize = 8 * 1024 * 1024;
-const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const UNAVAILABLE: &str = "工具记录不可用或无法验证访问权限";
 

@@ -81,9 +81,19 @@ pub async fn maintenance_backups(
 /// 从备份恢复；经 Engine 队列获得独占许可。
 #[tauri::command]
 pub async fn restore_maintenance_backup(
+    app: tauri::AppHandle,
     service: State<'_, Arc<MaintenanceService>>,
     run_id: String,
 ) -> Result<RestoreReport, String> {
+    use tauri::Emitter;
     let service = service.inner().clone();
-    service.restore(&run_id).await.map_err(|e| format!("{e:#}"))
+    let result = service.restore(&run_id).await.map_err(|e| format!("{e:#}"));
+    // 报错也可能已有部分文件发布，所有窗口都重新核对当前会话。
+    if let Err(error) = app.emit(
+        "session-updated",
+        serde_json::json!({"maintenance_restore": true}),
+    ) {
+        log::warn!("广播维护恢复后的会话刷新失败: {error}");
+    }
+    result
 }

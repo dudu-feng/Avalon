@@ -17,6 +17,8 @@ import type {
   MaintenanceReport,
 } from '../../../types/maintenance';
 import type { ConfirmState } from '../types';
+import { getChatStore } from '../../../components/features/chat/useChatStore';
+import { restoreWithSessionRefresh } from '../../../components/features/chat/store/lifecycle';
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -126,7 +128,7 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     requestConfirm({
       title: `从备份 ${runId} 恢复`,
       description:
-        '恢复会用备份中的文件覆盖当前数据目录里的同名文件。恢复前会自动把将被覆盖的当前文件另存为安全备份；执行期间不能有对话运行。',
+        '恢复会覆盖对应会话的备份文件，并先保存当前版本。当前会话身份、压缩轮次或原始记录不匹配时会中止；执行期间暂停会话操作，结束后重新读取会话。',
       confirmText: '确认恢复',
       danger: true,
       action: () => {
@@ -140,7 +142,7 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     setNotice(null);
     setError(null);
     try {
-      const result = await restoreMaintenanceBackup(runId);
+      const result = await restoreWithSessionRefresh(getChatStore(), () => restoreMaintenanceBackup(runId));
       const failed =
         result.errors.length > 0 ? `，${result.errors.length} 个文件失败` : '';
       const safety = result.safety_backup

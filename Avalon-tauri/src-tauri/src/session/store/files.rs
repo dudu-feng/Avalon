@@ -118,6 +118,7 @@ impl FileSessionStore {
             };
             ensure_safe_session_id(&id)?;
             if current.id == id
+                || self.delete_intent_path(&id).try_exists()?
                 || self
                     .session_path()
                     .join("artifacts")
@@ -151,10 +152,36 @@ impl FileSessionStore {
     }
 
     pub(super) fn write_session_file(&self, path: &Path, data: &SessionData) -> Result<()> {
-        self.write_atomic(
-            path,
-            &serde_json::to_vec_pretty(data).context("序列化会话失败")?,
-        )
+        let mut value = serde_json::to_value(data).context("序列化会话失败")?;
+        // 同一会话的阅读投影未修改阶段时，沿用磁盘原形；追加/归档不能重新有损落盘。
+        let current = self.current_file();
+        let mut sources = vec![current.as_path(), path];
+        sources.dedup();
+        for source in sources {
+            let bytes = match std::fs::read(source) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).context("读取会话扩展字段失败"),
+            };
+            let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if saved["id"].as_str() != Some(data.id.as_str()) {
+                continue;
+            }
+            let projection: SessionData = serde_json::from_value(saved.clone())?;
+            let stage = serde_json::to_value(&projection.super_compressed)?;
+            if value["super_compressed"] == stage {
+                if let Some(raw) = saved.get("super_compressed") {
+                    value["super_compressed"] = raw.clone();
+                }
+            }
+            let object = value.as_object_mut().context("会话形状非法")?;
+            for (key, item) in saved.as_object().context("会话形状非法")? {
+                if !object.contains_key(key) {
+                    object.insert(key.clone(), item.clone());
+                }
+            }
+        }
+        self.write_atomic(path, &serde_json::to_vec_pretty(&value)?)
     }
 
     pub(super) fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
@@ -177,7 +204,10 @@ impl FileSessionStore {
     pub(super) fn solidify_current_round(&self, data: &SessionData) -> Result<()> {
         let path = self.current_file();
         let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        anyhow::ensure!(value["id"].as_str() == Some(data.id.as_str()), "当前会话已变化");
+        anyhow::ensure!(
+            value["id"].as_str() == Some(data.id.as_str()),
+            "当前会话已变化"
+        );
         if value.get("compress_round").is_none() {
             value["compress_round"] = serde_json::json!(data.compress_round);
             self.write_atomic(&path, &serde_json::to_vec_pretty(&value)?)?;
@@ -190,6 +220,10 @@ impl FileSessionStore {
             .with_context(|| format!("读取会话文件失败: {}", path.display()))?;
         let value: serde_json::Value = serde_json::from_str(&content)
             .with_context(|| format!("解析会话文件失败: {}", path.display()))?;
+        self.parse_session_value(&value)
+    }
+
+    pub(super) fn parse_session_value(&self, value: &serde_json::Value) -> Result<SessionData> {
         let mut data: SessionData = serde_json::from_value(value.clone())?;
         if !data.id.is_empty() {
             ensure_safe_session_id(&data.id)?;
@@ -199,6 +233,7 @@ impl FileSessionStore {
             let nums = self.raw_chunk_nums(&data.id)?;
             for (index, &n) in nums.iter().enumerate() {
                 anyhow::ensure!(n == index as u64 + 1, "旧会话原始历史缺失块 {}", index + 1);
+                self.read_raw_chunk(&data.id, n)?;
             }
             data.compress_round = nums.len();
         }

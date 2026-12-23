@@ -4,8 +4,7 @@
 // 避免重建向量库与正在进行的会话写入互相踩踏。实际执行体在 spawn_blocking 中。
 
 use std::cell::RefCell;
-use std::path::Component;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -42,7 +41,9 @@ pub struct MaintenanceService {
     running: AtomicBool,
     /// 当前运行的协作式取消标志；每次 run 开始时复位
     cancel: AtomicBool,
-    run_seq: AtomicU64,
+    /// 仅测试在已恢复指定文件数后请求取消，验证部分发布的持久状态。
+    #[cfg(test)]
+    pub(crate) cancel_restore_after: std::sync::atomic::AtomicUsize,
 }
 
 impl MaintenanceService {
@@ -61,7 +62,8 @@ impl MaintenanceService {
             engine,
             running: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
-            run_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            cancel_restore_after: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -86,7 +88,11 @@ impl MaintenanceService {
             .iter()
             .map(|step| (step, (step.check)(&ctx)))
             .collect();
-        mark_stale_vector(&mut checks, &state);
+        mark_stale_vector(
+            &mut checks,
+            &state,
+            crate::session::store::index_state::dirty(&cfg.data_root()),
+        );
 
         let domains = Domain::ALL
             .iter()
@@ -340,7 +346,7 @@ impl MaintenanceService {
             .iter()
             .find(|bundle| bundle.action_ids == resolved_ids.as_slice())
             .map(|bundle| bundle.id.to_string());
-        let run_id = self.new_run_id(steps[0].id);
+        let mut run_id = self.new_run_id(steps[0].id);
         let started_at = chrono::Local::now().to_rfc3339();
 
         // 备份只覆盖需要备份的步骤；未启用时 ctx.backup 为 None，步骤直接改写。
@@ -352,6 +358,22 @@ impl MaintenanceService {
                 journal::root(&cfg).join("backups").join(&run_id),
                 cfg.data_root(),
             ))
+        });
+        // 独占分配失败仍按步骤失败报告，保留原先维护台的错误呈现与重试入口。
+        let backup_error = backup_cell.as_ref().and_then(|cell| {
+            let mut writer = cell.borrow_mut();
+            match writer.reserve_unique() {
+                Ok(()) => {
+                    run_id = writer
+                        .path()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    None
+                }
+                Err(error) => Some(format!("{error:#}")),
+            }
         });
         let mut ctx = self.ctx().with_cancel(&self.cancel);
         if let Some(cell) = backup_cell.as_ref() {
@@ -381,7 +403,15 @@ impl MaintenanceService {
                 continue;
             };
 
-            match apply(&ctx, &sink) {
+            let outcome = if step.needs_backup {
+                match &backup_error {
+                    Some(error) => Err(anyhow::anyhow!(error.clone())),
+                    None => apply(&ctx, &sink),
+                }
+            } else {
+                apply(&ctx, &sink)
+            };
+            match outcome {
                 Ok(outcome) => {
                     let status = if outcome.cancelled {
                         RunStatus::Cancelled
@@ -439,7 +469,9 @@ impl MaintenanceService {
             .collect();
         let backup_path = backup_cell.as_ref().and_then(|cell| {
             let writer = cell.borrow();
-            (writer.files() > 0).then(|| writer.path().display().to_string())
+            writer
+                .is_published()
+                .then(|| writer.path().display().to_string())
         });
         if let Some(cell) = backup_cell.as_ref() {
             let writer = cell.borrow();
@@ -556,7 +588,7 @@ impl MaintenanceService {
 
     /// 从某次备份恢复。恢复前先把将被覆盖的当前文件复制到安全备份目录。
     pub async fn restore(self: &Arc<Self>, run_id: &str) -> Result<RestoreReport> {
-        if !valid_backup_id(run_id) {
+        if !backup::valid_backup_id(run_id) {
             bail!("非法的备份标识: {run_id}");
         }
         let _guard = self.begin_run()?;
@@ -577,38 +609,65 @@ impl MaintenanceService {
             bail!("备份不存在或已被清理: {run_id}");
         }
 
-        let files = backup::relative_files(&source)?;
-        for relative in &files {
-            if !relative
-                .components()
-                .all(|component| matches!(component, Component::Normal(_)))
-            {
-                bail!("备份包含非法路径: {}", relative.display());
-            }
+        let verified = backup::validate(&source)?;
+        if !verified.manifested {
+            log::info!(target: "maintenance", "恢复旧无清单备份 {run_id}：仅通过只读结构预检，无法追溯历史内容完整性");
         }
-
-        // ① 安全备份：只有当前已存在的目标文件才需要保护
-        let safety_name = format!(
-            "pre-restore-{run_id}-{}",
-            self.run_seq.fetch_add(1, Ordering::Relaxed)
-        );
-        let safety_root = backup_root.join(&safety_name);
-        let mut safety = BackupWriter::new(safety_root.clone(), data_root.clone());
-        for relative in &files {
-            let target = data_root.join(relative);
+        // 全部目标先预检，随后全部保护；任何失败均发生在第一笔覆盖之前。
+        for file in &verified.files {
+            backup::ensure_safe_path(&data_root, &file.relative)?;
+            let target = data_root.join(&file.relative);
             match std::fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_file() => safety.backup(&target)?,
-                Ok(meta) if meta.is_dir() => {
-                    bail!("恢复目标已是目录，无法覆盖: {}", target.display())
-                }
-                Ok(_) => {}
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => bail!("恢复目标不是普通文件: {}", target.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => bail!("检查恢复目标失败 {}: {e}", target.display()),
             }
         }
-        let safety_backup = (safety.files() > 0).then(|| safety_root.display().to_string());
+        self.sessions.preflight_restore(
+            &source,
+            &verified
+                .files
+                .iter()
+                .map(|file| file.relative.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        let mut safety = BackupWriter::new(
+            backup_root.join(self.new_run_id("pre-restore")),
+            data_root.clone(),
+        );
+        safety.reserve_unique()?;
+        for file in &verified.files {
+            let target = data_root.join(&file.relative);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_file() => safety.backup(&target)?,
+                Ok(_) => bail!("恢复目标不是普通文件: {}", target.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!("检查恢复目标失败 {}: {e}", target.display()),
+            }
+        }
+        safety.publish()?;
+        let safety_backup = safety
+            .is_published()
+            .then(|| safety.path().display().to_string());
 
-        // ② 覆盖恢复：逐个文件复制并校验长度，单个失败不中断其余文件
+        // 实际变化先留下可靠脏状态；后续 Partial、取消或日志写入失败都不能抹除。
+        let mut has_changes = false;
+        for file in &verified.files {
+            let original = match std::fs::read(data_root.join(&file.relative)) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if original.as_deref() != Some(std::fs::read(source.join(&file.relative))?.as_slice()) {
+                has_changes = true;
+            }
+        }
+        if has_changes {
+            self.sessions.mark_index_source_dirty()?;
+        }
+
+        // ② 同目录临时写入、sync、按预检摘要核验后原子替换，逐文件记录失败。
         let mut report = RestoreReport {
             run_id: run_id.to_string(),
             files: 0,
@@ -616,13 +675,25 @@ impl MaintenanceService {
             safety_backup: safety_backup.clone(),
             errors: Vec::new(),
         };
-        for relative in &files {
-            let from = source.join(relative);
-            let target = data_root.join(relative);
-            match backup::copy_verified(&from, &target) {
+        for file in &verified.files {
+            if self.cancel.load(Ordering::Relaxed) {
+                report
+                    .errors
+                    .push("恢复已取消；已恢复文件保留，索引仍需重建".into());
+                break;
+            }
+            let from = source.join(&file.relative);
+            let target = data_root.join(&file.relative);
+            let restored = backup::ensure_safe_path(&data_root, &file.relative)
+                .and_then(|()| backup::copy_verified_expected(&from, &target, file));
+            match restored {
                 Ok(bytes) => {
                     report.files += 1;
                     report.bytes += bytes;
+                    #[cfg(test)]
+                    if self.cancel_restore_after.load(Ordering::Relaxed) == report.files {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
                 }
                 Err(e) => report
                     .errors
@@ -668,12 +739,8 @@ impl MaintenanceService {
     }
 
     fn new_run_id(&self, step_id: &str) -> String {
-        let seq = self.run_seq.fetch_add(1, Ordering::Relaxed);
         let prefix = step_id.split('.').next().unwrap_or("run");
-        format!(
-            "{}-{prefix}-{seq}",
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        )
+        backup::new_id(prefix)
     }
 
     fn begin_run(&self) -> Result<RunGuard<'_>> {
@@ -696,40 +763,42 @@ impl Drop for RunGuard<'_> {
     }
 }
 
-/// 回填成功但之后没有重建过向量时，即使块数一致也提示重建：
-/// v2 元信息会改变 embed_text，旧索引不再对应当前内容。
-fn mark_stale_vector(checks: &mut [(&'static StepDef, CheckResult)], state: &MaintenanceState) {
-    let Some(backfill) = state.applied("session.chunks_v2_backfill", 1) else {
-        return;
-    };
-    if backfill.changed == 0 {
-        return;
-    }
-    let stale = state
-        .applied("vector.rebuild", 1)
-        .map(|vector| vector.applied_at <= backfill.applied_at)
-        .unwrap_or(true);
-    if !stale {
-        return;
-    }
-    if let Some((_, check)) = checks
+/// 来源内容与索引 ID 集合是独立证据；脏状态不覆盖来源扫描的 Unknown。
+fn mark_stale_vector(
+    checks: &mut [(&'static StepDef, CheckResult)],
+    state: &MaintenanceState,
+    source_state: Result<Option<bool>>,
+) {
+    let Some((_, check)) = checks
         .iter_mut()
         .find(|(step, _)| step.id == "vector.rebuild")
-    {
-        if check.state != ItemState::Unknown {
-            check.state = check.state.worst(ItemState::Pending);
-            check.detail = format!("{}；上次重建早于 v2 回填，建议重建", check.detail);
-        }
+    else {
+        return;
+    };
+    if check.state == ItemState::Unknown {
+        return;
     }
-}
-
-fn valid_backup_id(run_id: &str) -> bool {
-    !run_id.is_empty()
-        && run_id != "."
-        && run_id != ".."
-        && run_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let stale = match source_state {
+        Ok(Some(dirty)) => dirty,
+        // 旧版本没有持久来源状态时，仅兼容读取原执行记录；下一次改写或完整重建即固化新状态。
+        Ok(None) => state
+            .applied("session.chunks_v2_backfill", 1)
+            .is_some_and(|backfill| {
+                backfill.changed > 0
+                    && state
+                        .applied("vector.rebuild", 1)
+                        .is_none_or(|vector| vector.applied_at <= backfill.applied_at)
+            }),
+        Err(error) => {
+            check.state = ItemState::Unknown;
+            check.detail = format!("{}；索引来源状态无法读取: {error:#}", check.detail);
+            return;
+        }
+    };
+    if stale {
+        check.state = check.state.worst(ItemState::Pending);
+        check.detail = format!("{}；来源内容已改写，需完整重建索引", check.detail);
+    }
 }
 
 /// 启动自动步骤的执行结果。调用方负责记录日志并决定是否提示。
