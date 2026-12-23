@@ -652,10 +652,7 @@ impl ToolRegistry for ToolSet {
                 Some(m) => memory_tools::read_memory_chunk(
                     args,
                     m.as_ref(),
-                    self.config
-                        .as_ref()
-                        .map(|c| c.get().session_path())
-                        .as_deref(),
+                    self.session.as_deref(),
                 ),
                 None => "记忆详情未配置".to_string(),
             },

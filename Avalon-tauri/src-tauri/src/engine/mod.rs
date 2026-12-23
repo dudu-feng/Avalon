@@ -179,11 +179,11 @@ struct QueueInner {
     waiting: BTreeMap<(u8, u64), ()>,
 }
 
-struct RunPermit<'a> {
-    queue: &'a RunQueue,
+struct RunPermit {
+    queue: Arc<RunQueue>,
 }
 
-impl Drop for RunPermit<'_> {
+impl Drop for RunPermit {
     fn drop(&mut self) {
         let mut inner = self.queue.inner.lock().unwrap();
         inner.running = false;
@@ -214,18 +214,18 @@ impl Drop for WaitTicket<'_> {
 }
 
 impl RunQueue {
-    fn new() -> Self {
-        Self {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
             inner: Mutex::new(QueueInner {
                 next_ticket: 0,
                 running: false,
                 waiting: BTreeMap::new(),
             }),
             notify: tokio::sync::Notify::new(),
-        }
+        })
     }
 
-    async fn acquire(&self, priority: u8) -> RunPermit<'_> {
+    async fn acquire(self: &Arc<Self>, priority: u8) -> RunPermit {
         let key = {
             let mut inner = self.inner.lock().unwrap();
             let key = (priority, inner.next_ticket);
@@ -251,7 +251,7 @@ impl RunQueue {
                     inner.waiting.remove(&key);
                     inner.running = true;
                     ticket.key = None; // 正常获得执行权：守卫退出时不再摘 ticket
-                    return RunPermit { queue: self };
+                    return RunPermit { queue: self.clone() };
                 }
             }
             notified.await;
@@ -282,7 +282,7 @@ pub struct Engine {
     /// 渠道通讯录。工具上下文靠它判断当前发言人是否主人
     contacts: Arc<ContactStore>,
     /// 全局单写者队列
-    queue: RunQueue,
+    queue: Arc<RunQueue>,
     /// 按 run_id 唤醒可取消的等待（排队、模型请求）。
     cancels: Mutex<BTreeMap<String, watch::Sender<bool>>>,
     /// 正在执行 / 排队中的 run 来源，供桌面展示
@@ -747,11 +747,12 @@ impl Engine {
     }
 
     /// 重建会话向量库（维护操作，设置页触发）
-    pub fn rebuild_memory_index(
+    pub async fn rebuild_memory_index(
         &self,
-        on_progress: impl Fn(RebuildProgress) + Send + Sync,
+        on_progress: impl Fn(RebuildProgress) + Send + Sync + 'static,
     ) -> Result<RebuildStats> {
-        self.session.rebuild_index(&on_progress)
+        let session = self.session.clone();
+        self.run_maintenance(move || session.rebuild_index(&on_progress)).await
     }
 
     /// 独占执行维护任务。
@@ -768,8 +769,12 @@ impl Engine {
         if pending > 0 {
             anyhow::bail!("当前有 {pending} 条消息正在执行或排队，暂不能执行维护操作");
         }
-        let _permit = self.queue.acquire(9).await;
-        tokio::task::spawn_blocking(work)
+        let permit = self.queue.acquire(9).await;
+        // 等待 future 被取消时阻塞任务仍可能继续，许可随实际工作一起释放。
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
             .await
             .map_err(|e| anyhow::anyhow!("维护任务线程失败: {e}"))?
     }

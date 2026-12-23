@@ -138,6 +138,7 @@ impl CheckResult {
 /// 会话数据扫描结果：由 session 与 vector 两个检查项共享。
 #[derive(Debug, Clone, Default)]
 pub struct SessionScan {
+    pub document_ids: Vec<String>,
     /// 参与扫描的会话文件数（current 的 json、history 的 index.json、chunks/*.json）
     pub session_files: usize,
     /// 可被向量化的普通块总数（index_text 非空）

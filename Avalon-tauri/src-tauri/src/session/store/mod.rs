@@ -10,6 +10,7 @@ mod compress_ops;
 mod files;
 mod history;
 mod index;
+pub(crate) mod index_source;
 pub(crate) mod maintenance_ops;
 mod migration;
 mod recall;
@@ -53,11 +54,17 @@ pub struct FileSessionStore {
     config: ConfigStore,
     llm: LlmState,
     vector: Arc<dyn VectorStore>,
+    #[cfg(test)]
+    pub(crate) interrupt_after_raw: std::sync::atomic::AtomicBool,
 }
 
 impl FileSessionStore {
     pub fn new(config: ConfigStore, llm: LlmState, vector: Arc<dyn VectorStore>) -> Self {
-        Self { config, llm, vector }
+        Self {
+            config, llm, vector,
+            #[cfg(test)]
+            interrupt_after_raw: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// 从 session_id 提取时间戳（去掉任意 `{prefix}_` 前缀）
@@ -312,8 +319,8 @@ impl SessionStore for FileSessionStore {
         let src = self.history_dir().join(id).join("index.json");
         let mut target = self.read_session_file(&src)?;
         anyhow::ensure!(target.id == id, "会话索引 ID 与目录不符");
-        // 目标仍作为可恢复归档保存，提交前不把它宣告为 active。
-        target.status = SessionStatus::Archived;
+        anyhow::ensure!(target.status == SessionStatus::Archived, "此会话待恢复，暂时无法切换，原始记录已保留");
+        // 仅对可信归档预检可写性，不能把旧活动占位转换成可删除归档。
         self.write_session_index(&target)?;
         let previous = self.prepare_archive().await?;
         target.status = SessionStatus::Active;
@@ -348,6 +355,20 @@ impl SessionStore for FileSessionStore {
         Ok(messages)
     }
 
+    fn read_session_raw_chunk(&self, id: &str, chunk: u64) -> Result<Vec<Message>> {
+        ensure_safe_session_id(id)?;
+        let data = self.locate_session(id)?;
+        let current = self.read_current()?;
+        anyhow::ensure!(
+            data.status == SessionStatus::Archived
+                || (current.id == id && data.status == SessionStatus::Active),
+            "此会话待恢复"
+        );
+        let committed = self.committed_chunk_nums(id, data.compress_round)?;
+        anyhow::ensure!(committed.contains(&chunk), "原始块未提交");
+        self.read_raw_chunk(id, chunk)
+    }
+
     fn write_tool_artifact(
         &self,
         session_id: &str,
@@ -360,6 +381,10 @@ impl SessionStore for FileSessionStore {
     fn tool_artifact_available(&self, session_id: &str, artifact: &ArtifactRef) -> bool {
         artifact.bytes <= recall::MAX_ARTIFACT_BYTES
             && artifact::is_available(&self.session_path(), session_id, artifact)
+    }
+
+    fn recallable_tool_artifacts(&self, session_id: &str, origin: &MessageOrigin, pending: &[Message]) -> HashSet<String> {
+        recall::available(&self.session_path(), session_id, origin, pending).unwrap_or_default()
     }
 
     fn read_tool_artifact(
@@ -401,21 +426,19 @@ impl SessionStore for FileSessionStore {
             return Err(anyhow::anyhow!("会话 '{id}' 非归档状态，无法删除"));
         }
 
-        let data = self.read_session_file(&index)?;
-        let mut ids: Vec<String> = data.compressed.iter().map(|c| format!("{id}_chunk_{}", c.chunk)).collect();
+        // 已有归档块若损坏仍拒绝删除，保留第三轮的原件保护。
+        // 实际索引键由向量库枚举，不能依赖源文件清单完整。
         let chunk_dir = dir.join("chunks");
         if chunk_dir.try_exists()? {
             for entry in std::fs::read_dir(&chunk_dir)? {
                 let path = entry?.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
                 let content = std::fs::read_to_string(&path)?;
-                let chunk: CompressedChunk = serde_json::from_str(&content)?;
-                ids.push(format!("{id}_chunk_{}", chunk.chunk));
+                let _: CompressedChunk = serde_json::from_str(&content)?;
             }
         }
-        ids.sort(); ids.dedup();
         // 即使内存已删除，重试仍须落盘成功后才移除源记录。
-        self.vector.batch_delete(&ids).context("记忆索引清理失败，会话原件已保留，请重试")?;
+        self.vector.delete_session(id).context("记忆索引清理失败，会话原件已保留，请重试")?;
 
         // ② 删目录
         if dir.is_dir() {

@@ -55,6 +55,11 @@ export async function newSession(store: ChatStore) {
 export async function switchSession(store: ChatStore, id: string) {
   const st = store.state;
   if (st.isBusy || st.activeSource !== null || st.compressing || st.resetting || st.switching || !id || (id === st.activeId && !st.sessionUncertain)) return;
+  const target = st.sessions.find((s) => s.id === id);
+  if (target && target.status !== 'archived' && target.id !== st.activeId) {
+    setState(store, { sessionError: '此会话待恢复，暂时无法切换。原始记录已保留。' });
+    return;
+  }
   const epoch = ++store.epoch;
   setState(store, { switching: true });
   try {

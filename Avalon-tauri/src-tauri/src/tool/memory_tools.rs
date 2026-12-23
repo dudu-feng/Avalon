@@ -74,7 +74,7 @@ pub fn search_session_memory(
 pub fn read_memory_chunk(
     args: &Value,
     memory: &dyn MemoryIndex,
-    session_root: Option<&std::path::Path>,
+    session: Option<&dyn crate::session::SessionStore>,
 ) -> String {
     let Some(doc_id) = args.get("doc_id").and_then(Value::as_str) else {
         return "参数错误: 缺少 doc_id 或类型应为字符串".to_string();
@@ -122,21 +122,21 @@ pub fn read_memory_chunk(
     {
         return "参数错误: doc_id 非法".to_string();
     }
-    let Some(root) = session_root else {
-        return "记忆详情未配置会话目录".to_string();
+    let Ok(number) = chunk.parse::<u64>() else {
+        return "参数错误: doc_id 非法".into();
     };
-    let path = root
-        .join("history")
-        .join(&session_id)
-        .join("raw")
-        .join(format!("{chunk}.json"));
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => return format!("读取记忆详情失败: {}: {e}", path.display()),
+    if number == 0 || number.to_string() != chunk {
+        return "参数错误: doc_id 非法".into();
+    }
+    let Some(session) = session else {
+        return "记忆详情未配置会话存储".to_string();
     };
-    let messages = match serde_json::from_str::<crate::session::store::RawChunkContent>(&content) {
-        Ok(raw) => raw.into_messages(),
-        Err(e) => return format!("读取记忆详情失败: 解析 {}: {e}", path.display()),
+    let messages = match session.read_session_raw_chunk(&session_id, number) {
+        Ok(messages) => messages,
+        Err(error) => {
+            log::warn!(target: "session", "读取原始记忆失败: {error:#}");
+            return "读取记忆详情失败: 原始块不可用或无法确认归属".into();
+        }
     };
     let transcript = crate::session::compress::build_transcript(&messages);
     let mut out = format!(

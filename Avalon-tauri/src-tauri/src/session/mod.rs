@@ -117,6 +117,10 @@ pub trait SessionStore: Send + Sync {
     /// 读取会话的原始消息：所有 raw 压缩块 + 尚未压缩的 messages，按时间顺序合并。
     /// 与记忆检索返回的压缩摘要不同，这里给的是原文
     fn read_session_raw_messages(&self, id: &str) -> Result<Vec<Message>>;
+    /// 读取归属可信且已提交的普通原文块。
+    fn read_session_raw_chunk(&self, _id: &str, _chunk: u64) -> Result<Vec<Message>> {
+        anyhow::bail!("原始记忆不可用")
+    }
     /// 写入工具结果全文 artifact，返回引用信息（同一 id 覆盖）
     fn write_tool_artifact(
         &self,
@@ -127,6 +131,10 @@ pub trait SessionStore: Send + Sync {
     /// 检查指定会话的 artifact 是否位于预期路径且字节数匹配，不读正文。
     fn tool_artifact_available(&self, _session_id: &str, _artifact: &ArtifactRef) -> bool {
         false
+    }
+    /// 对本次请求共用一次严格扫描；pending 是发送前保证提交的本轮记录。
+    fn recallable_tool_artifacts(&self, _session_id: &str, _origin: &MessageOrigin, _pending: &[Message]) -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
     }
     /// 读取当前会话的工具结果 artifact（只允许当前会话，防止跨会话读取）
     fn read_tool_artifact(
@@ -148,6 +156,12 @@ pub trait SessionStore: Send + Sync {
     fn rename_session(&self, id: &str, title: &str) -> Result<()>;
     /// 设置当前活跃会话标题（ensure_active 后写入；幂等，标题不变则不落盘）
     fn set_current_title(&self, title: &str) -> Result<()>;
+}
+
+/// 压缩公开边界只返回固定说明；完整原因保留在内部诊断。
+pub fn public_compress_error(error: &anyhow::Error) -> String {
+    log::warn!(target: "session", "上下文压缩失败: {error:#}");
+    "上下文压缩失败，原始记录已保留，请稍后重试。".into()
 }
 
 /// 会话 ID 时间戳：YYYY-MM-DD-HH_MM_SS（下划线，文件名安全，字典序 = 时间序）

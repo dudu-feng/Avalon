@@ -406,6 +406,7 @@ where
     let mut tool_positions = Vec::new();
     let watermarks =
         auto_projection.then(|| Watermarks::new(budget.input_budget, &cfg.session_memory));
+    let mut recallable = if auto_projection {session.recallable_tool_artifacts(&session_data.id,&origin,&[])} else {HashSet::new()};
     let started = observer.as_ref().map(|_| Instant::now());
     let (mut messages, mut base, user_tokens) = plan_request_context(
         &system_prompt,
@@ -418,7 +419,7 @@ where
         auto_projection.then_some(&|artifact: &ArtifactRef, saved: Option<&MessageOrigin>| {
             let available = saved
                 .is_some_and(|saved| crate::session::recall_origin_matches(&origin, saved))
-                && session.tool_artifact_available(&session_data.id, artifact);
+                && recallable.contains(&artifact.id);
             history_fallbacks.set(history_fallbacks.get() + usize::from(!available));
             available
         }),
@@ -437,7 +438,7 @@ where
             budget,
             water,
             first_request_anchor,
-            |artifact| session.tool_artifact_available(&session_data.id, artifact),
+            |artifact| recallable.contains(&artifact.id),
         )
     });
     let mut base_len = messages.len();
@@ -483,7 +484,7 @@ where
                 &mut messages[base_len..],
                 &mut current,
                 false,
-                |artifact| session.tool_artifact_available(&session_data.id, artifact),
+                |artifact| recallable.contains(&artifact.id),
             );
             if active.capacity_needed(&base, &current, budget, water) {
                 let cache_room = history_projection.lock().unwrap().room(&session_data.id);
@@ -496,7 +497,7 @@ where
                     water,
                     cache_room,
                     &origin,
-                    |artifact| session.tool_artifact_available(&session_data.id, artifact),
+                    |artifact| recallable.contains(&artifact.id),
                 );
             }
         }
@@ -534,15 +535,7 @@ where
             on_event(EngineEvent::CompressStart);
             let compressed =
                 until_stopped(cancel, session.compress_session_protecting(committed)).await;
-            let (success, error) = match &compressed {
-                Some(Ok(_)) => (true, None),
-                Some(Err(e)) => {
-                    log::warn!(target: "session", "请求前压缩失败: {e:#}");
-                    (false, Some(e.to_string()))
-                }
-                None => (false, Some("已停止压缩等待".into())),
-            };
-            on_event(EngineEvent::CompressDone { success, error });
+            on_event(EngineEvent::compression_done(compressed.as_ref()));
             if compressed.is_none() {
                 break;
             }
@@ -554,6 +547,7 @@ where
                             anyhow::anyhow!("压缩后的会话缺少本轮已保存的工具记录")
                         })?;
                     session_data = data;
+                    if auto_projection { recallable=session.recallable_tool_artifacts(&session_data.id,&origin,&[]); }
                     // 本轮消息已写入磁盘，仍以原始请求消息重接（包括图片）。
                     session_data.messages.truncate(prefix_len);
                     plan_request_context(
@@ -568,8 +562,7 @@ where
                             &|artifact: &ArtifactRef, saved: Option<&MessageOrigin>| {
                                 let available = saved.is_some_and(|saved| {
                                     crate::session::recall_origin_matches(&origin, saved)
-                                }) && session
-                                    .tool_artifact_available(&session_data.id, artifact);
+                                }) && recallable.contains(&artifact.id);
                                 history_fallbacks
                                     .set(history_fallbacks.get() + usize::from(!available));
                                 available
@@ -593,7 +586,7 @@ where
                                 water,
                                 None,
                                 |artifact| {
-                                    session.tool_artifact_available(&session_data.id, artifact)
+                                    recallable.contains(&artifact.id)
                                 },
                             );
                         }
@@ -634,7 +627,7 @@ where
                                 &mut current,
                                 true,
                                 |artifact| {
-                                    session.tool_artifact_available(&session_data.id, artifact)
+                                    recallable.contains(&artifact.id)
                                 },
                             );
                         }
@@ -868,6 +861,15 @@ where
         let all_blocked = results
             .iter()
             .all(|entry| entry.status == ToolExecutionStatus::Blocked);
+        // 首次投影使用待提交的完整批次做预检。该批次落盘失败会中止，绝不发送精简请求。
+        let prospective = if auto_projection {
+            let mut pending = persisted[committed..].to_vec();
+            pending.extend(result.tool_calls.iter().zip(&results).map(|(call,entry)|history::tool_entry(
+                &call.id,&call.name,visible_tool_arguments(&call.name,&call.arguments),
+                entry.status==ToolExecutionStatus::Success,&entry.content,entry.artifact.clone(),&origin,
+            )));
+            session.recallable_tool_artifacts(&session_data.id,&origin,&pending)
+        } else {HashSet::new()};
         let mut selected = Vec::new();
         if intent != first_result::Intent::Preserve && !tool_execution_stopped(cancel) {
             if let (Some(execution), Some((request, _))) = (&mut batch_execution, batch_budget) {
@@ -876,7 +878,7 @@ where
                     &results,
                     intent,
                     budget.input_budget.saturating_sub(request),
-                    |artifact| session.tool_artifact_available(&session_data.id, artifact),
+                    |artifact| prospective.contains(&artifact.id),
                     execution,
                 );
             }
@@ -884,8 +886,13 @@ where
         let mut selected = selected.into_iter();
         for (call, entry) in result.tool_calls.iter().zip(results) {
             let projection = selected.next().flatten();
+            let fallback = if auto_projection {
+                entry.artifact.as_ref().filter(|a| !prospective.contains(&a.id))
+                    .and_then(|a| entry.content.strip_suffix(&format!("\n\n[完整结果: artifact:{}]",a.id)))
+                    .unwrap_or(&entry.content)
+            } else { &entry.content };
             let tool_message = json!({"role": "tool", "tool_call_id": call.id,
-                "content": projection.as_deref().unwrap_or(&entry.content)});
+                "content": projection.as_deref().unwrap_or(fallback)});
             let mut message = history::tool_entry(
                 &call.id,
                 &call.name,
@@ -914,6 +921,7 @@ where
         }
         session.update_current_session(&persisted[committed..])?;
         committed = persisted.len();
+        if auto_projection {recallable=session.recallable_tool_artifacts(&session_data.id,&origin,&[]);}
         if let (Some(active), Some(before)) = (&mut active_projection, active_before) {
             let count = result.tool_calls.len();
             active.record(
@@ -1069,23 +1077,8 @@ where
     let anchor = anchor_tokens(&latest, &model_name);
     if anchor >= budget.trigger_tokens && !latest.messages.is_empty() {
         on_event(EngineEvent::CompressStart);
-        match until_stopped(cancel, session.auto_compress_check(anchor, false)).await {
-            Some(Ok(_)) => on_event(EngineEvent::CompressDone {
-                success: true,
-                error: None,
-            }),
-            Some(Err(e)) => {
-                log::warn!(target: "session", "自动压缩失败: {e:#}");
-                on_event(EngineEvent::CompressDone {
-                    success: false,
-                    error: Some(e.to_string()),
-                });
-            }
-            None => on_event(EngineEvent::CompressDone {
-                success: false,
-                error: Some("已停止压缩等待".into()),
-            }),
-        }
+        let compressed=until_stopped(cancel, session.auto_compress_check(anchor, false)).await;
+        on_event(EngineEvent::compression_done(compressed.as_ref()));
     }
 
     Ok(RunOutcome::Completed)

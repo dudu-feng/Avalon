@@ -5,6 +5,13 @@ use serde_json::json;
 use super::*;
 use crate::{config::default_config, embedding::EmbedderHandle, vector};
 
+mod memory_review4 {
+    include!("memory_review4_tests.rs");
+}
+mod memory_review4_index {
+    include!("memory_review4_index_tests.rs");
+}
+
 struct Fixture {
     root: PathBuf,
     store: FileSessionStore,

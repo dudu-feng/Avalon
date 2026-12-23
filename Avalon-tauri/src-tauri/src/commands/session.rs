@@ -50,7 +50,7 @@ pub async fn compress_session(engine: State<'_, Arc<Engine>>) -> Result<bool, St
     engine
         .compress_session()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| crate::session::public_compress_error(&e))
 }
 
 /// 列出全部会话元信息（active 置顶 + 归档按时间倒序），供会话历史列表
@@ -149,12 +149,9 @@ pub async fn rebuild_memory_index(
     on_event: Channel<RebuildProgress>,
 ) -> Result<RebuildStats, String> {
     let engine = engine.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        engine.rebuild_memory_index(move |p| {
-            let _ = on_event.send(p);
-        })
+    engine.rebuild_memory_index(move |p| {
+        let _ = on_event.send(p);
     })
     .await
-    .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
 }

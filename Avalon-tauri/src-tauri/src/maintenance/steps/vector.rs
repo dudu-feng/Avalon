@@ -35,7 +35,13 @@ pub fn check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
         .with_counts(scan.session_files, scan.total_chunks, scan.bytes);
     }
 
-    let state = if indexed == scan.total_chunks {
+    if scan.truncated {
+        return CheckResult::new(ItemState::Unknown, format!("{detail}，扫描未完成，无法确认一致性"))
+            .with_counts(scan.session_files, scan.total_chunks, scan.bytes);
+    }
+    let indexed_ids: std::collections::HashSet<_> = ctx.vector.document_ids().into_iter().collect();
+    let expected_ids: std::collections::HashSet<_> = scan.document_ids.into_iter().collect();
+    let state = if indexed_ids == expected_ids {
         ItemState::Ok
     } else {
         ItemState::Pending

@@ -144,6 +144,7 @@ export function SessionList({
   // 点击条目主体：非重命名态才切换；「…」按钮容器 stopPropagation 防冒泡
   const onItemClick = (id: string) => {
     if (renamingId === id) return;
+    if (sessions.find((s) => s.id === id)?.status !== 'archived') return;
     if (id !== activeId) onSelect(id);
   };
 
@@ -152,6 +153,7 @@ export function SessionList({
   const renderItem = (s: SessionMeta) => {
     const isActive = s.id === activeId;
     const isRenaming = renamingId === s.id;
+    const pendingRecovery = !isActive && s.status !== 'archived';
 
     const menuItems: MenuItem[] = [
       { label: '重命名', onSelect: () => startRename(s) },
@@ -172,7 +174,8 @@ export function SessionList({
           .join(' ')}
         onClick={() => onItemClick(s.id)}
         role="button"
-        tabIndex={0}
+        aria-disabled={pendingRecovery || undefined}
+        tabIndex={pendingRecovery ? -1 : 0}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !isRenaming) onItemClick(s.id);
         }}
@@ -193,7 +196,7 @@ export function SessionList({
             <span className={styles.itemTitle} title={s.title || fallbackTitle(s)}>
               {fallbackTitle(s)}
             </span>
-            <span className={styles.itemMeta}>{formatMeta(s.created_at)}</span>
+            <span className={styles.itemMeta}>{pendingRecovery ? '待恢复' : formatMeta(s.created_at)}</span>
           </div>
         )}
         {!isRenaming && (

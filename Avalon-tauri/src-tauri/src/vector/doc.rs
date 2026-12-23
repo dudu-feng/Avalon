@@ -43,11 +43,11 @@ pub struct RebuildStats {
 /// 重建进度事件（rebuild_memory_index 经 Channel 推送）
 #[derive(Debug, Clone, Serialize)]
 pub struct RebuildProgress {
-    /// 已处理 session 数（1-based）
+    /// 已收集的普通摘要块数（1-based，尚未完成编码和发布）
     pub processed: usize,
-    /// 待处理 session 总数
+    /// 待收集的普通摘要块总数
     pub total: usize,
-    /// 当前处理的文件名（供 UI 展示）
+    /// 当前处理的会话 ID（供 UI 展示）
     pub current: String,
 }
 

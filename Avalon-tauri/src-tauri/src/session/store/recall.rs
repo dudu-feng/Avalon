@@ -33,10 +33,6 @@ fn recall(
     target: RecallTarget<'_>,
     access: RecallAccess<'_>,
 ) -> Result<String> {
-    ensure!(artifact::is_safe_id(session_id));
-    if let RecallAccess::Model(current) = &access {
-        ensure!(current.trust == TrustLevel::Owner);
-    }
     match &target {
         RecallTarget::Artifact(id) => ensure!(artifact::is_safe_id(id)),
         RecallTarget::Arguments {
@@ -49,45 +45,9 @@ fn recall(
         }
     }
 
-    let root = root.canonicalize()?;
-    let history = Path::new("history").join(session_id);
-    let current_path = Path::new("current").join(format!("{ACTIVE_SESSION_KEY}.json"));
-    let mut budget = MAX_SCAN_BYTES;
-    let current: Option<RecallSession> = read_record_file(&root, &current_path, &mut budget)?
-        .map(|text| serde_json::from_str(&text))
-        .transpose()?;
-    let session = match current {
-        Some(data) if data.id == session_id && data.status == SessionStatus::Active => data,
-        _ => {
-            ensure!(matches!(access, RecallAccess::Desktop));
-            let index = read_record_file(&root, &history.join("index.json"), &mut budget)?
-                .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
-            let data: RecallSession = serde_json::from_str(&index)?;
-            ensure!(data.id == session_id && data.status == SessionStatus::Archived);
-            data
-        }
-    };
-
-    let mut found = None;
-    find_record(session.messages, &target, &mut found)?;
-    let raw = history.join("raw");
-    let chunks = raw_chunks(&root, &raw)?;
-    if let Some(round) = session.compress_round {
-        // 压缩先写 raw，再提交尾部。缺块或多出未提交的块都无法证明唯一性。
-        ensure!(chunks.iter().copied().eq(1..=round));
-    }
-    for n in chunks {
-        let chunk = n.to_string();
-        let text = read_record_file(&root, &raw.join(format!("{chunk}.json")), &mut budget)?
-            .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
-        let raw: RawChunkContent<RecallMessage> = serde_json::from_str(&text)?;
-        if let RawChunkContent::Envelope(file) = &raw {
-            ensure!(
-                file.kind == "messages" && file.session_id == session_id && file.chunk == chunk
-            );
-        }
-        find_record(raw.into_messages(), &target, &mut found)?;
-    }
+    let (root, records) = records(root,session_id,&access)?;
+    let mut found=None;
+    find_record(records,&target,&mut found)?;
 
     let Some(RecallMessage {
         has_identifiable_source: true,
@@ -125,6 +85,80 @@ fn recall(
             Ok(text)
         }
     }
+}
+
+fn records(root: &Path, session_id: &str, access: &RecallAccess<'_>) -> Result<(std::path::PathBuf, Vec<RecallMessage>)> {
+    ensure!(artifact::is_safe_id(session_id));
+    if let RecallAccess::Model(current) = &access {
+        ensure!(current.trust == TrustLevel::Owner);
+    }
+
+    let root = root.canonicalize()?;
+    let history = Path::new("history").join(session_id);
+    let current_path = Path::new("current").join(format!("{ACTIVE_SESSION_KEY}.json"));
+    let mut budget = MAX_SCAN_BYTES;
+    let current: Option<RecallSession> = read_record_file(&root, &current_path, &mut budget)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?;
+    let session = match current {
+        Some(data) if data.id == session_id && data.status == SessionStatus::Active => data,
+        _ => {
+            ensure!(matches!(access, RecallAccess::Desktop));
+            let index = read_record_file(&root, &history.join("index.json"), &mut budget)?
+                .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+            let data: RecallSession = serde_json::from_str(&index)?;
+            ensure!(data.id == session_id && data.status == SessionStatus::Archived);
+            data
+        }
+    };
+
+    let mut records = session.messages;
+    let raw = history.join("raw");
+    let chunks = raw_chunks(&root, &raw)?;
+    if let Some(round) = session.compress_round {
+        // 压缩先写 raw，再提交尾部。缺块或多出未提交的块都无法证明唯一性。
+        ensure!(chunks.iter().copied().eq(1..=round));
+    }
+    for n in chunks {
+        let chunk = n.to_string();
+        let text = read_record_file(&root, &raw.join(format!("{chunk}.json")), &mut budget)?
+            .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+        let raw: RawChunkContent<RecallMessage> = serde_json::from_str(&text)?;
+        if let RawChunkContent::Envelope(file) = &raw {
+            ensure!(
+                file.kind == "messages" && file.session_id == session_id && file.chunk == chunk
+            );
+        }
+        records.extend(raw.into_messages());
+    }
+
+    Ok((root,records))
+}
+
+/// 批量预检复用与真实回读相同的来源、唯一性和扫描上限。
+/// 正文核验也有总预算，放不下时保留预览，不提供无法保证的精简入口。
+pub(super) fn available(root: &Path, session_id: &str, origin: &crate::session::MessageOrigin, pending: &[Message]) -> Result<std::collections::HashSet<String>> {
+    let (root, mut saved) = records(root,session_id,&RecallAccess::Model(origin))?;
+    for message in pending {
+        saved.push(serde_json::from_value(serde_json::to_value(message)?)?);
+    }
+    let mut counts=std::collections::HashMap::new();
+    for record in &saved {
+        if let Message::Tool {artifact:Some(a),..}=&record.message {*counts.entry(a.id.as_str()).or_insert(0usize)+=1;}
+    }
+    let mut allowed=std::collections::HashSet::new();
+    let mut bytes=MAX_SCAN_BYTES;
+    for record in &saved {
+        let Message::Tool {artifact:Some(a),origin:Some(saved_origin),..}=&record.message else {continue;};
+        if !record.has_identifiable_source || counts.get(a.id.as_str())!=Some(&1) || !recall_origin_matches(origin,saved_origin)
+            || !artifact::is_safe_id(&a.id) || a.bytes>MAX_ARTIFACT_BYTES || a.bytes>bytes {continue;}
+        bytes-=a.bytes;
+        let path=Path::new("artifacts").join(session_id).join(format!("{}.txt",a.id));
+        if let Ok(Some(text))=read_file(&root,&path,a.bytes) {
+            if text.len()==a.bytes && text.chars().count()==a.chars {allowed.insert(a.id.clone());}
+        }
+    }
+    Ok(allowed)
 }
 
 #[derive(Deserialize)]

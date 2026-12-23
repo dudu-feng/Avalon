@@ -173,6 +173,18 @@ impl FileSessionStore {
         result
     }
 
+    /// 发布新 raw 前固定旧记录的推定轮次，保留尾部、统计和未知字段。
+    pub(super) fn solidify_current_round(&self, data: &SessionData) -> Result<()> {
+        let path = self.current_file();
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        anyhow::ensure!(value["id"].as_str() == Some(data.id.as_str()), "当前会话已变化");
+        if value.get("compress_round").is_none() {
+            value["compress_round"] = serde_json::json!(data.compress_round);
+            self.write_atomic(&path, &serde_json::to_vec_pretty(&value)?)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn read_session_file(&self, path: &Path) -> Result<SessionData> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("读取会话文件失败: {}", path.display()))?;

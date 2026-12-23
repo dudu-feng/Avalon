@@ -221,6 +221,11 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
     if (idx < 0) return;
     const copy = [...st.messages];
     const current = copy[idx] as CompressMessage;
+    if (ev.outcome === 'skipped' || ev.outcome === 'stopped') {
+      copy.splice(idx, 1);
+      setState(store, { messages: copy });
+      return;
+    }
     copy[idx] = {
       ...current,
       status: ev.success ? 'done' : 'error',

@@ -3,14 +3,11 @@
 // 只读：读取配置与会话 JSON，判断旧结构、旧块和索引一致性的线索；
 // 不读取 raw 原始转录，不写任何文件。
 
-use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
-use serde_json::Value;
-
 use super::types::{MaintenanceCtx, SessionScan};
-use crate::session::types::{super_value_is_legacy, CompressedChunk, SessionData, SessionStatus};
+#[cfg(test)]
+use crate::session::types::{super_value_is_legacy, CompressedChunk, SessionData};
 
 /// 归档块目录默认最多扫描的文件数；超过后只做抽样并提示。
 pub const DEFAULT_CHUNK_SCAN_CAP: usize = 2000;
@@ -50,160 +47,15 @@ pub fn scan_sessions(ctx: &MaintenanceCtx<'_>) -> SessionScan {
 
 /// 扫描任意会话根目录，供测试与运维命令复用。
 pub fn scan_sessions_at(session_root: &Path, cap: usize) -> SessionScan {
-    let mut scan = SessionScan::default();
-    // 与 rebuild_index 的 doc_id 去重口径保持一致：同一会话同一块号只算一次
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut chunk_files_seen = 0usize;
-
-    // ① current/*.json：正常只有 main.json，旧数据可能有分渠道文件
-    let current_dir = session_root.join("current");
-    if let Ok(entries) = fs::read_dir(&current_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            scan.session_files += 1;
-            scan.bytes += file_len(&path);
-            if let Some(data) = scan_session_file(&path, &mut scan) {
-                // 重建只索引 current 中的活跃会话
-                if data.status == SessionStatus::Active {
-                    for chunk in &data.compressed {
-                        count_chunk(&data.id, chunk, &mut scan, &mut seen);
-                    }
-                }
-            }
-        }
+    let source = crate::session::store::index_source::scan(session_root, cap);
+    SessionScan {
+        session_files: source.session_files,
+        total_chunks: source.chunks.len(),
+        old_chunks: source.chunks.iter().filter(|c| c.chunk.schema_version < 2).count(),
+        old_stage: source.old_stage, bytes: source.bytes,
+        truncated: source.truncated, errors: source.errors,
+        document_ids: source.chunks.iter().map(|c|format!("{}_chunk_{}",c.session_id,c.chunk.chunk)).collect(),
     }
-
-    // ② history/{id}/index.json + history/{id}/chunks/*.json
-    let history = session_root.join("history");
-    if let Ok(entries) = fs::read_dir(&history) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-
-            let index = dir.join("index.json");
-            let mut archived_id: Option<String> = None;
-            if index.is_file() {
-                scan.session_files += 1;
-                scan.bytes += file_len(&index);
-                if let Some(data) = scan_session_file(&index, &mut scan) {
-                    // 重建只处理归档状态的 index；active 占位 index 会被跳过
-                    if data.status == SessionStatus::Archived && !data.id.is_empty() {
-                        for chunk in &data.compressed {
-                            count_chunk(&data.id, chunk, &mut scan, &mut seen);
-                        }
-                        archived_id = Some(data.id);
-                    }
-                }
-            }
-
-            // 没有有效归档 index 时，重建不会读取该会话的 chunks 目录
-            let Some(session_id) = archived_id else {
-                continue;
-            };
-            let chunks = dir.join("chunks");
-            if let Ok(chunk_entries) = fs::read_dir(&chunks) {
-                for chunk_entry in chunk_entries.flatten() {
-                    let path = chunk_entry.path();
-                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                        continue;
-                    }
-                    if chunk_files_seen >= cap {
-                        scan.truncated = true;
-                        break;
-                    }
-                    chunk_files_seen += 1;
-                    scan.session_files += 1;
-                    scan.bytes += file_len(&path);
-                    scan_chunk_file(&path, &session_id, &mut scan, &mut seen);
-                }
-            }
-        }
-    }
-
-    scan
-}
-
-fn scan_session_file(path: &Path, scan: &mut SessionScan) -> Option<SessionData> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) => {
-            scan.errors
-                .push(format!("读取 {} 失败: {e}", path.display()));
-            return None;
-        }
-    };
-    let value: Value = match serde_json::from_str(&content) {
-        Ok(value) => value,
-        Err(e) => {
-            scan.errors
-                .push(format!("解析 {} 失败: {e}", path.display()));
-            return None;
-        }
-    };
-    if super_value_is_legacy(&value) {
-        scan.old_stage += 1;
-    }
-    match serde_json::from_value(value) {
-        Ok(data) => Some(data),
-        Err(e) => {
-            scan.errors
-                .push(format!("解析会话 {} 失败: {e}", path.display()));
-            None
-        }
-    }
-}
-
-fn scan_chunk_file(
-    path: &Path,
-    session_id: &str,
-    scan: &mut SessionScan,
-    seen: &mut HashSet<String>,
-) {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) => {
-            scan.errors
-                .push(format!("读取 {} 失败: {e}", path.display()));
-            return;
-        }
-    };
-    let chunk: CompressedChunk = match serde_json::from_str(&content) {
-        Ok(chunk) => chunk,
-        Err(e) => {
-            scan.errors
-                .push(format!("解析归档块 {} 失败: {e}", path.display()));
-            return;
-        }
-    };
-    count_chunk(session_id, &chunk, scan, seen);
-}
-
-fn count_chunk(
-    session_id: &str,
-    chunk: &CompressedChunk,
-    scan: &mut SessionScan,
-    seen: &mut HashSet<String>,
-) {
-    if chunk.index_text().is_empty() {
-        return;
-    }
-    // chunk 号重复的条目在重建时会被同 session 的去重集合跳过
-    if !seen.insert(format!("{session_id}_chunk_{}", chunk.chunk)) {
-        return;
-    }
-    scan.total_chunks += 1;
-    if chunk.schema_version < 2 {
-        scan.old_chunks += 1;
-    }
-}
-
-fn file_len(path: &Path) -> u64 {
-    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -253,7 +105,7 @@ mod tests {
                 .as_nanos()
         ));
         let current_dir = root.join("current");
-        let history_dir = root.join("history").join("main_2026-01-01-10_00_00");
+        let history_dir = root.join("history").join("main_2026-01-02-10_00_00");
         std::fs::create_dir_all(&current_dir).unwrap();
         std::fs::create_dir_all(history_dir.join("chunks")).unwrap();
 
@@ -269,7 +121,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut archived = SessionData::new_active("main_2026-01-01-10_00_00".into());
+        let mut archived = SessionData::new_active("main_2026-01-02-10_00_00".into());
         archived.status = crate::session::types::SessionStatus::Archived;
         archived.compressed.push(CompressedChunk {
             schema_version: 2,

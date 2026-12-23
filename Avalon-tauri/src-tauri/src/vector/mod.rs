@@ -67,8 +67,24 @@ pub trait VectorStore: MemoryIndex {
     ) -> Result<()>;
     fn delete(&self, doc_id: &str) -> Result<()>;
     fn batch_delete(&self, doc_ids: &[String]) -> Result<()>;
+    /// 按实际索引键精确删除一个会话的全部文档，缺失源块不影响清理。
+    fn delete_session(&self, session_id: &str) -> Result<()>;
+    /// 在来源扫描前取得版本，覆盖扫描与编码期间的并发写入。
+    fn index_revision(&self) -> u64;
+    /// 在隔离候选中编码全部文档，仅在来源版本未变化时完整发布。
+    fn replace_index(&self, documents: Vec<IndexDocument>, revision: u64) -> Result<()>;
+    /// 当前文档键，供完整一致性体检使用。
+    fn document_ids(&self) -> Vec<String>;
     /// 当前记录数
     fn len(&self) -> usize;
+}
+
+pub struct IndexDocument {
+    pub id: String,
+    pub embed_text: String,
+    pub description: String,
+    pub keywords: Vec<String>,
+    pub timestamp: String,
 }
 
 /// 按 config.vector.backend 构造向量库，同时返回两个视角：

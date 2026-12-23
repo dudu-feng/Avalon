@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as chatApi from "../../../lib/chatApi";
 import type { DeliveryAttachment, EngineEvent, HistoryMessage, MessageSource, SessionEventPayload, TokenUsage } from "../../../types/chat";
 import { MessageBubble } from "./MessageBubble";
+import { SessionList } from "./SessionList";
 import { applyEvent as reduceEvent, createStore, getChatStore, initSessionEvents, loadEarlier, send, switchSession, type ChatStore } from "./useChatStore";
 import { runInit, refreshSessions } from "./store/lifecycle";
 import { newSession } from "./store/actions";
@@ -30,6 +31,46 @@ function toolCall(id: string, name = "read_file"): EngineEvent {
 function toolResult(result: string, id?: string): Extract<EngineEvent, { type: "tool_result" }> {
   return { type: "tool_result", id, tool_name: "read_file", success: true, result };
 }
+
+describe("memory_review4 压缩结果", () => {
+  it.each([
+    {success:true,error:null,outcome:'completed' as const,expected:'上下文已压缩'},
+    {success:false,error:'上下文压缩失败，原始记录已保留，请稍后重试。',outcome:'failed' as const,expected:'原始记录已保留'},
+  ])('渲染真实事件结构 $outcome', ({success,error,outcome,expected}) => {
+    const store=createStore();
+    applyEvent(store,{type:'compress_start'},'desktop');
+    applyEvent(store,{type:'compress_done',success,error,outcome},'desktop');
+    const html=renderToStaticMarkup(createElement(MessageBubble,{message:store.state.messages[0]}));
+    expect(html).toContain(expected);expect(html).not.toContain('REVIEW4_BODY_718');
+  });
+  it.each(['skipped','stopped'])("%s 收尾不显示成功或失败", (outcome) => {
+    const store=createStore();
+    applyEvent(store,{type:'compress_start'},'desktop');
+    applyEvent(store,JSON.parse(JSON.stringify({type:'compress_done',success:false,error:null,outcome})),'desktop');
+    expect(store.state.messages.filter(m=>m.role==='compress')).toHaveLength(0);
+  });
+});
+
+describe("memory_review4 待恢复项", () => {
+  it("已知待恢复项不调用普通切换 IPC", async () => {
+    vi.clearAllMocks();
+    const store = createStore();
+    store.state = { ...store.state, activeId: "current", sessions: [{id:"pending",title:"旧会话",status:"inactive",created_at:1}] };
+    await switchSession(store, "pending");
+    expect(chatApi.switchSession).not.toHaveBeenCalled();
+    expect(store.state.activeId).toBe("current");
+    expect(store.state.sessionError).toContain("待恢复");
+  });
+
+  it("侧栏标明待恢复且不允许选择", () => {
+    const html = renderToStaticMarkup(createElement(SessionList, {
+      sessions: [{id:"pending",title:"旧会话",status:"inactive",created_at:1}],
+      activeId:"current", onSelect:vi.fn(), onRename:vi.fn(), onDelete:vi.fn(),
+    }));
+    expect(html).toContain("待恢复");
+    expect(html).toContain('aria-disabled="true"');
+  });
+});
 
 const ARTIFACT = { id: "artifact", chars: 1200, bytes: 1400 };
 

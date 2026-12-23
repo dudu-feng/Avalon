@@ -257,10 +257,10 @@ pub fn render_memory_block_with_budget(
     let mut keep = context_chunks.min(total);
     loop {
         let block = render_memory_block_keeping(data, keep);
-        if memory_budget == usize::MAX || keep == 0 || estimate_text_tokens(&block) <= memory_budget
-        {
+        if memory_budget == usize::MAX || estimate_text_tokens(&block) <= memory_budget {
             return block;
         }
+        if keep == 0 { return String::new(); }
         keep -= 1;
     }
 }
@@ -429,9 +429,9 @@ fn render_history_messages(
                 ..
             } => {
                 let body = match (success, artifact, model_projection, choose) {
-                    (true, Some(artifact), Some(projection), Some(choose)) => {
+                    (true, Some(artifact), projection, Some(choose)) => {
                         if choose(artifact, origin.as_ref()) {
-                            projection
+                            projection.as_deref().unwrap_or(content)
                         } else {
                             let suffix = format!("\n\n[完整结果: artifact:{}]", artifact.id);
                             content.strip_suffix(&suffix).unwrap_or(content)
@@ -723,7 +723,9 @@ mod tests {
         assert_eq!(legacy[3]["content"], format!("[工具执行失败]\n{preview}"));
         let fallback = build_history_messages_with_projection(&data, &|_, _| false);
         assert_eq!(fallback[0]["content"], "预览");
-        assert_eq!(fallback[1..], legacy[1..]);
+        // 没有投影的普通预览也不能保留已判定不可回读的入口。
+        assert_eq!(fallback[1]["content"], "预览");
+        assert_eq!(fallback[2..], legacy[2..]);
 
         let choices = std::cell::Cell::new(0);
         let projected = build_history_messages_with_projection(&data, &|reference, _| {
@@ -731,7 +733,7 @@ mod tests {
             choices.set(choices.get() + 1);
             true
         });
-        assert_eq!(choices.get(), 1);
+        assert_eq!(choices.get(), 2);
         assert_eq!(
             projected[0],
             json!({

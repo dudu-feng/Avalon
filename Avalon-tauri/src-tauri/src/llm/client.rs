@@ -194,7 +194,8 @@ impl LlmClient {
     /// 压缩层：非流式，低温度 JSON。
     /// (system_prompt, user_prompt) 由 engine 用 prompt::build_compress_prompt 组装后传入。
     pub async fn compress(&self, system_prompt: &str, user_prompt: &str) -> Result<CompressResult> {
-        let (content, usage) = self.invoke_json(system_prompt, Some(user_prompt)).await?;
+        let (content, usage, reason) = self.invoke_json(system_prompt, Some(user_prompt)).await?;
+        anyhow::ensure!(reason.as_deref().is_none_or(|r| r == "stop"), "压缩响应未完整结束（finish_reason={reason:?}）");
         // 解析失败不阻断压缩：把原文当成一条摘要，总比整轮压缩直接失败好。
         let mut result: CompressResult = parse_llm_json(&content).unwrap_or_else(|e| {
             log::warn!(target: "llm", "压缩结果 JSON 解析失败，回退纯文本摘要: {e}");
@@ -207,11 +208,11 @@ impl LlmClient {
     /// 视觉层：非流式调用，messages 的 content 可以是 text + image_url 数组。
     /// 优先 JSON 模式（观察结果要求结构化），失败或空内容时降级为普通模式。
     pub async fn vision(&self, messages: &[Value]) -> Result<(String, TokenUsage)> {
-        match self.invoke(messages, true).await {
-            Ok((content, usage)) if !content.trim().is_empty() => Ok((content, usage)),
-            Ok(_) => self.invoke(messages, false).await,
-            Err(_) => self.invoke(messages, false).await,
-        }
+        let (content, usage, _) = match self.invoke(messages, true).await {
+            Ok(result) if !result.0.trim().is_empty() => Ok(result),
+            Ok(_) | Err(_) => self.invoke(messages, false).await,
+        }?;
+        Ok((content, usage))
     }
 
     /// 发送请求并校验状态码，返回响应体。
@@ -249,21 +250,21 @@ impl LlmClient {
         &self,
         system_prompt: &str,
         user_prompt: Option<&str>,
-    ) -> Result<(String, TokenUsage)> {
+    ) -> Result<(String, TokenUsage, Option<String>)> {
         let mut messages = vec![json!({"role": "system", "content": system_prompt})];
         if let Some(u) = user_prompt {
             messages.push(json!({"role": "user", "content": u}));
         }
 
         match self.invoke(&messages, true).await {
-            Ok((content, usage)) if !content.trim().is_empty() => Ok((content, usage)),
-            Ok(_) => self.invoke(&messages, false).await,
-            Err(_) => self.invoke(&messages, false).await,
+            // 明确未完成时交给压缩层拒绝，不因空正文降级掩盖结束原因。
+            Ok(result) if !result.0.trim().is_empty() || result.2.as_deref().is_some_and(|r| r != "stop") => Ok(result),
+            Ok(_) | Err(_) => self.invoke(&messages, false).await,
         }
     }
 
-    /// 单次非流式调用，返回 (content, usage)
-    async fn invoke(&self, messages: &[Value], json_mode: bool) -> Result<(String, TokenUsage)> {
+    /// 单次非流式调用，保留结束原因供压缩提交前核对。
+    async fn invoke(&self, messages: &[Value], json_mode: bool) -> Result<(String, TokenUsage, Option<String>)> {
         let mut body = json!({
             "model": self.model.modelname,
             "messages": messages,
@@ -282,7 +283,8 @@ impl LlmClient {
             .unwrap_or("")
             .to_string();
         let usage = parse_usage(v.get("usage").filter(|u| u.is_object()).unwrap_or(&v));
-        Ok((content, usage))
+        let reason = v["choices"][0]["finish_reason"].as_str().map(str::to_string);
+        Ok((content, usage, reason))
     }
 }
 

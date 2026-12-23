@@ -1,4 +1,8 @@
 mod recovery;
+mod memory_review4;
+mod memory_review4_b;
+mod memory_review4_e;
+mod memory_review4_f;
 
 use std::{path::PathBuf, sync::Arc};
 

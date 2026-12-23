@@ -84,6 +84,7 @@ fn remove_from_index(index: &mut Index, doc_id: &str) {
 /// 自研轻量向量库（重资源仅 embedder，由调用方 Arc 注入；索引本身轻量）
 pub struct InMemoryStore {
     index: RwLock<Index>,
+    revision: AtomicU64,
     /// 持久化文件路径
     path: PathBuf,
     /// 串行化落盘：并发写若共用临时文件会互相截断，rename 还可能用旧快照覆盖新快照
@@ -103,6 +104,7 @@ impl InMemoryStore {
         }
         let store = Self {
             index: RwLock::new(Index::new()),
+            revision: AtomicU64::new(0),
             path: path.to_path_buf(),
             persist_lock: Mutex::new(()),
             handle,
@@ -182,6 +184,7 @@ impl InMemoryStore {
         let id = doc.id.clone();
         {
             let mut index = self.index.write().unwrap();
+            self.revision.fetch_add(1, Ordering::Relaxed);
             remove_from_index(&mut index, &id); // 覆盖写：先清旧索引
             for term in terms {
                 let posting = index.inverted.entry(term).or_default();
@@ -286,7 +289,11 @@ impl MemoryIndex for InMemoryStore {
 
     fn rebuild(&self) -> Result<RebuildStats> {
         // 清空内存索引 + 删除持久化文件，回到空集合（扫描 session 文件的重建编排在 session 层）
-        self.index.write().unwrap().clear();
+        {
+            let mut index = self.index.write().unwrap();
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            index.clear();
+        }
         if self.path.exists() {
             std::fs::remove_file(&self.path)
                 .with_context(|| format!("删除向量库文件失败: {}", self.path.display()))?;
@@ -350,6 +357,7 @@ impl VectorStore for InMemoryStore {
     fn delete(&self, doc_id: &str) -> Result<()> {
         {
             let mut index = self.index.write().unwrap();
+            self.revision.fetch_add(1, Ordering::Relaxed);
             remove_from_index(&mut index, doc_id);
         }
         self.persist()
@@ -358,11 +366,71 @@ impl VectorStore for InMemoryStore {
     fn batch_delete(&self, doc_ids: &[String]) -> Result<()> {
         {
             let mut index = self.index.write().unwrap();
+            self.revision.fetch_add(1, Ordering::Relaxed);
             for id in doc_ids {
                 remove_from_index(&mut index, id);
             }
         }
         self.persist()
+    }
+
+    fn delete_session(&self, session_id: &str) -> Result<()> {
+        {
+            let mut index = self.index.write().unwrap();
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            let ids: Vec<_> = index.docs.keys()
+                .filter(|id| super::doc::parse_doc_id(id).0 == session_id)
+                .cloned().collect();
+            for id in ids { remove_from_index(&mut index, &id); }
+        }
+        // 上次删除在内存成功、落盘失败时仍重试持久化。
+        self.persist()
+    }
+
+    fn index_revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    fn replace_index(&self, documents: Vec<super::IndexDocument>, revision: u64) -> Result<()> {
+        // 扫描及编码期间不持查询锁；版本变化即拒绝候选，不能覆盖删除。
+        let mut candidate = Index::new();
+        let embedder = if documents.is_empty() {None} else {Some(self.handle.get_sync()?)};
+        for document in documents {
+            anyhow::ensure!(!candidate.docs.contains_key(&document.id), "重复重建文档");
+            let doc = MemoryDoc {
+                vector: embedder.as_ref().expect("非空候选已有编码器").doc_embedding(&document.embed_text)?,
+                id: document.id, description:document.description,
+                keywords:document.keywords,timestamp:document.timestamp,
+            };
+            let terms = doc_terms(&doc);
+            candidate.doc_len.insert(doc.id.clone(),terms.len());
+            for term in terms {*candidate.inverted.entry(term).or_default().entry(doc.id.clone()).or_default()+=1;}
+            candidate.docs.insert(doc.id.clone(),doc);
+        }
+        let bytes = bincode::serialize(&candidate.docs).context("序列化重建索引失败")?;
+        let _: HashMap<String,MemoryDoc> = bincode::deserialize(&bytes)?;
+        let _persist = self.persist_lock.lock().unwrap();
+        let mut index = self.index.write().unwrap();
+        anyhow::ensure!(self.revision.load(Ordering::Relaxed)==revision,"重建期间索引已变化，请重试");
+        let tmp = self.path.with_extension(format!("bin.rebuild.{:032x}.tmp",rand::random::<u128>()));
+        let result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp,&self.path).context("发布重建索引失败")?;
+            Ok(())
+        })();
+        if result.is_err() {let _=std::fs::remove_file(&tmp);}
+        result?;
+        *index = candidate;
+        self.revision.fetch_add(1,Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn document_ids(&self) -> Vec<String> {
+        self.index.read().unwrap().docs.keys().cloned().collect()
     }
 
     fn len(&self) -> usize {

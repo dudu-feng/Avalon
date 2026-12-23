@@ -85,11 +85,16 @@ impl FileSessionStore {
             return Ok(false);
         }
 
+        self.solidify_current_round(&data)?;
         data.compress_round = round;
         data.compressed.push(chunk.clone());
 
         // 4. 写 raw（全部被压缩消息，带元信息）
         self.write_raw_chunk(&data.id, round, &to_compress)?;
+        #[cfg(test)]
+        if self.interrupt_after_raw.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            anyhow::bail!("测试中断：raw 已发布，current 尚未提交");
+        }
 
         // 5. 保留未压缩的最近轮次和受保护的末尾；锚点失效，等待 provider 重新锚定
         data.messages = retained;
@@ -206,14 +211,14 @@ impl FileSessionStore {
         }
 
         // 归档旧普通块：写 chunks/{chunk}.json，向量 doc 保留供检索
-        if let Err(e) = self.archive_chunks(&data.id, &old_chunks) {
-            log::warn!(target: "session", "归档旧普通块失败（继续更新阶段记忆）: {e:#}");
-        }
+        self.archive_chunks(&data.id, &old_chunks)?;
 
-        // 更新数据 + 落盘
-        data.super_compressed = Some(merged_stage.clone());
-        data.compressed = recent_chunks;
-        self.write_current(data)?;
+        // 所有来源块已经安全归档；current 提交失败时仍保留原内存快照。
+        let mut next = data.clone();
+        next.super_compressed = Some(merged_stage.clone());
+        next.compressed = recent_chunks;
+        self.write_current(&next)?;
+        *data = next;
 
         // 写 raw（stage_memory）：保存本次滚动输入与输出，便于追溯
         let raw_dir = self.history_dir().join(&data.id).join("raw");
@@ -243,7 +248,7 @@ impl FileSessionStore {
     }
 
     /// 归档普通块到 history/{id}/chunks/{chunk}.json。
-    fn archive_chunks(&self, session_id: &str, chunks: &[CompressedChunk]) -> Result<()> {
+    pub(super) fn archive_chunks(&self, session_id: &str, chunks: &[CompressedChunk]) -> Result<()> {
         let chunk_dir = self.history_dir().join(session_id).join("chunks");
         std::fs::create_dir_all(&chunk_dir)
             .map_err(|e| anyhow::anyhow!("创建 chunks 目录失败: {}: {e}", chunk_dir.display()))?;
@@ -251,8 +256,12 @@ impl FileSessionStore {
             let path = chunk_dir.join(format!("{}.json", chunk.chunk));
             let content = serde_json::to_string_pretty(chunk)
                 .map_err(|e| anyhow::anyhow!("序列化归档块失败: {e}"))?;
-            std::fs::write(&path, content)
-                .map_err(|e| anyhow::anyhow!("写入归档块失败: {}: {e}", path.display()))?;
+            if path.try_exists()? {
+                let saved: CompressedChunk = serde_json::from_slice(&std::fs::read(&path)?)?;
+                anyhow::ensure!(serde_json::to_value(&saved)? == serde_json::to_value(chunk)?, "归档块冲突，原件已保留");
+                continue;
+            }
+            self.write_atomic(&path, content.as_bytes())?;
         }
         Ok(())
     }

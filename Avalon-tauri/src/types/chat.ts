@@ -245,7 +245,7 @@ export type EngineEvent =
   | { type: 'done'; result: ChatResult; delivery?: DesktopDelivery }
   | { type: 'stopped' }
   | { type: 'compress_start' }
-  | { type: 'compress_done'; success: boolean; error?: string | null }
+  | { type: 'compress_done'; success: boolean; error?: string | null; outcome?: 'completed' | 'skipped' | 'failed' | 'stopped' }
   | { type: 'error'; code: number; message: string };
 
 // ============ 展示模型（camelCase，前端内部）============
