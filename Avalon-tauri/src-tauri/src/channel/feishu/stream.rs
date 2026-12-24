@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-use super::api::FeishuApi;
+use super::api::{FeishuApi, Rejected};
+use crate::channel::delivery::Unconfirmed;
 use crate::engine::{EngineEvent, ToolExecutionStatus};
+#[cfg(test)]
 use crate::file::DesktopDelivery;
 
 /// 过程卡片里那个 markdown 元素的 id，流式更新都打在它身上。
@@ -183,11 +185,7 @@ fn render_step(step: &Step) -> String {
 
 /// 把文本安全包进代码块：内部的 ``` 会提前闭合代码块，必须替换掉
 fn code_block(text: &str) -> String {
-    let safe = truncate(
-        text.replace("```", "'''"),
-        CODE_LIMIT,
-        "\n…（已截断）",
-    );
+    let safe = truncate(text.replace("```", "'''"), CODE_LIMIT, "\n…（已截断）");
     format!("```\n{safe}\n```")
 }
 
@@ -208,8 +206,16 @@ pub struct ProcessCard {
     failures: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardSubmission {
+    NotAttempted,
+    Confirmed,
+    Unknown,
+}
+
 struct OpenCard {
     card_id: String,
+    submission: CardSubmission,
     /// 必须严格递增，飞书据此丢弃乱序到达的旧内容
     sequence: u32,
     /// 上次成功推送的内容，相同则跳过
@@ -243,6 +249,25 @@ impl ProcessCard {
         }
 
         let card = self.open.as_mut().expect("上面刚创建过");
+        match card.submission {
+            CardSubmission::Unknown => {
+                anyhow::bail!("过程卡片发送状态未确认，不再提交或更新");
+            }
+            CardSubmission::NotAttempted => {
+                // 同一资源只在明确未提交或被拒绝时允许有限重试。
+                match self.api.send_card(&self.chat_id, &card.card_id).await {
+                    Ok(_) => card.submission = CardSubmission::Confirmed,
+                    Err(error) => {
+                        if error.is::<Unconfirmed>() {
+                            card.submission = CardSubmission::Unknown;
+                        }
+                        self.failures += 1;
+                        return Err(error);
+                    }
+                }
+            }
+            CardSubmission::Confirmed => {}
+        }
         if content == card.last {
             return Ok(());
         }
@@ -285,10 +310,9 @@ impl ProcessCard {
             }))
             .await?;
 
-        self.api.send_card(&self.chat_id, &card_id).await?;
-
         Ok(OpenCard {
             card_id,
+            submission: CardSubmission::NotAttempted,
             sequence: 0,
             last: PLACEHOLDER.to_string(),
         })
@@ -298,12 +322,15 @@ impl ProcessCard {
     ///
     /// 卡片没建起来（纯聊天，或建卡片就失败了）时什么都不做。
     pub async fn finish(mut self, content: &str) -> Result<()> {
-        if self.open.is_none() {
+        let Some(card) = self.open.as_ref() else {
             return Ok(());
-        }
-
-        // 推最终内容。失败也要继续往下关流式，否则卡片永远转圈
-        let push_err = self.push(content).await.err();
+        };
+        // 未确认的聊天提交不能补发；仅安全关闭同一个已知卡片资源。
+        let push_err = if card.submission == CardSubmission::Confirmed {
+            self.push(content).await.err()
+        } else {
+            None
+        };
 
         let card = self.open.as_mut().expect("上面判过非空");
 
@@ -350,13 +377,46 @@ fn folded_card(content: &str) -> Value {
     })
 }
 
+/// 正文产生与发送结果分开记录，未知回执不能被当成没有产出。
+#[derive(Default)]
+pub struct TextProgress {
+    pub produced: bool,
+    pub confirmed: usize,
+    pub rejected: usize,
+    pub not_attempted: usize,
+    pub unknown: usize,
+}
+
+impl TextProgress {
+    fn record(&mut self, outcome: TextOutcome) {
+        self.produced |= !matches!(outcome, TextOutcome::Empty);
+        match outcome {
+            TextOutcome::Empty => {}
+            TextOutcome::Confirmed => self.confirmed += 1,
+            TextOutcome::Rejected => self.rejected += 1,
+            TextOutcome::NotAttempted => self.not_attempted += 1,
+            TextOutcome::Unknown => self.unknown += 1,
+        }
+    }
+}
+
+enum TextOutcome {
+    Empty,
+    Confirmed,
+    Rejected,
+    NotAttempted,
+    Unknown,
+}
+
 /// pump 跑完后交还给调用方的东西
 pub struct PumpResult {
     pub card: ProcessCard,
     pub renderer: ProcessRenderer,
-    /// 是否发出过正文消息。一条都没发时调用方要兜底回一句
+    /// 正文已确认或提交未知时抑制重复兜底；详细结果见 text。
     pub sent_any: bool,
-    /// 仅来自 Done 的已提交交付元数据；handler 负责按本轮目标投递。
+    pub text: TextProgress,
+    /// 测试核对 Done 来源；生产交付由 handler 的独立通道唯一消费。
+    #[cfg(test)]
     pub delivery: Option<DesktopDelivery>,
 }
 
@@ -371,7 +431,11 @@ pub async fn pump(
     let mut renderer = ProcessRenderer::new();
     let mut card = ProcessCard::new(api.clone(), chat_id.clone());
     let mut message = String::new();
-    let mut sent_any = false;
+    let mut text = TextProgress::default();
+    // Done.result.message 是所有轮次的原样拼接。仅使用已观察增量后的后缀兜底。
+    let mut observed = String::new();
+    let mut round_produced = false;
+    #[cfg(test)]
     let mut delivery = None;
     let mut dirty = false;
 
@@ -386,14 +450,17 @@ pub async fn pump(
                 Some(ev) => {
                     // 调工具前、新一轮开始前，先把攒着的正文发出去 ——
                     // 「我先查一下」要出现在工具调用卡片之前，顺序才符合直觉
-                    if matches!(ev, EngineEvent::ToolCall { .. } | EngineEvent::RoundStart)
-                        && flush(&api, &chat_id, &mut message).await
-                    {
-                        sent_any = true;
+                    if matches!(ev, EngineEvent::ToolCall { .. } | EngineEvent::RoundStart) {
+                        text.record(flush(&api, &chat_id, &mut message).await);
                     }
 
                     match ev {
-                        EngineEvent::MessageDelta { delta } => message.push_str(&delta),
+                        EngineEvent::MessageDelta { delta } => {
+                            text.produced |= !delta.trim().is_empty();
+                            round_produced |= !delta.trim().is_empty();
+                            observed.push_str(&delta);
+                            message.push_str(&delta);
+                        },
                         EngineEvent::ThoughtDelta { delta } => {
                             renderer.push_thought(&delta);
                             dirty = true;
@@ -410,14 +477,18 @@ pub async fn pump(
                             dirty = true;
                         }
                         EngineEvent::Done { result, delivery: committed } => {
-                            // 附件轮使用最终助手正文，避免把先前已发送的轮次正文重复发送。
                             if message.trim().is_empty() {
-                                message = match committed.as_ref() {
-                                    Some(event) => event.content.clone(),
-                                    None => result.message,
+                                let unsent = match committed.as_ref() {
+                                    // 附件事件 content 是准确末轮正文；本轮已有增量则不补。
+                                    Some(event) if !round_produced => event.content.as_str(),
+                                    Some(_) => "",
+                                    None => result.message.strip_prefix(&observed).unwrap_or(""),
                                 };
+                                text.produced |= !unsent.trim().is_empty();
+                                message.push_str(unsent);
                             }
-                            delivery = committed.map(|event| event.metadata);
+                            #[cfg(test)]
+                            { delivery = committed.map(|event| event.metadata); }
                         }
                         EngineEvent::Stopped => {
                             if !message.is_empty() {
@@ -425,7 +496,7 @@ pub async fn pump(
                             }
                             message.push_str("（已停止）");
                         }
-                        EngineEvent::RoundStart => {}
+                        EngineEvent::RoundStart => round_produced = false,
                         // 压缩上下文事件：飞书走过程卡片，无气泡可更新，忽略即可
                         EngineEvent::CompressStart | EngineEvent::CompressDone { .. } => {}
                     }
@@ -443,31 +514,43 @@ pub async fn pump(
     }
 
     // 最后一轮的正文
-    if flush(&api, &chat_id, &mut message).await {
-        sent_any = true;
-    }
+    text.record(flush(&api, &chat_id, &mut message).await);
 
     PumpResult {
         card,
         renderer,
-        sent_any,
+        sent_any: text.confirmed > 0 || text.unknown > 0,
+        text,
+        #[cfg(test)]
         delivery,
     }
 }
 
-/// 把攒着的正文作为一条独立消息发出去，返回是否真的发了
-async fn flush(api: &FeishuApi, chat_id: &str, buf: &mut String) -> bool {
+/// 清空本轮缓冲，保留确认、拒绝、未提交与回执未知的区别，不自动重发。
+async fn flush(api: &FeishuApi, chat_id: &str, buf: &mut String) -> TextOutcome {
     let text = buf.trim().to_string();
     buf.clear();
     if text.is_empty() {
-        return false;
+        return TextOutcome::Empty;
     }
-    if let Err(e) = api.send_markdown(chat_id, &text).await {
-        log::error!(target: "feishu", "正文消息发送失败: {e:#}");
-        return false;
+    match api.send_markdown(chat_id, &text).await {
+        Ok(_) => TextOutcome::Confirmed,
+        Err(error) => {
+            log::error!(target: "feishu", "正文消息发送失败: {error:#}");
+            if error.is::<Unconfirmed>() {
+                TextOutcome::Unknown
+            } else if error.is::<Rejected>() {
+                TextOutcome::Rejected
+            } else {
+                TextOutcome::NotAttempted
+            }
+        }
     }
-    true
 }
+
+#[cfg(test)]
+#[path = "review7_e.rs"]
+pub(crate) mod review7_e;
 
 #[cfg(test)]
 mod tests {
@@ -530,8 +613,16 @@ mod tests {
         renderer.push_tool_call("first".into(), "search".into(), json!({"query": "alpha"}));
         renderer.push_tool_call("second".into(), "search".into(), json!({"query": "beta"}));
 
-        assert!(!renderer.push_tool_result("unknown", ToolExecutionStatus::Failed, "orphan".into()));
-        assert!(renderer.push_tool_result("second", ToolExecutionStatus::Blocked, "limited".into()));
+        assert!(!renderer.push_tool_result(
+            "unknown",
+            ToolExecutionStatus::Failed,
+            "orphan".into()
+        ));
+        assert!(renderer.push_tool_result(
+            "second",
+            ToolExecutionStatus::Blocked,
+            "limited".into()
+        ));
         assert!(renderer.push_tool_result("first", ToolExecutionStatus::Success, "found".into()));
 
         let rendered = renderer.render();

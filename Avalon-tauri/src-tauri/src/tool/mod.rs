@@ -37,7 +37,7 @@ use crate::session::{MessageOrigin, MessageSource, TrustLevel};
 
 /// 一次工具调用所在的上下文。
 ///
-/// 只回答「当前是谁、在哪个渠道说话」，不参与消息路由、不落盘、不是消息信封。
+/// 保存当前身份和本轮工具状态，不参与消息路由、不落盘、不是消息信封。
 /// 通讯录工具靠它判断非主人只能操作自己；渠道发送类工具靠它判断是否暴露。
 #[derive(Clone)]
 pub struct ToolContext {
@@ -53,6 +53,8 @@ pub struct ToolContext {
     pub(crate) recall_origin: Option<MessageOrigin>,
     pub(crate) recall_session_id: Option<String>,
     pub(crate) desktop_delivery: Option<Arc<crate::file::DesktopDeliveryRun>>,
+    /// 本轮主动发送按实际动作保留逐项回执，跨模型批次和上下文 clone 共用。
+    pub(crate) channel_sends: Arc<channel_send::SendState>,
 }
 
 impl ToolContext {
@@ -66,6 +68,7 @@ impl ToolContext {
             recall_origin: Some(MessageOrigin::desktop_owner()),
             recall_session_id: None,
             desktop_delivery: None,
+            channel_sends: Arc::default(),
         }
     }
 
@@ -90,6 +93,7 @@ impl ToolContext {
             recall_origin: Some(origin.clone()),
             recall_session_id: None,
             desktop_delivery: None,
+            channel_sends: Arc::default(),
         }
     }
 
@@ -207,6 +211,7 @@ pub(crate) enum ToolProjectionEvidence {
 pub(crate) enum DeliveryFailure {
     Partial,
     Unconfirmed,
+    Blocked,
 }
 
 /// 已开始执行的工具及其实际执行时间。

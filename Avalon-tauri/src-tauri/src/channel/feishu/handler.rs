@@ -9,7 +9,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -18,19 +18,15 @@ use tokio::sync::mpsc;
 use super::api::{valid_message_id, FeishuApi};
 use super::reaction::{ReactionGate, ReactionTracker};
 use super::stream;
-use crate::channel::common::{sanitize_channel, Dedup, PendingImages, SlotRegistry, MAX_WAITING};
+use crate::channel::common::{inbound::InboundStore, lifecycle::ChannelInstance};
+use crate::channel::common::{sanitize_channel, PendingImages, SlotRegistry, MAX_WAITING};
 use crate::channel::contact::ContactStore;
 use crate::channel::delivery::{self, Outcome, Target};
 use crate::config::{FeishuConfig, FeishuSessionMode};
-use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, RunOutcome, UserInput};
+use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
 use crate::file::{DesktopDelivery, FileSource, SaveRequest};
 use crate::session::MessageOrigin;
 use crate::vision::ChatAttachment;
-
-/// 已处理 event_id 的保留时长
-const DEDUP_TTL: Duration = Duration::from_secs(600);
-/// 去重表容量上限，超出后清理最旧的一半，防止长期运行内存无限增长
-const DEDUP_CAPACITY: usize = 1024;
 
 /// 统一模式下所有飞书消息共用的会话名。
 /// 刻意避开裸 "feishu" —— 那是 Python 版遗留会话文件的名字，两边的
@@ -95,7 +91,9 @@ impl IncomingMessage {
             // 用等价于二元组的键隔离私聊与发言人，避免合并其他身份挂起的图片。
             return format!(
                 "feishu_attachment_p2p:{}:{}{}",
-                self.chat_id.len(), self.chat_id, self.sender_open_id
+                self.chat_id.len(),
+                self.chat_id,
+                self.sender_open_id
             );
         }
         sanitize_channel(&format!("feishu_chat_{}", self.chat_id))
@@ -128,7 +126,8 @@ pub struct MessageHandler {
     bot_open_id: String,
     /// 通讯录。只用于主人自动记录 —— 普通用户仍由智能体主动调用工具维护
     contacts: Arc<ContactStore>,
-    dedup: Mutex<Dedup>,
+    inbound: InboundStore,
+    instance: ChannelInstance,
     /// 每会话一把串行锁
     slots: SlotRegistry,
     /// 等待用户文字说明的图片，按会话 key 分组
@@ -145,17 +144,26 @@ impl MessageHandler {
         bot_open_id: String,
         contacts: Arc<ContactStore>,
     ) -> Self {
+        let inbound = engine.inbound_store();
+        let instance = ChannelInstance::new();
         Self {
             engine,
-            api,
+            api: api.with_instance(instance.clone()),
             config,
             bot_open_id,
             contacts,
-            dedup: Mutex::new(Dedup::new(DEDUP_TTL, DEDUP_CAPACITY)),
+            inbound,
+            instance,
             slots: SlotRegistry::new(),
             pending_images: Mutex::new(PendingImages::default()),
             reactions: ReactionGate::new(),
         }
+    }
+
+    pub(crate) fn with_instance(mut self, instance: ChannelInstance) -> Self {
+        self.api = self.api.with_instance(instance.clone());
+        self.instance = instance;
+        self
     }
 
     /// 首次私聊时把发信人记为主人，供 feishu_send_to 的默认目标使用。
@@ -190,12 +198,13 @@ impl MessageHandler {
 
     /// 处理一条原始事件。内部吞掉所有错误，只打日志 —— 单条消息失败不该影响长连接
     pub async fn handle(&self, payload: Vec<u8>) {
-        if let Err(e) = self.try_handle(payload).await {
+        if let Err(e) = self.instance.scope(self.try_handle(payload)).await {
             log::error!(target: "feishu", "处理消息失败: {e:#}");
         }
     }
 
     async fn try_handle(&self, payload: Vec<u8>) -> Result<()> {
+        self.instance.ensure_current()?;
         let event: Value = serde_json::from_slice(&payload)?;
 
         // 只认消息接收事件，其余（进群、表情回复等）本期不处理
@@ -204,15 +213,6 @@ impl MessageHandler {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if event_type != "im.message.receive_v1" {
-            return Ok(());
-        }
-
-        let event_id = event
-            .pointer("/header/event_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !event_id.is_empty() && !self.dedup.lock().unwrap().accept(event_id) {
-            log::debug!(target: "feishu", "重复事件已忽略: {event_id}");
             return Ok(());
         }
 
@@ -234,6 +234,17 @@ impl MessageHandler {
             return Ok(());
         }
 
+        self.instance.ensure_current()?;
+        if !self.inbound.claim(
+            "feishu",
+            &self.config.app_id,
+            msg.chat_type.as_deref().unwrap_or("p2p"),
+            &msg.chat_id,
+            &msg.message_id,
+        )? {
+            return Ok(());
+        }
+
         match msg.message_type.as_str() {
             "text" => {}
             // 图片资源在准入之后才下载：没资格的人不该触发网络请求
@@ -251,6 +262,7 @@ impl MessageHandler {
         }
 
         // 准入全部通过，这才是一个「有资格成为主人」的人
+        self.instance.ensure_current()?;
         self.record_owner(&msg);
 
         self.dispatch(msg).await
@@ -348,19 +360,31 @@ impl MessageHandler {
             }
             Err(_) => {
                 mark.set(&cfg.queued_reaction).await;
-                let guard = slot.lock.lock().await;
+                let mut cancelled = self.instance.cancelled();
+                let guard = tokio::select! {
+                    biased;
+                    _ = cancelled.wait_for(|stopped| *stopped) => {
+                        slot.waiting.fetch_sub(1, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    guard = slot.lock.lock() => guard,
+                };
                 mark.set(&cfg.processing_reaction).await;
                 guard
             }
         };
         slot.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.instance.ensure_current()?;
 
         // 之前先收到、还在等文字说明的图片，和这条消息一起处理
         let pending = self.take_pending(&msg.pending_key());
         let result = self.drive(&msg, &channel, pending).await;
 
         // 成败要分开标：之前无论如何都打「完成」，ReAct 崩了也显示 ✅
-        let final_emoji = if result.is_ok() {
+        let final_emoji = if result.as_ref().err().is_some_and(|e| e.is::<delivery::Unconfirmed>()) {
+            // 回执未知时只撤掉处理中，不把可能已送达的正文标成成功或失败。
+            ""
+        } else if result.is_ok() {
             &cfg.done_reaction
         } else {
             &cfg.failed_reaction
@@ -394,7 +418,9 @@ impl MessageHandler {
         pending: Vec<ChatAttachment>,
     ) -> Result<()> {
         // 幂等：已有 active 会话就复用，没有才新建
+        self.instance.ensure_current()?;
         self.engine.init_session().await?;
+        self.instance.ensure_current()?;
 
         let attachment_target = msg.attachment_target(self.config.reply_attachments);
         let run = RunContext::new(
@@ -442,45 +468,58 @@ impl MessageHandler {
             image_acknowledgements: Vec::new(),
         };
 
-        // on_event 是同步闭包，里面不能 await，所以所有推送都挪到 pump 任务里
+        // Done 有独立的单次有界通道，不能排在卡片 HTTP 或引擎后置压缩之后。
         let (tx, rx) = mpsc::unbounded_channel::<EngineEvent>();
+        let (done_tx, mut done_rx) = mpsc::channel::<DesktopDelivery>(1);
+        let mut done_tx = Some(done_tx);
         let pump =
             tauri::async_runtime::spawn(stream::pump(self.api.clone(), msg.chat_id.clone(), rx));
 
-        let run_result = self
-            .engine
-            .run_with_input(input, run, move |ev| {
-                // 只做转发，绝不阻塞 ReAct；接收端提前没了也无所谓
+        let run = self.engine.run_with_input_cancelled(
+            input,
+            run,
+            self.instance.cancelled(),
+            move |ev| {
+                if let EngineEvent::Done { delivery, .. } = &ev {
+                    // Engine 在持久提交成功后才发 Done；领取仍由 delivery::deliver 验证。
+                    if let Some(sender) = done_tx.take() {
+                        if let Some(delivery) = delivery.as_ref().filter(|d| !d.metadata.attachments.is_empty()) {
+                            let _ = sender.try_send(delivery.metadata.clone());
+                        }
+                    }
+                }
                 let _ = tx.send(ev);
+            },
+        );
+        let deliver = async {
+            let delivery = done_rx.recv().await?;
+            Some(match attachment_target.as_ref() {
+                Some(target) => self.deliver_attachments(target, delivery, true).await,
+                None => Err(anyhow::anyhow!("拒绝向未启用或无有效私聊锚点的飞书消息投递附件")),
             })
-            .await;
+        };
+        // 不丢弃 Engine future：停止与压缩异常也要完成其落盘和队列清理。
+        let (run_result, attachment_result) = tokio::join!(run, deliver);
 
-        // run_with_input 按值持有闭包，返回时把它连同 tx 一起 drop，
-        // pump 那边的 recv() 于是返回 None 自然收尾 —— 不需要额外的停止信号
+        // 引擎返回后事件发送端 drop，pump 自然收尾；附件结果只在这里汇总一次。
         let stream::PumpResult {
             card,
             mut renderer,
             sent_any,
-            delivery,
+            text,
+            ..
         } = pump.await.context("卡片推送任务异常退出")?;
-        let delivery = delivery.filter(|delivery| !delivery.attachments.is_empty());
-        let empty_output = !sent_any && renderer.is_empty() && delivery.is_none();
+        let empty_output = !text.produced && renderer.is_empty() && attachment_result.is_none();
         if let Err(e) = &run_result {
             log::error!(target: "feishu", "ReAct 执行失败 channel={channel}: {e:#}");
             renderer.push_error(&format!("处理出错：{e}"));
         }
 
-        // 过程卡片先收尾，附件平台请求随后进行，不让卡片一直显示加载中。
         if let Err(e) = card.finish(&renderer.render()).await {
             log::warn!(target: "feishu", "过程卡片收尾失败: {e:#}");
         }
-        if let Some(delivery) = delivery {
-            let Some(target) = attachment_target else {
-                bail!("拒绝向未启用或无有效私聊锚点的飞书消息投递附件");
-            };
-            let completed = matches!(&run_result, Ok(RunOutcome::Completed));
-            self.deliver_attachments(&target, delivery, completed)
-                .await?;
+        if let Some(result) = attachment_result {
+            result?;
         }
 
         if let Err(e) = &run_result {
@@ -495,7 +534,14 @@ impl MessageHandler {
                 .send_text(&msg.chat_id, "（这次没有产出内容）")
                 .await?;
         }
-        run_result.map(|_| ())
+        run_result?;
+        if text.unknown > 0 {
+            return Err(delivery::Unconfirmed.into());
+        }
+        if text.rejected > 0 || text.not_attempted > 0 {
+            bail!("正文交付：已确认 {} 条，被拒绝 {} 条，未提交 {} 条", text.confirmed, text.rejected, text.not_attempted);
+        }
+        Ok(())
     }
 
     async fn deliver_attachments(
@@ -547,6 +593,9 @@ impl MessageHandler {
         let receipt = self.api.send_text(chat_id, &status).await?;
         if !valid_message_id(&receipt) {
             bail!("未收到飞书附件投递提示的发送回执；{status}");
+        }
+        if unknown > 0 {
+            return Err(anyhow::Error::new(delivery::Unconfirmed).context(status));
         }
         bail!("{status}");
     }

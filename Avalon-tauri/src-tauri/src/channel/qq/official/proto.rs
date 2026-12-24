@@ -56,7 +56,8 @@ impl Target {
 /// 网关下发的业务事件，d 是事件体原文
 #[derive(Debug, Clone)]
 pub struct GatewayEvent {
-    /// 事件 id，用于去重
+    /// 保留网关外层事件标识；业务去重使用真实消息 ID，重投可能更换此字段。
+    #[allow(dead_code)] // 保留协议字段及测试构造兼容性，不能据此判定业务消息是否重复。
     pub id: Option<String>,
     /// 事件类型，如 GROUP_AT_MESSAGE_CREATE
     pub t: String,

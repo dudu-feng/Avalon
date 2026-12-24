@@ -1,12 +1,18 @@
-mod recovery;
 mod memory_review4;
 mod memory_review4_b;
 mod memory_review4_e;
 mod memory_review4_f;
+mod recovery;
 mod review6_b;
 mod review6_d;
 mod review6_f;
 mod review6_f_admission;
+mod review7_b;
+mod review7_b_network;
+mod review7_c;
+mod review7_d;
+mod review7_e;
+mod review7_f;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -50,6 +56,9 @@ impl Fixture {
         cfg.paths.data_root = root.clone();
         cfg.paths.file_root = root.join("files");
         cfg.config_path = root.join("Avalon-config.toml");
+        // 入站领取以稳定机器人账号隔离，测试也提供合成应用身份。
+        cfg.feishu.app_id = "fixture-feishu".into();
+        cfg.qq.official.app_id = "fixture-qq".into();
         cfg.tool_execution.parallel_enabled = true;
         cfg.tool_execution.max_parallel = 2;
         cfg.models[0].url = format!("http://{}", provider.local_addr().unwrap());
@@ -389,7 +398,9 @@ async fn failed_delivery(case: DeliveryFailureCase) {
         };
         let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(next, service)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         outcome.unwrap();
         let messages = request["messages"].to_string();
         assert!(messages.contains("附件保存失败"));

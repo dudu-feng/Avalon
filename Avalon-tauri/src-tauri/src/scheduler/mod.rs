@@ -75,12 +75,29 @@ impl TaskNotifyChannel {
             )),
         }
     }
+}
 
+/// 通知回执与任务本身的执行结果分别保存；旧记录缺字段不推断已送达。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyStatus {
+    NotRequested,
+    Confirmed,
+    EventEmitted,
+    Failed,
+    NotAttempted,
+    Cancelled,
+    Unconfirmed,
 }
 
 /// 每次执行的轻量元数据（完整消息走 session，这里只留索引，驱动卡片摘要 + 未读角标）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskRunMeta {
+    /// 新登记使用稳定身份；旧记录缺字段仍可查看并由确认入口重跑。
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub notify_version: u64,
     pub triggered_at: String,
     pub status: RunStatus,
     #[serde(default)]
@@ -88,13 +105,25 @@ pub struct TaskRunMeta {
     /// 结果通知发送失败的原因（不影响任务本身的状态）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_status: Option<NotifyStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_channel: Option<TaskNotifyChannel>,
+    /// 本次通知解析后的实际目标；任务后来改目标也保留原记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_destination: Option<String>,
 }
 
 /// 定时任务定义
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledTask {
     /// 任务 id（task_ 前缀；不再作为会话 channel，仅标识任务）
     pub id: String,
+    /// 删除保留审计与运行占位，列表和自动调度均隐藏。
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub notify_version: u64,
     pub source: TaskSource,
     /// 任务名称（卡片标题，简短）
     pub name: String,
@@ -138,7 +167,9 @@ pub fn parse_schedule(schedule_type: &str, schedule_value: &str) -> Result<Sched
         }
         "daily" => {
             parse_time(v).ok_or_else(|| anyhow!("daily 时间格式应为 HH:MM"))?;
-            Ok(ScheduleType::Daily { time: v.to_string() })
+            Ok(ScheduleType::Daily {
+                time: v.to_string(),
+            })
         }
         "weekly" => {
             let (w, t) = v
@@ -163,9 +194,55 @@ pub fn parse_schedule(schedule_type: &str, schedule_value: &str) -> Result<Sched
     }
 }
 
+/// 按计划含义比较，格式变化不会重新开放一次性任务。
+fn same_schedule(a: &ScheduleType, b: &ScheduleType) -> Result<bool> {
+    Ok(match (a, b) {
+        (ScheduleType::Once { at: a }, ScheduleType::Once { at: b }) => {
+            parse_datetime(a).ok_or_else(|| anyhow!("原计划时间无法解释，请先核对原件"))?
+                == parse_datetime(b).ok_or_else(|| anyhow!("新计划时间无法解释"))?
+        }
+        (ScheduleType::Daily { time: a }, ScheduleType::Daily { time: b }) => {
+            parse_time(a).ok_or_else(|| anyhow!("原计划时间无法解释"))?
+                == parse_time(b).ok_or_else(|| anyhow!("新计划时间无法解释"))?
+        }
+        (
+            ScheduleType::Weekly {
+                weekday: wa,
+                time: a,
+            },
+            ScheduleType::Weekly {
+                weekday: wb,
+                time: b,
+            },
+        ) => {
+            let a = parse_time(a).ok_or_else(|| anyhow!("原计划时间无法解释"))?;
+            let b = parse_time(b).ok_or_else(|| anyhow!("新计划时间无法解释"))?;
+            wa == wb && a == b
+        }
+        _ => {
+            // 旧计划即使跨类型改期，也必须能被原解析器解释。
+            match a {
+                ScheduleType::Once { at } => {
+                    parse_datetime(at).ok_or_else(|| anyhow!("原计划时间无法解释"))?;
+                }
+                ScheduleType::Daily { time } | ScheduleType::Weekly { time, .. } => {
+                    parse_time(time).ok_or_else(|| anyhow!("原计划时间无法解释"))?;
+                }
+            }
+            false
+        }
+    })
+}
+
 /// 判断任务此刻是否到期（启用 + 已到触发时刻 + 本周期尚未执行）
 pub fn is_due(task: &ScheduledTask, now: DateTime<Local>) -> bool {
-    if !task.enabled || task.runs.last().is_some_and(|run| run.status == RunStatus::Running) {
+    if task.deleted
+        || !task.enabled
+        || task
+            .runs
+            .last()
+            .is_some_and(|run| run.status == RunStatus::Running)
+    {
         return false;
     }
     let today = now.format("%Y-%m-%d").to_string();

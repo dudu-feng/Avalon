@@ -90,27 +90,42 @@ pub(super) async fn send_to(
     }
     let total = usize::from(message.text.is_some()) + message.attachments.len();
     super::check_current_owner(ctx, contacts)?;
+    let mut claim = message.claim(
+        ctx,
+        "qq",
+        target.chat_type.as_str(),
+        &target.chat_id,
+        quote.as_deref(),
+    )?;
+    let file_offset = usize::from(message.text.is_some());
     let mut receipt = Receipt::default();
     if let Some(text) = message.text {
-        if !receipt.record_text(handle.send_to(&target, &text, quote.as_deref()).await) {
+        claim.start(0);
+        let result = handle.send_to(&target, &text, quote.as_deref()).await;
+        claim.record(0, channel_send::text_outcome(&result));
+        if !receipt.record_text(result) {
             return receipt.finish("QQ", total);
         }
     }
-    for (file, bytes) in message.attachments {
+    for (index, (file, bytes)) in message.attachments.into_iter().enumerate() {
         if let Err(error) = super::check_current_owner(ctx, contacts) {
             receipt.details.push(error);
             break;
         }
+        let index = file_offset + index;
+        claim.start(index);
         match handle
             .send_attachment(&target, &file, bytes, quote.as_deref())
             .await
         {
             Ok(outcome) => {
+                claim.record(index, outcome);
                 if !receipt.record(&file.name, outcome) {
                     break;
                 }
             }
             Err(e) => {
+                claim.record(index, Outcome::Failed);
                 receipt.record(&file.name, Outcome::Failed);
                 receipt.details.push(e.to_string());
                 break;

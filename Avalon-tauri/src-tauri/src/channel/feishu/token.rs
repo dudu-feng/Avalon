@@ -76,7 +76,10 @@ impl TokenProvider {
     }
 
     async fn fetch(&self) -> Result<(String, Duration)> {
-        let url = format!("{}/open-apis/auth/v3/tenant_access_token/internal", self.base_url);
+        let url = format!(
+            "{}/open-apis/auth/v3/tenant_access_token/internal",
+            self.base_url
+        );
         let resp = self
             .http
             .post(&url)
@@ -110,7 +113,11 @@ impl TokenProvider {
         }
 
         // expire 理论上恒为 7200，兜底防止返回 0 导致每次都重取
-        let ttl = Duration::from_secs(if parsed.expire == 0 { 7200 } else { parsed.expire });
+        let ttl = Duration::from_secs(if parsed.expire == 0 {
+            7200
+        } else {
+            parsed.expire
+        });
         Ok((parsed.tenant_access_token, ttl))
     }
 }

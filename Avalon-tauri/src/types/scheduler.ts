@@ -19,6 +19,9 @@ export type RunStatus = 'running' | 'succeeded' | 'failed' | 'interrupted' | 'st
 /** 结果通知渠道（none = 只写入主会话，不主动发送） */
 export type TaskNotifyChannel = 'none' | 'desktop' | 'feishu' | 'qq';
 
+export type NotifyStatus = 'not_requested' | 'confirmed' | 'event_emitted' | 'failed'
+  | 'not_attempted' | 'cancelled' | 'unconfirmed';
+
 /** 每次执行的轻量元数据（完整对话在统一主会话时间线里） */
 export interface TaskRunMeta {
   triggered_at: string;
@@ -26,6 +29,8 @@ export interface TaskRunMeta {
   read: boolean;
   /** 通知投递失败原因（不影响任务本身的成功状态） */
   notify_error?: string;
+  /** 旧记录缺失时保留未知，不推断已送达。 */
+  notify_status?: NotifyStatus;
 }
 
 /** 定时任务定义 */

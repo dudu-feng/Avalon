@@ -399,6 +399,7 @@ pub fn run() {
             commands::scheduler::mark_task_read,
             commands::scheduler::get_unread_task_count,
             commands::scheduler::retry_interrupted_task,
+            commands::scheduler::reload_scheduled_tasks,
             commands::channel::feishu_start,
             commands::channel::feishu_stop,
             commands::channel::feishu_status,

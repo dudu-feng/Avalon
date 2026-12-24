@@ -127,10 +127,13 @@ impl Fragments {
     fn push(&mut self, msg_id: &str, sum: usize, seq: usize, data: Vec<u8>) -> Option<Vec<u8>> {
         self.evict_expired();
 
-        let bucket = self.buckets.entry(msg_id.to_string()).or_insert_with(|| Bucket {
-            parts: vec![None; sum],
-            created: Instant::now(),
-        });
+        let bucket = self
+            .buckets
+            .entry(msg_id.to_string())
+            .or_insert_with(|| Bucket {
+                parts: vec![None; sum],
+                created: Instant::now(),
+            });
 
         // 服务端给的 seq 越界时直接丢弃这一片，避免 panic
         if seq >= bucket.parts.len() {

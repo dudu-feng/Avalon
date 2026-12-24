@@ -34,6 +34,16 @@ pub(crate) enum AttachmentError {
     Unknown,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("QQ 正文发送未发起")]
+pub(crate) struct NotAttempted;
+#[derive(Debug, thiserror::Error)]
+#[error("QQ 拒绝正文（HTTP {status}，业务码 {code}）")]
+pub(crate) struct Rejected {
+    status: StatusCode,
+    code: i64,
+}
+
 /// QQ 的 token 失效错误码。不同版本用不同数字，宁多勿漏
 fn is_token_error(status: reqwest::StatusCode, code: i64) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED || matches!(code, 11244 | 11245)
@@ -65,6 +75,7 @@ pub struct QqApi {
     single_attempt: Option<reqwest::Client>,
     base_url: String,
     token: Arc<TokenProvider>,
+    authorization: crate::channel::common::lifecycle::Authorization,
 }
 
 impl QqApi {
@@ -81,7 +92,26 @@ impl QqApi {
             single_attempt,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            authorization: Default::default(),
         }
+    }
+
+    pub(crate) fn with_instance(
+        mut self,
+        instance: crate::channel::common::lifecycle::ChannelInstance,
+    ) -> Self {
+        self.authorization = self.authorization.with_instance(instance);
+        self
+    }
+    pub(crate) fn with_execution_authorization(
+        mut self,
+        auth: crate::channel::common::lifecycle::ExecutionAuthorization,
+    ) -> Self {
+        self.authorization = self.authorization.with_execution(auth);
+        self
+    }
+    pub(crate) fn check_authorization(&self) -> Result<()> {
+        self.authorization.check()
     }
 
     /// 取当前 access_token。WebSocket Identify/Resume 需要明文 token
@@ -144,10 +174,11 @@ impl QqApi {
         match response.and_then(|data| receipt_id(&data).map(str::to_owned)) {
             Ok(id) => Ok(id),
             Err(PostError::Unconfirmed) => Err(crate::channel::delivery::Unconfirmed.into()),
-            Err(PostError::NotAttempted) => bail!("QQ 正文发送未发起"),
-            Err(PostError::Rejected { status, code }) => {
-                bail!("QQ 拒绝正文（HTTP {status}，业务码 {code}）")
+            Err(PostError::NotAttempted) => {
+                self.check_authorization()?;
+                Err(NotAttempted.into())
             }
+            Err(PostError::Rejected { status, code }) => Err(Rejected { status, code }.into()),
         }
     }
 
@@ -314,10 +345,14 @@ impl QqApi {
             .single_attempt
             .as_ref()
             .ok_or(PostError::NotAttempted)?;
+        self.check_authorization()
+            .map_err(|_| PostError::NotAttempted)?;
         let remaining = time_left(deadline)?;
         let token = tokio::time::timeout(remaining, self.token.get())
             .await
             .map_err(|_| PostError::NotAttempted)?
+            .map_err(|_| PostError::NotAttempted)?;
+        self.check_authorization()
             .map_err(|_| PostError::NotAttempted)?;
         let response = http
             .post(format!("{}{path}", self.base_url))
@@ -362,6 +397,7 @@ impl QqApi {
             bail!("QQ 图片域名不在白名单内: {host}");
         }
 
+        self.check_authorization()?;
         let resp = self
             .single_attempt
             .as_ref()
@@ -408,7 +444,9 @@ impl QqApi {
 
         // 最多两轮：第一轮失败若是 token 问题，刷新后再来一次
         for attempt in 0..2 {
+            self.check_authorization()?;
             let token = self.token.get().await?;
+            self.check_authorization()?;
             let mut req = self
                 .http
                 .request(method.clone(), &url)

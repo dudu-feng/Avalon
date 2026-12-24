@@ -34,6 +34,10 @@ export async function listScheduledTasks(): Promise<ScheduledTask[]> {
   return invoke<ScheduledTask[]>('list_scheduled_tasks');
 }
 
+export async function reloadScheduledTasks(): Promise<void> {
+  await invoke('reload_scheduled_tasks');
+}
+
 /** 删除定时任务 */
 export async function deleteScheduledTask(taskId: string): Promise<void> {
   await invoke('delete_scheduled_task', { taskId });

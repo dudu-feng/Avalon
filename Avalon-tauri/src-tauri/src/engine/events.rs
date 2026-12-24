@@ -33,7 +33,11 @@ pub enum EngineEvent {
     /// 正文增量（前端逐字渲染）
     MessageDelta { delta: String },
     /// 工具调用（发起，携带 id + 参数供前端展示）
-    ToolCall { id: String, tool_name: String, arguments: Value },
+    ToolCall {
+        id: String,
+        tool_name: String,
+        arguments: Value,
+    },
     /// 工具执行结果（精简摘要）
     ToolResult {
         id: String,
@@ -60,24 +64,41 @@ pub enum EngineEvent {
     /// 开始压缩上下文（前端据此展示「正在压缩」提示气泡）
     CompressStart,
     /// 压缩结束（success 指示结果；失败时 error 给原因，前端展示失败态）
-    CompressDone { success: bool, error: Option<String>, outcome: CompressOutcome },
+    CompressDone {
+        success: bool,
+        error: Option<String>,
+        outcome: CompressOutcome,
+    },
     /// 非致命异常（致命错误走 Result 由 command 层转错误）
     Error { code: i32, message: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CompressOutcome { Completed, Skipped, Failed, Stopped }
+pub enum CompressOutcome {
+    Completed,
+    Skipped,
+    Failed,
+    Stopped,
+}
 
 impl EngineEvent {
     pub(crate) fn compression_done(result: Option<&anyhow::Result<bool>>) -> Self {
-        let (success,error,outcome) = match result {
-            Some(Ok(true)) => (true,None,CompressOutcome::Completed),
-            Some(Ok(false)) => (false,None,CompressOutcome::Skipped),
-            Some(Err(error)) => (false,Some(crate::session::public_compress_error(error)),CompressOutcome::Failed),
-            None => (false,None,CompressOutcome::Stopped),
+        let (success, error, outcome) = match result {
+            Some(Ok(true)) => (true, None, CompressOutcome::Completed),
+            Some(Ok(false)) => (false, None, CompressOutcome::Skipped),
+            Some(Err(error)) => (
+                false,
+                Some(crate::session::public_compress_error(error)),
+                CompressOutcome::Failed,
+            ),
+            None => (false, None, CompressOutcome::Stopped),
         };
-        Self::CompressDone {success,error,outcome}
+        Self::CompressDone {
+            success,
+            error,
+            outcome,
+        }
     }
 }
 

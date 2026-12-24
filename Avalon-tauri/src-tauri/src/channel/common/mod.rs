@@ -6,12 +6,14 @@
 // 刻意不抽「完整 ChannelAdapter trait」：连接、事件格式、发送 API 在两个渠道之间
 // 差异远大于共性，过早抽象只会逼着两边互相迁就。等第三个渠道再评估。
 
+#[cfg(test)]
 pub mod dedup;
+pub(crate) mod inbound;
 pub mod key;
+pub(crate) mod lifecycle;
 pub mod pending;
 pub mod slot;
 
-pub use dedup::Dedup;
 pub use key::sanitize_channel;
 pub use pending::PendingImages;
 pub use slot::{ChannelSlot, SlotRegistry, MAX_WAITING};

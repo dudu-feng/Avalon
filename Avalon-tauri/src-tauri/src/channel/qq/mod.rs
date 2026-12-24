@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::channel::common::lifecycle::ChannelInstance;
 use crate::channel::contact::ContactStore;
 use crate::channel::{ChannelStatus, QqHandle, StatusCell};
 use crate::config::QqConfig;
@@ -22,14 +23,16 @@ use crate::engine::Engine;
 use official::{MessageHandler, QqApi, TokenProvider};
 
 /// 渠道主入口：一直运行到被要求停止或遇到致命错误
-pub async fn run(
+pub(crate) async fn run(
     config: QqConfig,
     engine: Arc<Engine>,
     stop: Arc<AtomicBool>,
     status: Arc<StatusCell>,
     contacts: Arc<ContactStore>,
     handle: Arc<QqHandle>,
+    instance: ChannelInstance,
 ) {
+    let _instance_guard = instance.guard();
     if !config.is_ready() {
         log::warn!(target: "qq", "QQ 渠道未启用或凭证不全，拒绝启动");
         status.set(ChannelStatus::Disabled);
@@ -53,23 +56,25 @@ pub async fn run(
         &config.official.app_id,
         &config.official.app_secret,
     ));
-    let api = QqApi::new(http, config.official.api_base(), token);
+    let api = QqApi::new(http, config.official.api_base(), token).with_instance(instance.clone());
 
     // 工具层从这里开始能主动发消息；run 退出（正常停止、致命错误、task.abort）
     // 时 guard 析构并清空槽位，不会留下一个看起来在线的 api
-    handle.set(api.clone());
-    let _guard = crate::channel::handle::QqHandleGuard(handle);
+    handle.set_owned(api.clone(), instance.clone());
+    let _guard = crate::channel::handle::QqHandleGuard::owned(handle, &instance);
 
-    let handler = Arc::new(MessageHandler::new(
-        engine,
-        api.clone(),
-        config.clone(),
-        contacts,
-    ));
+    let handler = Arc::new(
+        MessageHandler::new(engine, api.clone(), config.clone(), contacts)
+            .with_instance(instance.clone()),
+    );
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let consumer_instance = instance.clone();
     let consumer = tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
+            if !consumer_instance.is_current() {
+                break;
+            }
             let handler = handler.clone();
             // 每条事件独立跑，不同会话可并发；同一会话的串行由 SlotRegistry 保证
             tauri::async_runtime::spawn(async move {
@@ -86,5 +91,6 @@ pub async fn run(
     );
     gateway.run(tx).await;
 
+    instance.cancel();
     consumer.abort();
 }

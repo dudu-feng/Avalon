@@ -23,6 +23,7 @@ use crate::channel::contact::ContactStore;
 use crate::config::{FeishuConfig, QqConfig};
 use crate::engine::Engine;
 use crate::heart::{EventLevel, Heart, HeartEventKind};
+use common::lifecycle::ChannelInstance;
 
 pub use feishu::api::Target;
 pub use handle::{FeishuHandle, QqHandle};
@@ -77,7 +78,8 @@ impl ChannelStatus {
 /// 收敛到 `set()`：内容变化时才发布 Heart 事件，避免重连循环刷屏。
 pub struct StatusCell {
     kind: ChannelKind,
-    status: Mutex<ChannelStatus>,
+    status: Arc<Mutex<ChannelStatus>>,
+    instance: Option<ChannelInstance>,
     heart: Option<Arc<Heart>>,
 }
 
@@ -85,9 +87,19 @@ impl StatusCell {
     pub fn new(kind: ChannelKind, heart: Option<Arc<Heart>>) -> Self {
         Self {
             kind,
-            status: Mutex::new(ChannelStatus::Disabled),
+            status: Arc::new(Mutex::new(ChannelStatus::Disabled)),
+            instance: None,
             heart,
         }
+    }
+
+    fn for_instance(&self, instance: ChannelInstance) -> Arc<Self> {
+        Arc::new(Self {
+            kind: self.kind,
+            status: self.status.clone(),
+            instance: Some(instance),
+            heart: self.heart.clone(),
+        })
     }
 
     pub fn get(&self) -> ChannelStatus {
@@ -100,6 +112,13 @@ impl StatusCell {
     pub fn set(&self, next: ChannelStatus) {
         let changed = {
             let mut current = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if self
+                .instance
+                .as_ref()
+                .is_some_and(|instance| !instance.is_current())
+            {
+                return;
+            }
             if *current == next {
                 false
             } else {
@@ -137,11 +156,13 @@ impl StatusCell {
 /// 正在运行的渠道句柄
 struct Running {
     stop: Arc<AtomicBool>,
+    instance: ChannelInstance,
     task: tauri::async_runtime::JoinHandle<()>,
 }
 
 /// 单个渠道的可变状态
 struct ChannelState {
+    transition: Mutex<()>,
     running: Mutex<Option<Running>>,
     status: Arc<StatusCell>,
 }
@@ -149,6 +170,7 @@ struct ChannelState {
 impl ChannelState {
     fn new(kind: ChannelKind, heart: Arc<Heart>) -> Self {
         Self {
+            transition: Mutex::new(()),
             running: Mutex::new(None),
             status: Arc::new(StatusCell::new(kind, Some(heart))),
         }
@@ -226,14 +248,21 @@ impl ChannelManager {
     pub fn start_feishu(&self, config: FeishuConfig, engine: Arc<Engine>) -> Result<(), String> {
         // 先停旧连接再判断配置：配置被禁用 / 清空凭证时，旧长连接也必须立即断开，
         // 否则状态显示“未启用”但 WebSocket 仍在收消息并回复，用户无法从界面停掉。
-        self.stop(ChannelKind::Feishu);
+        let _transition = self
+            .feishu
+            .transition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(ChannelKind::Feishu);
         if !config.is_ready() {
             self.feishu.set_status(ChannelStatus::Disabled);
             return Err("飞书渠道未启用或 app_id / app_secret 未填写".to_string());
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let status = self.feishu.status_cell();
+        let instance = ChannelInstance::new();
+        let task_instance = instance.clone();
+        let status = self.feishu.status_cell().for_instance(instance.clone());
         self.feishu.set_status(ChannelStatus::Connecting);
 
         let http = self.http.clone();
@@ -241,21 +270,36 @@ impl ChannelManager {
         let handle = self.handle.clone();
         let contacts = self.contacts.clone();
         let task = tauri::async_runtime::spawn(async move {
-            feishu::run(http, config, engine, task_stop, status, handle, contacts).await;
+            feishu::run(
+                http,
+                config,
+                engine,
+                task_stop,
+                status,
+                handle,
+                contacts,
+                task_instance,
+            )
+            .await;
         });
 
         *self
             .feishu
             .running
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Running { stop, task });
+            .unwrap_or_else(|e| e.into_inner()) = Some(Running {
+            stop,
+            instance,
+            task,
+        });
         Ok(())
     }
 
     /// 启动 QQ 渠道。同样先停旧的再起新的
     pub fn start_qq(&self, config: QqConfig, engine: Arc<Engine>) -> Result<(), String> {
         // 同飞书：配置不再可用时，旧连接必须先断开
-        self.stop(ChannelKind::Qq);
+        let _transition = self.qq.transition.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(ChannelKind::Qq);
         if !config.is_ready() {
             self.qq.set_status(ChannelStatus::Disabled);
             if config.enabled && config.backend == crate::config::QqBackend::Onebot {
@@ -265,22 +309,46 @@ impl ChannelManager {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let status = self.qq.status_cell();
+        let instance = ChannelInstance::new();
+        let task_instance = instance.clone();
+        let status = self.qq.status_cell().for_instance(instance.clone());
         self.qq.set_status(ChannelStatus::Connecting);
 
         let task_stop = stop.clone();
         let contacts = self.contacts.clone();
         let qq_handle = self.qq_handle.clone();
         let task = tauri::async_runtime::spawn(async move {
-            qq::run(config, engine, task_stop, status, contacts, qq_handle).await;
+            qq::run(
+                config,
+                engine,
+                task_stop,
+                status,
+                contacts,
+                qq_handle,
+                task_instance,
+            )
+            .await;
         });
 
-        *self.qq.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running { stop, task });
+        *self.qq.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running {
+            stop,
+            instance,
+            task,
+        });
         Ok(())
     }
 
     /// 停止指定渠道。先置标志让循环自己收尾，再 abort 兜住卡在 await 上的情况
     pub fn stop(&self, kind: ChannelKind) {
+        let _transition = self
+            .state(kind)
+            .transition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.stop_locked(kind);
+    }
+
+    fn stop_locked(&self, kind: ChannelKind) {
         let state = self.state(kind);
         let Some(running) = state
             .running
@@ -290,6 +358,7 @@ impl ChannelManager {
         else {
             return;
         };
+        running.instance.cancel();
         running.stop.store(true, Ordering::Relaxed);
         running.task.abort();
 
@@ -306,5 +375,31 @@ impl ChannelManager {
     pub fn stop_all(&self) {
         self.stop(ChannelKind::Feishu);
         self.stop(ChannelKind::Qq);
+    }
+}
+
+#[cfg(test)]
+mod review7_c {
+    use super::*;
+
+    #[test]
+    fn old_status_views_cannot_overwrite_new_instance() {
+        for kind in [ChannelKind::Feishu, ChannelKind::Qq] {
+            let status = StatusCell::new(kind, None);
+            let old = ChannelInstance::new();
+            let old_view = status.for_instance(old.clone());
+            old_view.set(ChannelStatus::Running);
+            old.cancel();
+            let next = ChannelInstance::new();
+            let current = status.for_instance(next);
+            current.set(ChannelStatus::Connecting);
+            old_view.set(ChannelStatus::Error {
+                message: "old error".into(),
+            });
+            assert_eq!(status.get(), ChannelStatus::Connecting);
+            current.set(ChannelStatus::Running);
+            old_view.set(ChannelStatus::Stopped);
+            assert_eq!(status.get(), ChannelStatus::Running);
+        }
     }
 }

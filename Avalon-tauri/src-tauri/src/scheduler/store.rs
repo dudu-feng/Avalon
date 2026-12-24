@@ -1,91 +1,208 @@
-// TaskStore：定时任务的持久化存储（内存累计 + 原子写，对齐 UsageStore 模式）
-//
-// 被三方共享：Scheduler（读到期任务）、ToolSet（agent 经 tool 增删查）、commands（用户 UI 增删查）。
-// 护栏集中在 create：prompt 长度 + agent 数量上限（source=Agent 时）。
-
-use std::path::PathBuf;
-use std::sync::Mutex;
-
-use anyhow::{anyhow, Context, Result};
-
+// 定时任务存储：校验候选快照，持久化成功后才发布内存。
 use super::{RunStatus, ScheduleType, ScheduledTask, TaskNotifyChannel, TaskRunMeta, TaskSource};
-
-/// agent 创建的任务数量上限（护栏）
+use anyhow::{anyhow, bail, Context, Result};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 pub const AGENT_TASK_LIMIT: usize = 10;
-/// 任务内容最大长度（字符）
 pub const PROMPT_MAX_CHARS: usize = 500;
-/// 任务名称最大长度（字符）
 pub const NAME_MAX_CHARS: usize = 50;
-
-/// 通知目标去空白；空字符串视为未指定（走主人默认）
 fn normalize_target(target: Option<&str>) -> Option<String> {
     target
         .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
-
-/// 校验 name/prompt 非空与长度，返回 trim 后的 (name, prompt)
 fn validate_name_prompt(name: &str, prompt: &str) -> Result<(String, String)> {
-    let name = name.trim();
+    let (name, prompt) = (name.trim(), prompt.trim());
     if name.is_empty() {
-        return Err(anyhow!("任务名称不能为空"));
+        bail!("任务名称不能为空");
     }
     if name.chars().count() > NAME_MAX_CHARS {
-        return Err(anyhow!("任务名称过长（上限 {} 字符）", NAME_MAX_CHARS));
+        bail!("任务名称过长（上限 {NAME_MAX_CHARS} 字符）");
     }
-    let prompt = prompt.trim();
     if prompt.is_empty() {
-        return Err(anyhow!("任务内容不能为空"));
+        bail!("任务内容不能为空");
     }
     if prompt.chars().count() > PROMPT_MAX_CHARS {
-        return Err(anyhow!("任务内容过长（上限 {} 字符）", PROMPT_MAX_CHARS));
+        bail!("任务内容过长（上限 {PROMPT_MAX_CHARS} 字符）");
     }
-    Ok((name.to_string(), prompt.to_string()))
+    Ok((name.into(), prompt.into()))
 }
-
+struct State {
+    tasks: Vec<ScheduledTask>,
+    bytes: Option<Vec<u8>>,
+    recovery: Option<String>,
+}
 pub struct TaskStore {
     path: PathBuf,
-    inner: Mutex<Vec<ScheduledTask>>,
+    inner: Mutex<State>,
+    #[cfg(test)]
+    failure: std::sync::atomic::AtomicU8,
 }
-
+fn validate(tasks: &[ScheduledTask]) -> Result<()> {
+    let mut ids = HashSet::new();
+    for t in tasks {
+        if t.id.trim().is_empty() || !ids.insert(&t.id) {
+            bail!("任务 ID 缺失或重复，请保留原件并修复冲突");
+        }
+    }
+    Ok(())
+}
+fn disk_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("读取任务文件失败"),
+    }
+}
+fn has_pending(path: &Path) -> Result<bool> {
+    if fs::symlink_metadata(path.with_extension("json.tmp")).is_ok() {
+        return Ok(true);
+    }
+    let Some(parent) = path.parent().filter(|p| p.exists()) else {
+        return Ok(false);
+    };
+    let prefix = format!(
+        "{}.tmp-",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    for e in fs::read_dir(parent)? {
+        if e?.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+fn load(path: &Path, allow_missing: bool) -> Result<State> {
+    if has_pending(path)? {
+        bail!("发现未确认的任务临时文件，请先保全并人工核对");
+    }
+    let bytes = disk_bytes(path)?;
+    let tasks = match &bytes {
+        Some(bytes) => serde_json::from_slice(bytes).context("任务文件格式异常")?,
+        None if allow_missing => Vec::new(),
+        None => bail!("原任务文件缺失，不能将恢复操作视为首次初始化"),
+    };
+    validate(&tasks)?;
+    Ok(State {
+        tasks,
+        bytes,
+        recovery: None,
+    })
+}
+fn unique_id(tasks: &[ScheduledTask], mut next: impl FnMut() -> String) -> String {
+    loop {
+        let id = next();
+        if !tasks.iter().any(|t| t.id == id) {
+            return id;
+        }
+    }
+}
 impl TaskStore {
-    /// 构造：读一次文件进内存；文件不存在/损坏 → 空列表静默降级（不影响启动）
     pub fn new(path: PathBuf) -> Self {
-        let tasks = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<ScheduledTask>>(&s).ok())
-            .unwrap_or_default();
+        let state = load(&path, true).unwrap_or_else(|e| State {
+            tasks: Vec::new(),
+            bytes: None,
+            recovery: Some(format!("定时任务待恢复：{e:#}")),
+        });
         Self {
             path,
-            inner: Mutex::new(tasks),
+            inner: Mutex::new(state),
+            #[cfg(test)]
+            failure: std::sync::atomic::AtomicU8::new(0),
         }
     }
-
-    pub fn recover_interrupted(&self) -> Result<()> {
-        let mut tasks = self.inner.lock().unwrap();
-        let mut changed = false;
-        for run in tasks.iter_mut().flat_map(|task| &mut task.runs) {
-            if run.status == RunStatus::Running {
-                run.status = RunStatus::Interrupted;
-                run.read = false;
-                changed = true;
+    /// 用户修复原文件后显式重读，不自动挑选备份或清理临时材料。
+    pub fn reload(&self) -> Result<()> {
+        let mut current = self.inner.lock().unwrap();
+        if current
+            .tasks
+            .iter()
+            .any(|task| task.runs.iter().any(|run| run.status == RunStatus::Running))
+        {
+            bail!("仍有执行中或尚未确认结束的任务，请等本轮结束后重新加载；若执行已中断，请重启应用恢复记录");
+        }
+        match load(&self.path, false) {
+            Ok(next) => {
+                *current = next;
+                Ok(())
+            }
+            Err(e) => {
+                current.recovery = Some(format!("定时任务待恢复：{e:#}"));
+                Err(e)
             }
         }
-        if changed {
-            self.write_locked(&tasks)?;
-        }
-        Ok(())
     }
-
-    /// 全部任务（创建时间倒序，最新在前）
-    pub fn list(&self) -> Vec<ScheduledTask> {
-        let mut tasks = self.inner.lock().unwrap().clone();
+    pub fn checked_list(&self) -> Result<Vec<ScheduledTask>> {
+        let current = self.inner.lock().unwrap();
+        Self::ready(&current)?;
+        Ok(Self::sorted(&current.tasks))
+    }
+    fn sorted(tasks: &[ScheduledTask]) -> Vec<ScheduledTask> {
+        let mut tasks: Vec<_> = tasks.iter().filter(|t| !t.deleted).cloned().collect();
         tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         tasks
     }
-
-    /// 创建任务（护栏：name/prompt 非空/长度、agent 数量上限）
+    pub fn list(&self) -> Vec<ScheduledTask> {
+        Self::sorted(&self.inner.lock().unwrap().tasks)
+    }
+    fn ready(current: &State) -> Result<()> {
+        if let Some(reason) = &current.recovery {
+            bail!("{reason}");
+        }
+        Ok(())
+    }
+    fn transaction<T>(
+        &self,
+        change: impl FnOnce(&mut Vec<ScheduledTask>) -> Result<T>,
+    ) -> Result<T> {
+        let mut current = self.inner.lock().unwrap();
+        Self::ready(&current)?;
+        let mut candidate = current.tasks.clone();
+        let result = change(&mut candidate)?;
+        validate(&candidate)?;
+        if has_pending(&self.path)? {
+            bail!("发现未确认的任务临时文件，已保留原数据");
+        }
+        if disk_bytes(&self.path)? != current.bytes {
+            current.recovery = Some("定时任务待恢复：磁盘内容已变化，请保全原件后重新加载".into());
+            bail!("任务文件已变化，停止写入");
+        }
+        // 不变更的扫描、已读和恢复无需重写文件；仍先核对磁盘及未知临时件。
+        if candidate == current.tasks {
+            return Ok(result);
+        }
+        let bytes = serde_json::to_vec_pretty(&candidate)?;
+        if let Err(e) = self.write_locked(&bytes) {
+            // 替换后的同步失败不能继续使用旧内存，也不能盲目重试外部动作。
+            if disk_bytes(&self.path).ok().flatten().as_deref() == Some(bytes.as_slice()) {
+                current.tasks = candidate;
+                current.bytes = Some(bytes);
+                current.recovery =
+                    Some("定时任务待恢复：文件已替换但保存确认失败，请重新加载".into());
+            }
+            return Err(e);
+        }
+        current.tasks = candidate;
+        current.bytes = Some(bytes);
+        Ok(result)
+    }
+    pub fn recover_interrupted(&self) -> Result<()> {
+        self.transaction(|tasks| {
+            for run in tasks.iter_mut().flat_map(|t| &mut t.runs) {
+                if run.status == RunStatus::Running {
+                    run.status = RunStatus::Interrupted;
+                    run.read = false;
+                }
+            }
+            Ok(())
+        })
+    }
     pub fn create(
         &self,
         source: TaskSource,
@@ -97,64 +214,57 @@ impl TaskStore {
     ) -> Result<ScheduledTask> {
         let (name, prompt) = validate_name_prompt(name, prompt)?;
         let notify_target = normalize_target(notify_target);
-
-        let mut tasks = self.inner.lock().unwrap();
-        if source == TaskSource::Agent {
-            let count = tasks
-                .iter()
-                .filter(|t| t.source == TaskSource::Agent)
-                .count();
-            if count >= AGENT_TASK_LIMIT {
-                return Err(anyhow!(
-                    "智能体创建的任务已达上限（{}），请先删除部分",
-                    AGENT_TASK_LIMIT
-                ));
+        self.transaction(|tasks| {
+            if source == TaskSource::Agent
+                && tasks
+                    .iter()
+                    .filter(|t| !t.deleted && t.source == TaskSource::Agent)
+                    .count()
+                    >= AGENT_TASK_LIMIT
+            {
+                bail!("智能体创建的任务已达上限（{AGENT_TASK_LIMIT}），请先删除部分");
             }
-        }
-
-        let now = chrono::Local::now();
-        let task = ScheduledTask {
-            id: format!("task_{}", now.timestamp_millis()),
-            source,
-            name,
-            prompt,
-            schedule,
-            enabled: true,
-            created_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-            last_run_at: None,
-            runs: Vec::new(),
-            notify_channel,
-            notify_target,
-        };
-        tasks.push(task.clone());
-        self.write_locked(&tasks[..])?;
-        Ok(task)
+            let task = ScheduledTask {
+                id: unique_id(tasks, || format!("task_{:032x}", rand::random::<u128>())),
+                deleted: false,
+                notify_version: 0,
+                source,
+                name,
+                prompt,
+                schedule,
+                enabled: true,
+                created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                last_run_at: None,
+                runs: Vec::new(),
+                notify_channel,
+                notify_target,
+            };
+            tasks.push(task.clone());
+            Ok(task)
+        })
     }
-
-    /// 删除任务
     pub fn delete(&self, id: &str) -> Result<()> {
-        let mut tasks = self.inner.lock().unwrap();
-        let before = tasks.len();
-        tasks.retain(|t| t.id != id);
-        if tasks.len() == before {
-            return Err(anyhow!("任务 '{id}' 不存在"));
-        }
-        self.write_locked(&tasks[..])
+        self.transaction(|tasks| {
+            let t = Self::task_mut(tasks, id)?;
+            if t.deleted {
+                bail!("任务已删除");
+            }
+            t.deleted = true;
+            t.enabled = false;
+            Ok(())
+        })
     }
-
-    /// 停用 / 启用
     pub fn toggle(&self, id: &str, enabled: bool) -> Result<()> {
-        let mut tasks = self.inner.lock().unwrap();
-        let task = tasks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or_else(|| anyhow!("任务 '{id}' 不存在"))?;
-        task.enabled = enabled;
-        self.write_locked(&tasks[..])
+        self.transaction(|tasks| {
+            let task = Self::task_mut(tasks, id)?;
+            if task.deleted {
+                bail!("任务已删除");
+            }
+            task.enabled = enabled;
+            Ok(())
+        })
     }
-
-    /// 编辑任务定义（name/prompt/schedule）。id 不变，执行历史（runs）保留；
-    /// 仅当 schedule 变化时重置 last_run_at，让新调度立即生效（避免 once 改时间后永不触发）。
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         id: &str,
@@ -166,242 +276,277 @@ impl TaskStore {
     ) -> Result<ScheduledTask> {
         let (name, prompt) = validate_name_prompt(name, prompt)?;
         let notify_target = normalize_target(notify_target);
-
-        let mut tasks = self.inner.lock().unwrap();
-        let task = tasks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or_else(|| anyhow!("任务 '{id}' 不存在"))?;
-        if task.schedule != schedule {
-            task.last_run_at = None;
-        }
-        task.name = name;
-        task.prompt = prompt;
-        task.schedule = schedule;
-        task.notify_channel = notify_channel;
-        task.notify_target = notify_target;
-        let updated = task.clone();
-        self.write_locked(&tasks[..])?;
-        Ok(updated)
+        self.transaction(|tasks| {
+            let t = Self::task_mut(tasks, id)?;
+            if t.deleted {
+                bail!("任务已删除");
+            }
+            if !super::same_schedule(&t.schedule, &schedule)? {
+                t.last_run_at = None;
+            }
+            if t.notify_channel != notify_channel || t.notify_target != notify_target {
+                t.notify_version = t
+                    .notify_version
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("通知配置版本已达上限"))?;
+            }
+            t.name = name;
+            t.prompt = prompt;
+            t.schedule = schedule;
+            t.notify_channel = notify_channel;
+            t.notify_target = notify_target;
+            Ok(t.clone())
+        })
     }
-
-    /// 到期且未执行的任务列表（心跳循环消费）
     pub fn due_tasks(&self) -> Vec<ScheduledTask> {
+        let current = self.inner.lock().unwrap();
+        if current.recovery.is_some() {
+            return Vec::new();
+        }
         let now = chrono::Local::now();
-        self.inner
-            .lock()
-            .unwrap()
+        current
+            .tasks
             .iter()
             .filter(|t| super::is_due(t, now))
             .cloned()
             .collect()
     }
-
-    /// 在启动 Agent 前登记执行。手动重跑通过原记录序号校验，避免重复提交。
-    pub(super) fn claim_run(
+    pub(crate) fn claim_run(
         &self,
         id: &str,
         retry_of: Option<usize>,
     ) -> Result<Option<(ScheduledTask, usize)>> {
-        let now = chrono::Local::now();
-        let mut tasks = self.inner.lock().unwrap();
-        let Some(index) = tasks.iter().position(|task| task.id == id) else {
-            return Ok(None);
-        };
-        let task = &tasks[index];
-        let due = super::is_due(task, now);
-        let eligible = match retry_of {
-            None => due,
-            Some(run_index) => {
-                task.runs.len().checked_sub(1) == Some(run_index)
-                    && task.runs[run_index].status == RunStatus::Interrupted
+        self.transaction(|tasks| {
+            let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
+                return Ok(None);
+            };
+            if task.deleted {
+                return Ok(None);
             }
-        };
-        if !eligible {
-            return Ok(None);
-        }
-        let mut next = task.clone();
-        let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
-        if due {
-            next.last_run_at = Some(ts.clone());
-        }
-        let run_index = next.runs.len();
-        next.runs.push(TaskRunMeta {
-            triggered_at: ts,
-            status: RunStatus::Running,
-            read: true,
-            notify_error: None,
-        });
-        let previous = std::mem::replace(&mut tasks[index], next);
-        if let Err(error) = self.write_locked(&tasks) {
-            tasks[index] = previous;
-            return Err(error);
-        }
-        Ok(Some((tasks[index].clone(), run_index)))
-    }
-
-    pub(super) fn finish_run(&self, id: &str, run_index: usize, status: RunStatus) -> Result<()> {
-        self.update_run(id, run_index, |run| {
-            run.status = status;
-            run.read = false;
+            let now = chrono::Local::now();
+            let due = super::is_due(task, now);
+            let eligible = match retry_of {
+                None => due,
+                Some(i) => {
+                    task.runs.len().checked_sub(1) == Some(i)
+                        && task.runs[i].status == RunStatus::Interrupted
+                }
+            };
+            if !eligible {
+                return Ok(None);
+            }
+            let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
+            if due {
+                task.last_run_at = Some(ts.clone());
+            }
+            let index = task.runs.len();
+            let run_id = loop {
+                let id = format!("run_{:032x}", rand::random::<u128>());
+                if !task.runs.iter().any(|run| run.id == id) {
+                    break id;
+                }
+            };
+            task.runs.push(TaskRunMeta {
+                id: run_id,
+                notify_version: task.notify_version,
+                triggered_at: ts,
+                status: RunStatus::Running,
+                read: true,
+                notify_error: None,
+                notify_status: Some(super::NotifyStatus::NotRequested),
+                notify_channel: Some(task.notify_channel),
+                notify_destination: task.notify_target.clone(),
+            });
+            Ok(Some((task.clone(), index)))
         })
     }
-
-    pub(super) fn record_notify_error(
+    pub(crate) fn check_execution(
         &self,
-        id: &str,
-        run_index: usize,
-        error: String,
+        task: &ScheduledTask,
+        i: usize,
+        notifying: bool,
     ) -> Result<()> {
-        self.update_run(id, run_index, |run| {
-            run.notify_error = Some(error);
-        })
-    }
-
-    fn update_run(
-        &self,
-        id: &str,
-        run_index: usize,
-        update: impl FnOnce(&mut TaskRunMeta),
-    ) -> Result<()> {
-        let mut tasks = self.inner.lock().unwrap();
-        if let Some(run) = tasks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .and_then(|task| task.runs.get_mut(run_index))
-        {
-            update(run);
-            self.write_locked(&tasks)?;
+        let current = self.inner.lock().unwrap();
+        Self::ready(&current)?;
+        let saved = current
+            .tasks
+            .iter()
+            .find(|t| t.id == task.id)
+            .ok_or_else(|| anyhow!("任务已不存在"))?;
+        let expected = task.runs.get(i).ok_or_else(|| anyhow!("执行记录不存在"))?;
+        let run = saved
+            .runs
+            .get(i)
+            .filter(|r| !expected.id.is_empty() && r.id == expected.id)
+            .ok_or_else(|| anyhow!("执行身份已变化"))?;
+        if saved.deleted {
+            bail!("任务已删除，取消未开始的操作");
+        }
+        if notifying {
+            if run.status != RunStatus::Succeeded || saved.notify_version != expected.notify_version
+            {
+                bail!("执行结果或通知配置已变化，取消本轮通知");
+            }
+        } else if run.status != RunStatus::Running {
+            bail!("执行记录已结束");
         }
         Ok(())
     }
-
-    /// 清空某任务的未读标记（前端查看执行历史后调用）
-    pub fn mark_read(&self, id: &str) -> Result<()> {
-        let mut tasks = self.inner.lock().unwrap();
-        let task = tasks
+    pub(crate) fn finish_claimed(
+        &self,
+        task: &ScheduledTask,
+        i: usize,
+        status: RunStatus,
+    ) -> Result<()> {
+        self.transaction(|tasks| {
+            let expected = task.runs.get(i).ok_or_else(|| anyhow!("执行记录不存在"))?;
+            let run = Self::task_mut(tasks, &task.id)?
+                .runs
+                .get_mut(i)
+                .filter(|r| !expected.id.is_empty() && r.id == expected.id)
+                .ok_or_else(|| anyhow!("执行身份已变化，拒绝写入"))?;
+            if run.status != RunStatus::Running && run.status != status {
+                bail!("执行状态已变化");
+            }
+            run.status = status;
+            run.read = false;
+            Ok(())
+        })
+    }
+    pub(crate) fn begin_notification(
+        &self,
+        task: &ScheduledTask,
+        i: usize,
+        destination: Option<String>,
+    ) -> Result<()> {
+        self.transaction(|tasks| {
+            let expected = task.runs.get(i).ok_or_else(|| anyhow!("执行记录不存在"))?;
+            let run = Self::task_mut(tasks, &task.id)?
+                .runs
+                .get_mut(i)
+                .filter(|run| !expected.id.is_empty() && run.id == expected.id)
+                .ok_or_else(|| anyhow!("通知执行身份已变化"))?;
+            if run.notify_status != Some(super::NotifyStatus::NotRequested) {
+                bail!("本轮通知已登记，禁止自动再次发送");
+            }
+            run.notify_status = Some(super::NotifyStatus::Unconfirmed);
+            run.notify_destination = destination;
+            Ok(())
+        })
+    }
+    pub(crate) fn record_notification(
+        &self,
+        task: &ScheduledTask,
+        i: usize,
+        status: super::NotifyStatus,
+        error: Option<String>,
+    ) -> Result<()> {
+        self.transaction(|tasks| {
+            let expected = task.runs.get(i).ok_or_else(|| anyhow!("执行记录不存在"))?;
+            let run = Self::task_mut(tasks, &task.id)?
+                .runs
+                .get_mut(i)
+                .filter(|run| !expected.id.is_empty() && run.id == expected.id)
+                .ok_or_else(|| anyhow!("通知执行身份已变化，拒绝写入"))?;
+            run.notify_status = Some(status);
+            run.notify_error = error;
+            Ok(())
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn finish_run(&self, id: &str, i: usize, status: RunStatus) -> Result<()> {
+        self.update_run(id, i, |r| {
+            r.status = status;
+            r.read = false;
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn record_notify_error(&self, id: &str, i: usize, error: String) -> Result<()> {
+        self.update_run(id, i, |r| r.notify_error = Some(error))
+    }
+    #[cfg(test)]
+    fn update_run(&self, id: &str, i: usize, f: impl FnOnce(&mut TaskRunMeta)) -> Result<()> {
+        self.transaction(|tasks| {
+            let run = Self::task_mut(tasks, id)?
+                .runs
+                .get_mut(i)
+                .ok_or_else(|| anyhow!("执行记录不存在，请刷新后核对"))?;
+            f(run);
+            Ok(())
+        })
+    }
+    fn task_mut<'a>(tasks: &'a mut [ScheduledTask], id: &str) -> Result<&'a mut ScheduledTask> {
+        tasks
             .iter_mut()
             .find(|t| t.id == id)
-            .ok_or_else(|| anyhow!("任务 '{id}' 不存在"))?;
-        for r in &mut task.runs {
-            r.read = true;
-        }
-        self.write_locked(&tasks[..])
+            .ok_or_else(|| anyhow!("任务 '{id}' 不存在"))
     }
-
-    /// 未读执行总数（驱动侧边栏角标）
+    pub fn mark_read(&self, id: &str) -> Result<()> {
+        self.transaction(|tasks| {
+            for r in &mut Self::task_mut(tasks, id)?.runs {
+                r.read = true;
+            }
+            Ok(())
+        })
+    }
     pub fn unread_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap()
+            .tasks
             .iter()
+            .filter(|t| !t.deleted)
             .flat_map(|t| &t.runs)
             .filter(|r| !r.read)
             .count()
     }
-
-    /// 锁内序列化 + 原子写（tmp + rename，自动建目录；与 usage store 同款）
-    fn write_locked(&self, tasks: &[ScheduledTask]) -> Result<()> {
+    fn write_locked(&self, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建定时任务目录失败: {}", parent.display()))?;
+            fs::create_dir_all(parent)?;
         }
-        let content = serde_json::to_string_pretty(tasks).context("序列化定时任务失败")?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &content)
-            .with_context(|| format!("写入定时任务临时文件失败: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("原子替换定时任务文件失败: {}", self.path.display()))?;
+        let (tmp, mut file) = loop {
+            let tmp = self.path.with_file_name(format!(
+                "{}.tmp-{:032x}",
+                self.path.file_name().unwrap_or_default().to_string_lossy(),
+                rand::random::<u128>()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("创建任务临时文件失败"),
+            }
+        };
+        let result = (|| -> Result<()> {
+            self.fail_at(1)?;
+            file.write_all(bytes)?;
+            self.fail_at(2)?;
+            file.sync_all()?;
+            drop(file);
+            self.fail_at(3)?;
+            fs::rename(&tmp, &self.path).context("替换任务文件失败")?;
+            self.fail_at(4)?;
+            #[cfg(unix)]
+            fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+    fn fail_at(&self, _point: u8) -> Result<()> {
+        #[cfg(test)]
+        if self.failure.load(std::sync::atomic::Ordering::Relaxed) == _point {
+            bail!("测试：任务保存故障 {_point}");
+        }
         Ok(())
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn due_task(store: &TaskStore) -> ScheduledTask {
-        let at = (chrono::Local::now() - chrono::Duration::minutes(5))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
-        store
-            .create(
-                TaskSource::User,
-                "测试",
-                "测试",
-                ScheduleType::Once { at },
-                TaskNotifyChannel::None,
-                None,
-            )
-            .unwrap()
-    }
-
-    fn test_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "avalon-scheduler-{}-{name}.json",
-            std::process::id()
-        ))
-    }
-
-    #[test]
-    fn claim_survives_restart_and_manual_retry_creates_one_record() {
-        let path = test_path("interrupted");
-        let store = TaskStore::new(path.clone());
-        let task = due_task(&store);
-        let (_, first) = store.claim_run(&task.id, None).unwrap().unwrap();
-        assert!(store.claim_run(&task.id, None).unwrap().is_none());
-        drop(store);
-
-        let store = TaskStore::new(path.clone());
-        store.recover_interrupted().unwrap();
-        assert_eq!(store.list()[0].runs[first].status, RunStatus::Interrupted);
-        assert_eq!(store.unread_count(), 1);
-        assert!(store.claim_run(&task.id, None).unwrap().is_none());
-        let (_, retry) = store.claim_run(&task.id, Some(first)).unwrap().unwrap();
-        assert!(store.claim_run(&task.id, Some(first)).unwrap().is_none());
-        store
-            .finish_run(&task.id, retry, RunStatus::Succeeded)
-            .unwrap();
-        let task = &store.list()[0];
-        assert_eq!(task.runs[first].status, RunStatus::Interrupted);
-        assert_eq!(task.runs[retry].status, RunStatus::Succeeded);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn notification_failure_does_not_change_the_result_or_reopen_the_schedule() {
-        let path = test_path("notify");
-        let store = TaskStore::new(path.clone());
-        let task = due_task(&store);
-        let (_, index) = store.claim_run(&task.id, None).unwrap().unwrap();
-        store
-            .finish_run(&task.id, index, RunStatus::Succeeded)
-            .unwrap();
-        assert!(store.claim_run(&task.id, None).unwrap().is_none());
-        store
-            .record_notify_error(&task.id, index, "超时".into())
-            .unwrap();
-        drop(store);
-
-        let store = TaskStore::new(path.clone());
-        assert!(store.due_tasks().is_empty());
-        let result = &store.list()[0].runs[index];
-        assert_eq!(result.status, RunStatus::Succeeded);
-        assert_eq!(result.notify_error.as_deref(), Some("超时"));
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn failed_claim_leaves_the_task_available_and_creates_no_run() {
-        let path = test_path("claim");
-        let store = TaskStore::new(path.clone());
-        let task = due_task(&store);
-        let blocked = path.with_extension("json.tmp");
-        std::fs::create_dir(&blocked).unwrap();
-        assert!(store.claim_run(&task.id, None).is_err());
-        assert!(store.list()[0].runs.is_empty());
-        assert_eq!(store.due_tasks().len(), 1);
-        std::fs::remove_dir(blocked).unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-}
+mod review7_a;
+#[cfg(test)]
+mod tests;

@@ -1300,6 +1300,7 @@ mod tests {
             recall_origin: None,
             recall_session_id: None,
             desktop_delivery: None,
+            ..ToolContext::owner_desktop()
         };
         assert!(tool_names(&set, &ctx).is_empty());
     }
@@ -1323,6 +1324,7 @@ mod tests {
             recall_origin: None,
             recall_session_id: None,
             desktop_delivery: None,
+            ..ToolContext::owner_desktop()
         };
         let names = tool_names(&set, &ctx);
         assert!(names.contains(&"web_search".to_string()));

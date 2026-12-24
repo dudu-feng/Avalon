@@ -292,6 +292,7 @@ mod tests {
             recall_origin: None,
             recall_session_id: None,
             desktop_delivery: None,
+            ..ToolContext::owner_desktop()
         }
     }
 

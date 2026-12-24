@@ -18,15 +18,13 @@ use tokio::sync::mpsc;
 use super::api::QqApi;
 use super::out::QqOut;
 use super::proto::{self, GatewayEvent, IncomingMessage, Target};
-use crate::channel::common::{sanitize_channel, Dedup, PendingImages, SlotRegistry, MAX_WAITING};
+use crate::channel::common::{inbound::InboundStore, lifecycle::ChannelInstance};
+use crate::channel::common::{sanitize_channel, PendingImages, SlotRegistry, MAX_WAITING};
 use crate::channel::contact::ContactStore;
 use crate::config::{QqConfig, QqSessionMode};
 use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
 use crate::file::{FileSource, SaveRequest};
 use crate::vision::ChatAttachment;
-
-const DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
-const DEDUP_CAPACITY: usize = 1024;
 
 /// 统一模式下所有 QQ 消息共用的会话名。与飞书的 feishu_unified 分开，
 /// 避免两个渠道的上下文互相污染
@@ -38,7 +36,8 @@ pub struct MessageHandler {
     config: QqConfig,
     /// 通讯录。只用于主人自动记录
     contacts: Arc<ContactStore>,
-    dedup: Mutex<Dedup>,
+    inbound: InboundStore,
+    instance: ChannelInstance,
     slots: SlotRegistry,
     pending_images: Mutex<PendingImages>,
 }
@@ -50,25 +49,35 @@ impl MessageHandler {
         config: QqConfig,
         contacts: Arc<ContactStore>,
     ) -> Self {
+        let inbound = engine.inbound_store();
+        let instance = ChannelInstance::new();
         Self {
             engine,
-            api,
+            api: api.with_instance(instance.clone()),
             config,
             contacts,
-            dedup: Mutex::new(Dedup::new(DEDUP_TTL, DEDUP_CAPACITY)),
+            inbound,
+            instance,
             slots: SlotRegistry::new(),
             pending_images: Mutex::new(PendingImages::default()),
         }
     }
 
+    pub(crate) fn with_instance(mut self, instance: ChannelInstance) -> Self {
+        self.api = self.api.with_instance(instance.clone());
+        self.instance = instance;
+        self
+    }
+
     /// 处理一条网关事件。单条失败只记日志，不影响长连接
     pub async fn handle(&self, event: GatewayEvent) {
-        if let Err(e) = self.try_handle(event).await {
+        if let Err(e) = self.instance.scope(self.try_handle(event)).await {
             log::error!(target: "qq", "处理 QQ 消息失败: {e:#}");
         }
     }
 
     async fn try_handle(&self, event: GatewayEvent) -> Result<()> {
+        self.instance.ensure_current()?;
         let deadline = super::out::reply_deadline(
             Instant::now(),
             event.d.get("timestamp").and_then(serde_json::Value::as_str),
@@ -87,23 +96,6 @@ impl MessageHandler {
             return Ok(());
         }
 
-        // 单聊按真实消息锚点去重：换了网关事件 ID 也不能重建该消息的回复额度。
-        let c2c_key;
-        let dedup_key = if msg.is_group() {
-            event
-                .id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&msg.message_id)
-        } else {
-            c2c_key = format!("c2c:{}:{}", msg.chat_id, msg.message_id);
-            &c2c_key
-        };
-        if !self.dedup.lock().unwrap().accept(dedup_key) {
-            log::debug!(target: "qq", "重复事件已忽略");
-            return Ok(());
-        }
-
         // —— 准入判定 ——
 
         if msg.is_group() && self.config.group_require_mention && !msg.mentioned_bot {
@@ -117,9 +109,21 @@ impl MessageHandler {
             return Ok(());
         }
 
+        self.instance.ensure_current()?;
+        if !self.inbound.claim(
+            "qq",
+            &self.config.official.app_id,
+            msg.chat_type.as_str(),
+            &msg.chat_id,
+            &msg.message_id,
+        )? {
+            return Ok(());
+        }
+
         // 纯附件且没有可识别图片：语音、文件、视频都不支持，明确告知而不是装死
         if msg.images.is_empty() && msg.attachment_count > 0 {
-            self.reply(&msg, "目前只能处理文本和图片消息哦。").await?;
+            self.reply(&msg, "目前只能处理文本和图片消息哦。", deadline)
+                .await?;
             return Ok(());
         }
 
@@ -128,6 +132,7 @@ impl MessageHandler {
         }
 
         // 准入通过后才尝试绑定主人。白名单为空时，首位符合准入条件的私聊者生效。
+        self.instance.ensure_current()?;
         self.record_owner(&msg);
 
         self.dispatch(msg, deadline).await
@@ -154,6 +159,7 @@ impl MessageHandler {
                     self.reply(
                         &msg,
                         &format!("图片接收失败：{e:#}。可以重新发一次，或者直接用文字描述。"),
+                        deadline,
                     )
                     .await?;
                     return Ok(());
@@ -173,17 +179,7 @@ impl MessageHandler {
 
         if ask {
             // 这条是主动发送的确认语，不进入 Engine，也占用一次被动回复
-            if let Err(e) = self
-                .api
-                .send_text(
-                    &Target::new(msg.chat_type, msg.chat_id.clone()),
-                    ack,
-                    &msg.message_id,
-                    1,
-                    None,
-                )
-                .await
-            {
+            if let Err(e) = self.reply(&msg, ack, deadline).await {
                 log::warn!(target: "qq", "发送图片确认文本失败: {e:#}");
             }
         }
@@ -233,13 +229,26 @@ impl MessageHandler {
         let slot = self.slots.slot(&channel);
         if slot.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
             slot.waiting.fetch_sub(1, Ordering::SeqCst);
-            self.reply(&msg, "我这边排队的消息有点多，等我忙完这几条再来吧。")
-                .await?;
+            self.reply(
+                &msg,
+                "我这边排队的消息有点多，等我忙完这几条再来吧。",
+                deadline,
+            )
+            .await?;
             return Ok(());
         }
 
-        let _guard = slot.lock.lock().await;
+        let mut cancelled = self.instance.cancelled();
+        let _guard = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|stopped| *stopped) => {
+                slot.waiting.fetch_sub(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            guard = slot.lock.lock() => guard,
+        };
         slot.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.instance.ensure_current()?;
 
         let pending = self.take_pending(&msg.pending_key());
         self.drive(&msg, &channel, pending, deadline).await
@@ -266,7 +275,9 @@ impl MessageHandler {
         pending: Vec<ChatAttachment>,
         deadline: Instant,
     ) -> Result<()> {
+        self.instance.ensure_current()?;
         self.engine.init_session().await?;
+        self.instance.ensure_current()?;
         let attachment_owner = self.contacts.owner_open_id("qq").as_deref()
             == Some(msg.sender_open_id.as_str())
             && msg.attachment_target(true).is_some();
@@ -351,7 +362,7 @@ impl MessageHandler {
 
         let run_result = self
             .engine
-            .run_with_input(input, run, move |ev| {
+            .run_with_input_cancelled(input, run, self.instance.cancelled(), move |ev| {
                 let _ = tx.send(ev);
             })
             .await;
@@ -373,16 +384,16 @@ impl MessageHandler {
     }
 
     /// 发一条纯文本被动回复（seq=1）。只用于 Engine 之前的提示
-    async fn reply(&self, msg: &IncomingMessage, text: &str) -> Result<()> {
+    async fn reply(&self, msg: &IncomingMessage, text: &str, deadline: Instant) -> Result<()> {
         self.api
-            .send_text(
+            .passive_text(
                 &Target::new(msg.chat_type, msg.chat_id.clone()),
                 text,
                 &msg.message_id,
                 1,
-                None,
+                deadline,
             )
             .await
-            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("QQ 提示发送结果：{error:?}"))
     }
 }

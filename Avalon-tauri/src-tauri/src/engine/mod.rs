@@ -91,11 +91,15 @@ impl<'a> UserInput<'a> {
 
 /// 保守限制未投递计划的生命周期。QQ 还沿用发送器基于入站消息的本地窗口。
 fn delivery_is_fresh(origin: &MessageOrigin) -> bool {
+    delivery_is_fresh_at(origin, chrono::Utc::now().timestamp())
+}
+
+fn delivery_is_fresh_at(origin: &MessageOrigin, now: i64) -> bool {
     origin
         .extra
         .get("channel_delivery_at")
         .and_then(serde_json::Value::as_i64)
-        .is_some_and(|time| (0..300).contains(&chrono::Utc::now().timestamp().saturating_sub(time)))
+        .is_some_and(|time| (0..300).contains(&now.saturating_sub(time)))
 }
 
 /// 本次 run 的回复目标。仅由触发方持有，engine 不决定消息发往哪个渠道。
@@ -254,7 +258,9 @@ impl RunQueue {
                     inner.waiting.remove(&key);
                     inner.running = true;
                     ticket.key = None; // 正常获得执行权：守卫退出时不再摘 ticket
-                    return RunPermit { queue: self.clone() };
+                    return RunPermit {
+                        queue: self.clone(),
+                    };
                 }
             }
             notified.await;
@@ -340,6 +346,22 @@ impl Engine {
         self.heart.lock().unwrap().clone()
     }
 
+    pub(crate) fn inbound_store(&self) -> crate::channel::common::inbound::InboundStore {
+        crate::channel::common::inbound::InboundStore::new(&self.config.get().paths.data_root)
+    }
+
+    /// 外部生命周期停止只发协作信号，始终等待原运行完成保存和队列清理。
+    pub(crate) async fn run_with_input_cancelled(
+        &self,
+        input: UserInput<'_>,
+        run: RunContext,
+        mut cancel: watch::Receiver<bool>,
+        on_event: impl FnMut(EngineEvent) + Send,
+    ) -> Result<RunOutcome> {
+        self.run_with_input_inner(input, run, on_event, Some(&mut cancel))
+            .await
+    }
+
     /// 文件存储句柄。渠道层下载图片后需要落盘，复用视觉服务持有的同一个 FileStore
     pub(crate) fn file_store(&self) -> &crate::file::FileStore {
         self.vision.file_store()
@@ -361,6 +383,16 @@ impl Engine {
         input: UserInput<'_>,
         run: RunContext,
         on_event: impl FnMut(EngineEvent) + Send,
+    ) -> Result<RunOutcome> {
+        self.run_with_input_inner(input, run, on_event, None).await
+    }
+
+    async fn run_with_input_inner(
+        &self,
+        input: UserInput<'_>,
+        run: RunContext,
+        on_event: impl FnMut(EngineEvent) + Send,
+        external: Option<&mut watch::Receiver<bool>>,
     ) -> Result<RunOutcome> {
         let run_id = run.run_id.clone();
         let source = source_label(run.origin.source);
@@ -392,7 +424,21 @@ impl Engine {
             heart.refresh_vitals();
         }
 
-        let result = self.execute(input, &run, cancel, on_event).await;
+        // ReAct future 包含较大的模型/工具状态；两个入口共用堆上的同一份执行。
+        let mut execute = Box::pin(self.execute(input, &run, cancel, on_event));
+        let result = if let Some(external) = external {
+            // 本轮已完成登记，外部取消不会在 stop sender 尚未注册时丢失。
+            tokio::select! {
+                biased;
+                _ = async { let _ = external.wait_for(|stopped| *stopped).await; } => {
+                    self.stop_chat(&run_id);
+                    execute.await
+                }
+                result = &mut execute => result,
+            }
+        } else {
+            execute.await
+        };
 
         self.cancels.lock().unwrap().remove(&run_id);
         self.active.lock().unwrap().remove(&run_id);
@@ -755,7 +801,8 @@ impl Engine {
         on_progress: impl Fn(RebuildProgress) + Send + Sync + 'static,
     ) -> Result<RebuildStats> {
         let session = self.session.clone();
-        self.run_maintenance(move || session.rebuild_index(&on_progress)).await
+        self.run_maintenance(move || session.rebuild_index(&on_progress))
+            .await
     }
 
     /// 独占执行维护任务。
@@ -778,8 +825,8 @@ impl Engine {
             let _permit = permit;
             work()
         })
-            .await
-            .map_err(|e| anyhow::anyhow!("维护任务线程失败: {e}"))?
+        .await
+        .map_err(|e| anyhow::anyhow!("维护任务线程失败: {e}"))?
     }
 
     /// 列出全部会话元信息（active 置顶 + 归档按时间倒序）

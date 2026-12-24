@@ -54,7 +54,10 @@ pub fn create_scheduled_task(args: &Value, store: &TaskStore) -> String {
 
 /// 列出全部定时任务（供 agent 先查避免重复创建）
 pub fn list_scheduled_tasks(_args: &Value, store: &TaskStore) -> String {
-    let tasks = store.list();
+    let tasks = match store.checked_list() {
+        Ok(tasks) => tasks,
+        Err(error) => return format!("无法读取定时任务：{error}"),
+    };
     if tasks.is_empty() {
         return "当前无定时任务".to_string();
     }

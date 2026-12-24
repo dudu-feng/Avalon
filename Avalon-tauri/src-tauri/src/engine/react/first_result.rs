@@ -86,9 +86,8 @@ pub(super) fn choose(
             }
             _ => None,
         };
-        selected.push(candidate.and_then(|text| {
-            shorter(result, text, &available_artifact, metrics)
-        }));
+        selected
+            .push(candidate.and_then(|text| shorter(result, text, &available_artifact, metrics)));
     }
 
     if intent == Intent::DirectoryOverview
@@ -197,7 +196,11 @@ mod tests {
         assert!(projected[2].is_none());
         assert_eq!(metrics.projected_calls, 1);
         assert!(metrics.saved_result_tokens > 500);
-        for request in ["统计目录，并列出完整清单", "统计目录并列出文件名", "看一下目录"] {
+        for request in [
+            "统计目录，并列出完整清单",
+            "统计目录并列出文件名",
+            "看一下目录",
+        ] {
             assert!(choose(
                 &calls,
                 &results,

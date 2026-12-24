@@ -22,7 +22,6 @@ type FailureKey = (String, Value);
 #[derive(Default)]
 pub(super) struct FailureState {
     count: usize,
-    delivery_blocked: bool,
 }
 pub(super) type ToolFailureCounts = HashMap<FailureKey, FailureState>;
 
@@ -51,11 +50,7 @@ fn failure_key(call: &ToolCall) -> FailureKey {
 
 fn blocked(failures: &ToolFailureCounts, key: &FailureKey) -> Option<&'static str> {
     let state = failures.get(key)?;
-    if state.delivery_blocked {
-        Some("上次发送已有部分送达或回执未确认，本轮禁止整批重发，请先核对渠道。")
-    } else {
-        (state.count >= TOOL_FAILURE_LIMIT).then_some(TOOL_RETRY_BLOCKED)
-    }
+    (state.count >= TOOL_FAILURE_LIMIT).then_some(TOOL_RETRY_BLOCKED)
 }
 
 fn register_failure(failures: &mut ToolFailureCounts, key: FailureKey, error: String) -> String {
@@ -199,13 +194,13 @@ pub(super) async fn execute(
                             (ToolExecutionStatus::Success, content)
                         }
                         Err(error) if outcome.delivery_failure.is_some() => {
-                            failures.entry(key).or_default().delivery_blocked = true;
-                            let status =
-                                if outcome.delivery_failure == Some(DeliveryFailure::Unconfirmed) {
+                            let status = match outcome.delivery_failure {
+                                Some(DeliveryFailure::Blocked) => ToolExecutionStatus::Blocked,
+                                Some(DeliveryFailure::Unconfirmed) => {
                                     ToolExecutionStatus::Uncertain
-                                } else {
-                                    ToolExecutionStatus::Failed
-                                };
+                                }
+                                _ => ToolExecutionStatus::Failed,
+                            };
                             (status, error)
                         }
                         Err(error) => {

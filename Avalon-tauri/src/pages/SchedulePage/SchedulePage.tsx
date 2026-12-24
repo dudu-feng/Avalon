@@ -8,9 +8,10 @@ import { useEffect, useState } from 'react';
 import { PageContainer, Badge, Button, Input, Modal, ConfirmDialog } from '../../components/ui';
 import { MessageList } from '../../components/features/chat';
 import { loadTaskMessages } from '../../components/features/chat/useChatStore';
-import { useScheduler } from '../../hooks/useSchedulerStore';
-import { retryInterruptedTask, type ScheduleKind } from '../../lib/schedulerApi';
+import { useScheduler, refreshScheduler } from '../../hooks/useSchedulerStore';
+import { retryInterruptedTask, reloadScheduledTasks, type ScheduleKind } from '../../lib/schedulerApi';
 import type { ChatMessage } from '../../types/chat';
+import { notificationSummary } from '../../lib/schedulerStatus';
 import type {
   ScheduledTask,
   RunStatus,
@@ -60,11 +61,11 @@ function lastRunText(task: ScheduledTask): string {
   if (task.runs.length === 0) return '尚未执行';
   const last = task.runs[task.runs.length - 1];
   const base = `${last.triggered_at} · ${RUN_STATUS_LABELS[last.status]}`;
-  return last.notify_error ? `${base} · 通知失败` : base;
+  return `${base} · ${notificationSummary(last)}`;
 }
 
 export function SchedulePage() {
-  const { tasks, unread, loaded, create, remove, toggle, update, markRead } = useScheduler();
+  const { tasks, unread, loaded, error, create, remove, toggle, update, markRead } = useScheduler();
 
   // 表单：creating=新建，editing=编辑某任务（二者互斥）
   const [creating, setCreating] = useState(false);
@@ -129,6 +130,15 @@ export function SchedulePage() {
       title="定时任务"
       description="把重复的事交给 Avalon，在指定时间自动执行一次对话。"
     >
+      {error && <div role="alert">
+        <p>{error}</p>
+        <p>原有任务文件会保留。请先备份并修复原文件，再重新加载。</p>
+        <Button onClick={async () => {
+          try { await reloadScheduledTasks(); setRetryError(''); }
+          catch (e) { setRetryError(String(e)); }
+          await refreshScheduler();
+        }}>修复后重新加载</Button>
+      </div>}
       <div className={styles.toolbar}>
         <span className={styles.summary}>
           {loaded ? `${tasks.length} 个任务` : '加载中…'}
@@ -140,7 +150,7 @@ export function SchedulePage() {
       </div>
       {retryError && <p className={styles.error} role="alert">{retryError}</p>}
 
-      {loaded && tasks.length === 0 ? (
+      {loaded && !error && tasks.length === 0 ? (
         <div className={styles.empty}>
           <p className={styles.emptyTitle}>还没有定时任务</p>
           <p className={styles.emptyHint}>点右上角「新建任务」，让 Avalon 按时替你做事。</p>
@@ -164,6 +174,9 @@ export function SchedulePage() {
                 <p className={styles.cardSchedule}>{humanSchedule(task.schedule)}</p>
                 <p className={styles.cardPrompt}>{task.prompt}</p>
                 <p className={styles.cardMeta}>{lastRunText(task)}</p>
+                {task.runs[task.runs.length - 1]?.status === 'running' && (
+                  <p className={styles.formHint}>停用只影响未来排程，当前执行仍会继续。修改通知设置或删除任务会取消尚未发出的本轮通知。</p>
+                )}
                 <div className={styles.cardActions}>
                   {task.runs[task.runs.length - 1]?.status === 'interrupted' && (
                     <Button variant="secondary" size="sm" onClick={() => setConfirmRetry(task)}>
@@ -213,7 +226,7 @@ export function SchedulePage() {
       <ConfirmDialog
         open={confirmDelete != null}
         title="删除定时任务"
-        description={`确定删除「${confirmDelete?.name ?? ''}」？此操作不可撤销。`}
+        description={`确定删除「${confirmDelete?.name ?? ''}」？将停止后续排程并取消尚未发出的本轮通知；已经开始的执行仍会完成。`}
         confirmText="删除"
         danger
         onConfirm={doDelete}
@@ -374,6 +387,7 @@ function TaskFormModal({
           {scheduleType === 'once' && (
             <input
               type="datetime-local"
+              step={1}
               className={styles.field}
               value={onceValue}
               onChange={(e) => setOnceValue(e.currentTarget.value)}

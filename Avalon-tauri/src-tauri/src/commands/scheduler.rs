@@ -39,7 +39,7 @@ pub fn create_scheduled_task(
 pub fn list_scheduled_tasks(
     store: State<'_, Arc<TaskStore>>,
 ) -> Result<Vec<ScheduledTask>, String> {
-    Ok(store.list())
+    store.checked_list().map_err(|e| e.to_string())
 }
 
 /// 删除定时任务
@@ -99,6 +99,12 @@ pub fn mark_task_read(task_id: String, store: State<'_, Arc<TaskStore>>) -> Resu
 #[tauri::command]
 pub fn get_unread_task_count(store: State<'_, Arc<TaskStore>>) -> Result<usize, String> {
     Ok(store.unread_count())
+}
+
+/// 用户已修复原文件后重新加载；不自动选择历史备份。
+#[tauri::command]
+pub fn reload_scheduled_tasks(store: State<'_, Arc<TaskStore>>) -> Result<(), String> {
+    store.reload().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use crate::channel::common::lifecycle::ChannelInstance;
 use crate::channel::contact::ContactStore;
 use crate::channel::handle::{FeishuHandle, HandleGuard};
 use crate::channel::StatusCell;
@@ -26,7 +27,8 @@ use crate::engine::Engine;
 pub use ws::test_credentials;
 
 /// 渠道主入口：一直运行到被要求停止或遇到致命错误
-pub async fn run(
+#[allow(clippy::too_many_arguments)] // 启动依赖逐项注入；实例授权必须与状态、句柄绑定到同一次启动。
+pub(crate) async fn run(
     http: reqwest::Client,
     config: FeishuConfig,
     engine: Arc<Engine>,
@@ -34,7 +36,9 @@ pub async fn run(
     status: Arc<StatusCell>,
     handle: Arc<FeishuHandle>,
     contacts: Arc<ContactStore>,
+    instance: ChannelInstance,
 ) {
+    let _instance_guard = instance.guard();
     let base_url = config.base_url().to_string();
 
     let token = Arc::new(token::TokenProvider::new(
@@ -43,13 +47,13 @@ pub async fn run(
         &config.app_id,
         &config.app_secret,
     ));
-    let api = api::FeishuApi::new(http.clone(), &base_url, token);
+    let api = api::FeishuApi::new(http.clone(), &base_url, token).with_instance(instance.clone());
 
     // 把 api 交给工具层，并挂一个 guard 保证本函数无论怎么结束都会清空 ——
     // 致命错误自然 return 的路上 ChannelManager::stop() 不会被调用，
     // 只靠那边的显式 clear 会漏
-    handle.set(api.clone());
-    let _guard = HandleGuard(handle);
+    handle.set_owned(api.clone(), instance.clone());
+    let _guard = HandleGuard::owned(handle, &instance);
 
     // 拿不到 open_id 不是致命问题：私聊照常工作，只是群聊的 @ 判定会失效。
     // 此时 mentioned_bot 恒为 false，群聊在默认配置下不会响应 —— 宁可不理，也好过乱理。
@@ -61,20 +65,21 @@ pub async fn run(
         }
     };
 
-    let handler = Arc::new(handler::MessageHandler::new(
-        engine,
-        api,
-        config.clone(),
-        bot_open_id,
-        contacts,
-    ));
+    let handler = Arc::new(
+        handler::MessageHandler::new(engine, api, config.clone(), bot_open_id, contacts)
+            .with_instance(instance.clone()),
+    );
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     // 消费侧：每条消息独立 spawn，不同会话可以并发跑；
     // 同一会话内的串行由 handler 的 ChannelSlot 锁保证，这里不需要额外排队。
+    let consumer_instance = instance.clone();
     let consumer = tauri::async_runtime::spawn(async move {
         while let Some(payload) = rx.recv().await {
+            if !consumer_instance.is_current() {
+                break;
+            }
             let handler = handler.clone();
             tauri::async_runtime::spawn(async move {
                 handler.handle(payload).await;
@@ -93,5 +98,6 @@ pub async fn run(
     client.run(tx).await;
 
     // 长连接结束后 tx 已 drop，消费循环随之退出
+    instance.cancel();
     consumer.abort();
 }

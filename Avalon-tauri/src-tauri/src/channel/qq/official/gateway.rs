@@ -120,12 +120,7 @@ pub struct GatewayClient {
 }
 
 impl GatewayClient {
-    pub fn new(
-        api: QqApi,
-        intents: i64,
-        stop: Arc<AtomicBool>,
-        status: Arc<StatusCell>,
-    ) -> Self {
+    pub fn new(api: QqApi, intents: i64, stop: Arc<AtomicBool>, status: Arc<StatusCell>) -> Self {
         Self {
             api,
             intents,

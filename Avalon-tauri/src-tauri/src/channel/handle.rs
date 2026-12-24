@@ -13,6 +13,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use super::common::lifecycle::{ChannelInstance, ExecutionAuthorization};
 use anyhow::{bail, Result};
 
 use super::feishu::api::{error_hint, FeishuApi, Target};
@@ -41,7 +42,7 @@ fn stamp(message: impl Into<String>) -> String {
 /// 只暴露「发消息」这一件事，不把 FeishuApi 整个漏出去 ——
 /// 工具没有理由去动 token、卡片流式更新那些渠道内部机制。
 pub struct FeishuHandle {
-    api: RwLock<Option<FeishuApi>>,
+    api: RwLock<Option<(FeishuApi, ChannelInstance)>>,
     /// 限流窗口：(窗口起点, 本窗口已发条数)
     window: Mutex<(Instant, u32)>,
     last_error: Mutex<Option<String>>,
@@ -68,14 +69,35 @@ impl FeishuHandle {
         }
     }
 
-    /// 渠道启动后填入 api
+    /// 测试中安装独立实例；生产入口统一使用 set_owned。
+    #[cfg(test)]
     pub fn set(&self, api: FeishuApi) {
-        *self.api.write().unwrap_or_else(|e| e.into_inner()) = Some(api);
+        self.set_owned(api, ChannelInstance::new());
+    }
+    pub(crate) fn set_owned(&self, api: FeishuApi, instance: ChannelInstance) {
+        let mut slot = self.api.write().unwrap_or_else(|e| e.into_inner());
+        if !instance.is_current() {
+            return;
+        }
+        if let Some((_, old)) = slot.take() {
+            old.cancel();
+        }
+        *slot = Some((api.with_instance(instance.clone()), instance));
+    }
+    fn clear_owned(&self, id: u64) {
+        let mut slot = self.api.write().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(_, owner)| owner.id() == id) {
+            if let Some((_, owner)) = slot.take() {
+                owner.cancel();
+            }
+        }
     }
 
     /// 渠道停止时清空。必须保持同步 —— drop guard 里不能 await
     pub fn clear(&self) {
-        *self.api.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some((_, owner)) = self.api.write().unwrap_or_else(|e| e.into_inner()).take() {
+            owner.cancel();
+        }
     }
 
     /// 渠道任务是否在跑。注意这是「任务存在」，不是「长连接此刻已就绪」，
@@ -138,7 +160,17 @@ impl FeishuHandle {
     /// `**粗体**`、代码块会原样露在用户手机上。卡片被权限或参数校验拦住时
     /// 退回纯文本 —— 对「提醒主人」这类场景，能收到比格式好看重要。
     pub async fn send(&self, target: &Target, text: &str) -> Result<String> {
-        let api = self.api_snapshot()?;
+        self.send_authorized(target, text, Arc::new(|| Ok(())))
+            .await
+    }
+    pub(crate) async fn send_authorized(
+        &self,
+        target: &Target,
+        text: &str,
+        auth: ExecutionAuthorization,
+    ) -> Result<String> {
+        let api = self.api_snapshot()?.with_execution_authorization(auth);
+        api.check_authorization()?;
         self.check_rate()?;
         self.send_with_fallback(&api, SendKind::To(target), text)
             .await
@@ -189,7 +221,10 @@ impl FeishuHandle {
     fn api_snapshot(&self) -> Result<FeishuApi> {
         let api = self.api.read().unwrap_or_else(|e| e.into_inner()).clone();
         match api {
-            Some(api) => Ok(api),
+            Some((api, owner)) => {
+                owner.ensure_current()?;
+                Ok(api)
+            }
             None => bail!("飞书渠道未运行，请先在托盘或设置页启动渠道"),
         }
     }
@@ -219,6 +254,7 @@ impl FeishuHandle {
                     return Err(card_err);
                 }
                 log::warn!(target: "feishu", "卡片消息发送失败，改发纯文本: {raw}");
+                api.check_authorization()?;
                 let second = match kind {
                     SendKind::To(target) => api.send_text_to(target, text).await,
                     SendKind::Reply(id) => api.reply_text_to(id, text).await,
@@ -284,7 +320,7 @@ impl Default for FeishuHandle {
 /// 主动消息就是一次普通 C2C 发送（不带 msg_id），平台侧另有额度限制。
 /// 因此这里的限流比飞书更紧（5 条/分钟），避免模型把主动额度打光。
 pub struct QqHandle {
-    api: RwLock<Option<QqApi>>,
+    api: RwLock<Option<(QqApi, ChannelInstance)>>,
     window: Mutex<(Instant, u32)>,
     last_error: Mutex<Option<String>>,
     last_success: Mutex<Option<String>>,
@@ -300,12 +336,33 @@ impl QqHandle {
         }
     }
 
+    #[cfg(test)]
     pub fn set(&self, api: QqApi) {
-        *self.api.write().unwrap_or_else(|e| e.into_inner()) = Some(api);
+        self.set_owned(api, ChannelInstance::new());
+    }
+    pub(crate) fn set_owned(&self, api: QqApi, instance: ChannelInstance) {
+        let mut slot = self.api.write().unwrap_or_else(|e| e.into_inner());
+        if !instance.is_current() {
+            return;
+        }
+        if let Some((_, old)) = slot.take() {
+            old.cancel();
+        }
+        *slot = Some((api.with_instance(instance.clone()), instance));
+    }
+    fn clear_owned(&self, id: u64) {
+        let mut slot = self.api.write().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(_, owner)| owner.id() == id) {
+            if let Some((_, owner)) = slot.take() {
+                owner.cancel();
+            }
+        }
     }
 
     pub fn clear(&self) {
-        *self.api.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some((_, owner)) = self.api.write().unwrap_or_else(|e| e.into_inner()).take() {
+            owner.cancel();
+        }
     }
 
     pub fn is_online(&self) -> bool {
@@ -368,11 +425,23 @@ impl QqHandle {
         text: &str,
         quote_message_id: Option<&str>,
     ) -> Result<String> {
+        self.send_to_authorized(target, text, quote_message_id, Arc::new(|| Ok(())))
+            .await
+    }
+    pub(crate) async fn send_to_authorized(
+        &self,
+        target: &QqTarget,
+        text: &str,
+        quote_message_id: Option<&str>,
+        auth: ExecutionAuthorization,
+    ) -> Result<String> {
         let api = self.api.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let Some(api) = api else {
+        let Some((api, owner)) = api else {
             bail!("QQ 渠道未运行，请先在托盘或设置页启动渠道");
         };
-
+        owner.ensure_current()?;
+        let api = api.with_execution_authorization(auth);
+        api.check_authorization()?;
         self.check_rate()?;
         // msg_id 为空 = 主动消息；quote_message_id 是引用气泡用的 REFIDX_ id
         match api.send_text(target, text, "", 0, quote_message_id).await {
@@ -398,9 +467,10 @@ impl QqHandle {
         use super::delivery::Outcome;
         use super::qq::official::api::AttachmentError;
         let api = self.api.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let Some(api) = api else {
+        let Some((api, owner)) = api else {
             bail!("QQ 渠道未运行，请先在托盘或设置页启动渠道");
         };
+        owner.ensure_current()?;
         self.check_rate()?;
         match api.send_attachment(target, file, bytes, quote).await {
             Ok(_) => {
@@ -476,19 +546,63 @@ fn format_send_error(card_err: &anyhow::Error, text_err: &anyhow::Error) -> Stri
 /// 这条路上 stop() 根本不会被调用，槽位就会留着一个「看起来在线其实没连接」的 api。
 /// 而 Drop 在 task.abort() 下也可靠 —— future 被丢弃时，状态机里存活的局部变量
 /// 一定析构，即使它正卡在某个 await 上。
-pub struct HandleGuard(pub Arc<FeishuHandle>);
-
+pub struct HandleGuard {
+    handle: Arc<FeishuHandle>,
+    owner: Option<u64>,
+}
+impl HandleGuard {
+    pub(crate) fn owned(handle: Arc<FeishuHandle>, instance: &ChannelInstance) -> Self {
+        Self {
+            handle,
+            owner: Some(instance.id()),
+        }
+    }
+    #[cfg(test)]
+    pub fn new(handle: Arc<FeishuHandle>) -> Self {
+        let owner = handle
+            .api
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, owner)| owner.id());
+        Self { handle, owner }
+    }
+}
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        self.0.clear();
+        if let Some(owner) = self.owner {
+            self.handle.clear_owned(owner);
+        }
     }
 }
 
-pub struct QqHandleGuard(pub Arc<QqHandle>);
-
+pub struct QqHandleGuard {
+    handle: Arc<QqHandle>,
+    owner: Option<u64>,
+}
+impl QqHandleGuard {
+    pub(crate) fn owned(handle: Arc<QqHandle>, instance: &ChannelInstance) -> Self {
+        Self {
+            handle,
+            owner: Some(instance.id()),
+        }
+    }
+    #[cfg(test)]
+    pub fn new(handle: Arc<QqHandle>) -> Self {
+        let owner = handle
+            .api
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, owner)| owner.id());
+        Self { handle, owner }
+    }
+}
 impl Drop for QqHandleGuard {
     fn drop(&mut self) {
-        self.0.clear();
+        if let Some(owner) = self.owner {
+            self.handle.clear_owned(owner);
+        }
     }
 }
 

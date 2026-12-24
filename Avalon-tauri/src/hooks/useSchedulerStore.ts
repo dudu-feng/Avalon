@@ -23,9 +23,10 @@ interface SchedulerState {
   tasks: ScheduledTask[];
   unread: number;
   loaded: boolean;
+  error: string | null;
 }
 
-let state: SchedulerState = { tasks: [], unread: 0, loaded: false };
+let state: SchedulerState = { tasks: [], unread: 0, loaded: false, error: null };
 let refreshVersion = 0;
 const listeners = new Set<() => void>();
 
@@ -50,9 +51,12 @@ export async function refreshScheduler() {
   try {
     const [tasks, unread] = await Promise.all([listScheduledTasks(), getUnreadTaskCount()]);
     if (version !== refreshVersion) return;
-    state = { tasks, unread, loaded: true };
+    state = { tasks, unread, loaded: true, error: null };
     emit();
   } catch (e) {
+    if (version !== refreshVersion) return;
+    state = { ...state, loaded: true, error: String(e) };
+    emit();
     console.error('刷新定时任务失败:', e);
   }
 }

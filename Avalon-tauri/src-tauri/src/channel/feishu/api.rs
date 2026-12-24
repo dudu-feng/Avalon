@@ -75,10 +75,13 @@ pub(crate) struct Rejected(String);
 
 #[derive(Debug, thiserror::Error)]
 #[error("飞书认证失败，本次请求未发送")]
-struct NotAttempted;
+pub(crate) struct NotAttempted;
 
 fn message_error(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<Rejected>() || error.is::<NotAttempted>() {
+    if error.is::<Rejected>()
+        || error.is::<NotAttempted>()
+        || error.is::<crate::channel::common::lifecycle::AuthorizationCancelled>()
+    {
         error
     } else {
         error.context(crate::channel::delivery::Unconfirmed)
@@ -222,6 +225,7 @@ pub struct FeishuApi {
     attachment_http: Option<reqwest::Client>,
     base_url: String,
     token: Arc<TokenProvider>,
+    authorization: crate::channel::common::lifecycle::Authorization,
 }
 
 impl FeishuApi {
@@ -238,7 +242,26 @@ impl FeishuApi {
             attachment_http,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            authorization: Default::default(),
         }
+    }
+
+    pub(crate) fn with_instance(
+        mut self,
+        instance: crate::channel::common::lifecycle::ChannelInstance,
+    ) -> Self {
+        self.authorization = self.authorization.with_instance(instance);
+        self
+    }
+    pub(crate) fn with_execution_authorization(
+        mut self,
+        auth: crate::channel::common::lifecycle::ExecutionAuthorization,
+    ) -> Self {
+        self.authorization = self.authorization.with_execution(auth);
+        self
+    }
+    pub(crate) fn check_authorization(&self) -> Result<()> {
+        self.authorization.check()
     }
 
     /// 发一条消息，返回 message_id。
@@ -454,6 +477,9 @@ impl FeishuApi {
                     .part("file", part),
             ),
         };
+        if self.check_authorization().is_err() {
+            return Outcome::Failed;
+        }
         let token = match self.token.get().await {
             Ok(token) => token,
             Err(e) => {
@@ -494,6 +520,7 @@ impl FeishuApi {
         req: reqwest::RequestBuilder,
         field: &str,
     ) -> Result<String, Outcome> {
+        self.check_authorization().map_err(|_| Outcome::Failed)?;
         let resp = req.send().await.map_err(|e| {
             log::warn!(target: "feishu", "附件请求未取得响应：expected={field}, {e}");
             Outcome::Unknown
@@ -531,7 +558,9 @@ impl FeishuApi {
         let mut last_err = String::new();
 
         for attempt in 0..2 {
+            self.check_authorization()?;
             let token = self.token.get().await?;
+            self.check_authorization()?;
             let resp = self
                 .http
                 .get(&url)
@@ -745,6 +774,7 @@ impl FeishuApi {
 
         // 最多两轮：第一轮失败若是 token 问题，刷新后再来一次
         for attempt in 0..2 {
+            self.check_authorization()?;
             let token = self.token.get().await.context(NotAttempted)?;
             let mut req = self
                 .http
@@ -755,6 +785,7 @@ impl FeishuApi {
                 req = req.json(b);
             }
 
+            self.check_authorization()?;
             let resp = req
                 .send()
                 .await

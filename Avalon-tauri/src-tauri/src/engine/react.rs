@@ -410,7 +410,11 @@ where
     let mut tool_positions = Vec::new();
     let watermarks =
         auto_projection.then(|| Watermarks::new(budget.input_budget, &cfg.session_memory));
-    let mut recallable = if auto_projection {session.recallable_tool_artifacts(&session_data.id,&origin,&[])} else {HashSet::new()};
+    let mut recallable = if auto_projection {
+        session.recallable_tool_artifacts(&session_data.id, &origin, &[])
+    } else {
+        HashSet::new()
+    };
     let started = observer.as_ref().map(|_| Instant::now());
     let (mut messages, mut base, user_tokens) = plan_request_context(
         &system_prompt,
@@ -551,7 +555,10 @@ where
                             anyhow::anyhow!("压缩后的会话缺少本轮已保存的工具记录")
                         })?;
                     session_data = data;
-                    if auto_projection { recallable=session.recallable_tool_artifacts(&session_data.id,&origin,&[]); }
+                    if auto_projection {
+                        recallable =
+                            session.recallable_tool_artifacts(&session_data.id, &origin, &[]);
+                    }
                     // 本轮消息已写入磁盘，仍以原始请求消息重接（包括图片）。
                     session_data.messages.truncate(prefix_len);
                     plan_request_context(
@@ -589,9 +596,7 @@ where
                                 budget,
                                 water,
                                 None,
-                                |artifact| {
-                                    recallable.contains(&artifact.id)
-                                },
+                                |artifact| recallable.contains(&artifact.id),
                             );
                         }
                         chain_pending = None;
@@ -630,9 +635,7 @@ where
                                 &mut messages[base_len..],
                                 &mut current,
                                 true,
-                                |artifact| {
-                                    recallable.contains(&artifact.id)
-                                },
+                                |artifact| recallable.contains(&artifact.id),
                             );
                         }
                         estimated = base.total.saturating_add(current.total);
@@ -866,12 +869,21 @@ where
         // 首次投影使用待提交的完整批次做预检。该批次落盘失败会中止，绝不发送精简请求。
         let prospective = if auto_projection {
             let mut pending = persisted[committed..].to_vec();
-            pending.extend(result.tool_calls.iter().zip(&results).map(|(call,entry)|history::tool_entry(
-                &call.id,&call.name,visible_tool_arguments(&call.name,&call.arguments),
-                entry.status==ToolExecutionStatus::Success,&entry.content,entry.artifact.clone(),&origin,
-            )));
-            session.recallable_tool_artifacts(&session_data.id,&origin,&pending)
-        } else {HashSet::new()};
+            pending.extend(result.tool_calls.iter().zip(&results).map(|(call, entry)| {
+                history::tool_entry(
+                    &call.id,
+                    &call.name,
+                    visible_tool_arguments(&call.name, &call.arguments),
+                    entry.status == ToolExecutionStatus::Success,
+                    &entry.content,
+                    entry.artifact.clone(),
+                    &origin,
+                )
+            }));
+            session.recallable_tool_artifacts(&session_data.id, &origin, &pending)
+        } else {
+            HashSet::new()
+        };
         let mut selected = Vec::new();
         if intent != first_result::Intent::Preserve && !tool_execution_stopped(cancel) {
             if let (Some(execution), Some((request, _))) = (&mut batch_execution, batch_budget) {
@@ -889,10 +901,19 @@ where
         for (call, entry) in result.tool_calls.iter().zip(results) {
             let projection = selected.next().flatten();
             let fallback = if auto_projection {
-                entry.artifact.as_ref().filter(|a| !prospective.contains(&a.id))
-                    .and_then(|a| entry.content.strip_suffix(&format!("\n\n[完整结果: artifact:{}]",a.id)))
+                entry
+                    .artifact
+                    .as_ref()
+                    .filter(|a| !prospective.contains(&a.id))
+                    .and_then(|a| {
+                        entry
+                            .content
+                            .strip_suffix(&format!("\n\n[完整结果: artifact:{}]", a.id))
+                    })
                     .unwrap_or(&entry.content)
-            } else { &entry.content };
+            } else {
+                &entry.content
+            };
             let tool_message = json!({"role": "tool", "tool_call_id": call.id,
                 "content": projection.as_deref().unwrap_or(fallback)});
             let mut message = history::tool_entry(
@@ -923,7 +944,9 @@ where
         }
         session.update_current_session(&persisted[committed..])?;
         committed = persisted.len();
-        if auto_projection {recallable=session.recallable_tool_artifacts(&session_data.id,&origin,&[]);}
+        if auto_projection {
+            recallable = session.recallable_tool_artifacts(&session_data.id, &origin, &[]);
+        }
         if let (Some(active), Some(before)) = (&mut active_projection, active_before) {
             let count = result.tool_calls.len();
             active.record(
@@ -1079,7 +1102,7 @@ where
     let anchor = anchor_tokens(&latest, &model_name);
     if anchor >= budget.trigger_tokens && !latest.messages.is_empty() {
         on_event(EngineEvent::CompressStart);
-        let compressed=until_stopped(cancel, session.auto_compress_check(anchor, false)).await;
+        let compressed = until_stopped(cancel, session.auto_compress_check(anchor, false)).await;
         on_event(EngineEvent::compression_done(compressed.as_ref()));
     }
 
