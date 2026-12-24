@@ -16,9 +16,16 @@ export interface OwnerContact {
   name: string;
 }
 
+/** 读取异常时暂停绑定和写入，等待用户修复主文件并显式重读 */
+export interface ContactStatus {
+  recovery_required: boolean;
+  file_path: string;
+}
+
 /** 通讯录列表结果：owners 按渠道名（feishu / qq）索引 */
 export interface ContactList {
   total: number;
   users: Contact[];
   owners: Record<string, OwnerContact>;
+  status: ContactStatus;
 }

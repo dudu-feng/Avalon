@@ -59,6 +59,7 @@ pub(super) async fn send_to(
     let message = channel_send::prepare(args, ctx, sandbox)
         .await
         .map_err(|e| format!("参数错误: {e}。本次未发送。"))?;
+    super::check_current_owner(ctx, contacts)?;
     let target = target(args, contacts)?;
     let quote = arg(args, &["quote_message_id", "reply_to", "quote_id"]);
     if quote.as_deref().is_some_and(|id| {
@@ -88,6 +89,7 @@ pub(super) async fn send_to(
         .into());
     }
     let total = usize::from(message.text.is_some()) + message.attachments.len();
+    super::check_current_owner(ctx, contacts)?;
     let mut receipt = Receipt::default();
     if let Some(text) = message.text {
         if !receipt.record_text(handle.send_to(&target, &text, quote.as_deref()).await) {
@@ -95,6 +97,10 @@ pub(super) async fn send_to(
         }
     }
     for (file, bytes) in message.attachments {
+        if let Err(error) = super::check_current_owner(ctx, contacts) {
+            receipt.details.push(error);
+            break;
+        }
         match handle
             .send_attachment(&target, &file, bytes, quote.as_deref())
             .await

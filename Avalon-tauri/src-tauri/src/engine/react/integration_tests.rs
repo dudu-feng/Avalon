@@ -3,6 +3,10 @@ mod memory_review4;
 mod memory_review4_b;
 mod memory_review4_e;
 mod memory_review4_f;
+mod review6_b;
+mod review6_d;
+mod review6_f;
+mod review6_f_admission;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -26,7 +30,7 @@ struct Fixture {
     history_projection: Mutex<history_projection::HistoryProjection>,
     usage: Arc<UsageStore>,
     vision: VisionService,
-    contacts: ContactStore,
+    contacts: Arc<ContactStore>,
     root: PathBuf,
 }
 
@@ -68,7 +72,7 @@ impl Fixture {
             usage.clone(),
             None,
         );
-        let contacts = ContactStore::new(root.join("contacts.json"));
+        let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
         Self {
             config,
             llm,
@@ -514,7 +518,9 @@ async fn failed_first_model_request_keeps_the_question_and_failure() {
     })
     .await
     .unwrap();
-    assert!(format!("{:#}", result.unwrap_err()).contains("fixture initial failure"));
+    let diagnostic = format!("{:#}", result.unwrap_err());
+    assert!(diagnostic.contains("LLM 请求失败（HTTP 500）"));
+    assert!(!diagnostic.contains("fixture initial failure"));
     let disk = fixture.on_disk();
     assert_eq!(disk.messages.len(), 2);
     assert!(matches!(&disk.messages[0],Message::User {content,..} if content=="fixture question"));
@@ -593,7 +599,9 @@ async fn file_delivery(feishu: bool, image: bool, finish: Option<&str>) {
             json!({"name": filename, "content": body}),
         )
     };
-    let tools = crate::tool::registry::ToolSet::new().with_config(fixture.config.clone());
+    let tools = crate::tool::registry::ToolSet::new()
+        .with_config(fixture.config.clone())
+        .with_contacts(fixture.contacts.clone());
     if image {
         let mut tool_context = ToolContext::from_origin(&resolve_origin(
             Some(context.origin.clone()),
@@ -1049,7 +1057,9 @@ async fn tool_batch_is_on_disk_in_model_order_before_failed_second_request() {
     let Err(error) = result else {
         panic!("expected second request to fail");
     };
-    assert!(format!("{error:#}").contains("fixture provider failure"));
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("LLM 请求失败（HTTP 500）"));
+    assert!(!diagnostic.contains("fixture provider failure"));
     assert_eq!(completions, ["fast", "slow"]);
     let disk = fixture.on_disk();
     assert_batch(&disk.messages[..disk.messages.len() - 1], &expected);

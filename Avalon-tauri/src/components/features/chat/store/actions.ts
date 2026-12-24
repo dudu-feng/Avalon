@@ -177,6 +177,7 @@ export async function send(
   text: string,
   attachments: MessageAttachment[] = [],
   deliveryFiles: DeliveryFileSelection[] = [],
+  imageAcknowledgements: string[] = [],
 ) {
   const st = store.state;
   const trimmed = text.trim();
@@ -191,7 +192,7 @@ export async function send(
     st.resetting ||
     st.switching
   ) {
-    return;
+    return false;
   }
 
   store.stopRequested = false;
@@ -241,6 +242,7 @@ export async function send(
       attachments.map((a) => ({ path: a.path })),
       receive,
       deliveryFiles.map((file) => file.path),
+      imageAcknowledgements,
     );
     if (committed) receive(committed);
     saved = true;
@@ -284,6 +286,7 @@ export async function send(
       window.setTimeout(() => streamPerf.endStreamRun(perfToken), 0);
     }
   }
+  return saved;
 }
 
 /** 读取某个定时任务在主会话里的消息（execution history 视图）。

@@ -189,14 +189,16 @@ impl<'de> Deserialize<'de> for RecallMessage {
     }
 }
 
-fn identifiable_source(origin: &Value) -> bool {
-    fn recognized(source: &str) -> bool {
-        matches!(
-            source.trim().to_ascii_lowercase().as_str(),
-            "desktop" | "app" | "task" | "scheduler" | "feishu" | "qq"
-        )
+pub(super) fn identifiable_source(origin: &Value) -> bool {
+    fn source(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "desktop" | "app" => Some("desktop"),
+            "task" | "scheduler" => Some("task"),
+            "feishu" => Some("feishu"),
+            "qq" => Some("qq"),
+            _ => None,
+        }
     }
-
     if let Some(trust) = origin.get("trust") {
         if !trust.as_str().is_some_and(|trust| {
             matches!(
@@ -207,9 +209,6 @@ fn identifiable_source(origin: &Value) -> bool {
             return false;
         }
     }
-    if let Some(source) = origin.get("source") {
-        return source.as_str().is_some_and(recognized);
-    }
     let field = |key| {
         origin
             .get(key)
@@ -217,15 +216,37 @@ fn identifiable_source(origin: &Value) -> bool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let sender = field("sender_id").or_else(|| field("sender"));
-    // 旧外部记录可能只在 sender 上标记渠道。桌面没有此类来源标识。
-    sender
+    let mut identified = None;
+    if let Some(raw) = origin.get("source") {
+        let Some(parsed) = raw.as_str().and_then(source) else {
+            return false;
+        };
+        identified = Some(parsed);
+    }
+    // 显式来源、旧 sender 与任务标识之间不得冲突；扩展字段不能替代这些证据。
+    for key in ["sender_id", "sender"] {
+        if let Some(parsed) = field(key)
+            .and_then(|id| id.split_once(':'))
+            .and_then(|(prefix, _)| source(prefix))
+        {
+            if identified.is_some_and(|prior| prior != parsed) {
+                return false;
+            }
+            identified = Some(parsed);
+        }
+    }
+    if field("task_id").is_some() {
+        if identified.is_some_and(|prior| prior != "task") {
+            return false;
+        }
+        identified = Some("task");
+    }
+    let legacy_channel = field("sender_id")
+        .or_else(|| field("sender"))
         .and_then(|id| id.split_once(':'))
-        .is_some_and(|(prefix, _)| matches!(prefix.to_ascii_lowercase().as_str(), "feishu" | "qq"))
-        || (field("task_id").is_some()
-            && sender
-                .and_then(|id| id.split_once(':'))
-                .is_none_or(|(prefix, _)| !recognized(prefix)))
+        .is_some_and(|(prefix, _)| matches!(source(prefix), Some("feishu" | "qq")));
+    identified.is_some()
+        && (origin.get("source").is_some() || legacy_channel || field("task_id").is_some())
 }
 
 fn find_record(

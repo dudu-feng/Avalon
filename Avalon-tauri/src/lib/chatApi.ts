@@ -117,6 +117,7 @@ export async function chat(
   attachments: ChatAttachmentRef[],
   onEvent: (ev: EngineEvent) => void,
   deliveryFiles?: string[],
+  imageAcknowledgements: string[] = [],
 ): Promise<Extract<EngineEvent, { type: 'done' }> | void> {
   const channel = new Channel<EngineEvent>();
   channel.onmessage = onEvent;
@@ -124,6 +125,7 @@ export async function chat(
     userInput,
     runId,
     attachments,
+    imageAcknowledgements,
     onEvent: channel,
     ...(deliveryFiles?.length ? { deliveryFiles } : {}),
   });

@@ -19,6 +19,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 
+mod storage;
+use storage::{check_path, check_tree, metadata, publish_new, sync_dir, verify_file, write_new_sync, Staging};
+
+#[cfg(test)]
+type TestCheckpoint = Box<dyn FnMut(&str, &Path) -> Result<()> + Send>;
+
 /// 技能索引项（SKILL.md 的 frontmatter，不含正文）
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
@@ -49,6 +55,8 @@ pub struct ParsedSkill {
 pub struct SkillRegistry {
     skills_dir: PathBuf,
     write_lock: std::sync::Mutex<()>,
+    #[cfg(test)]
+    checkpoint: std::sync::Mutex<Option<TestCheckpoint>>,
 }
 
 impl SkillRegistry {
@@ -57,12 +65,15 @@ impl SkillRegistry {
         Self {
             skills_dir,
             write_lock: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            checkpoint: std::sync::Mutex::new(None),
         }
     }
 
     /// 列出全部技能（name + description，按 name 排序）；目录不存在返回空列表
     pub fn list(&self) -> Result<Vec<Skill>> {
-        if !self.skills_dir.exists() {
+        check_path(&self.skills_dir)?;
+        if metadata(&self.skills_dir)?.is_none() {
             return Ok(Vec::new());
         }
         let mut skills = Vec::new();
@@ -74,9 +85,11 @@ impl SkillRegistry {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            let md_path = entry.path().join("SKILL.md");
-            // 缺 SKILL.md 或读失败的目录跳过（视为非技能目录）
-            let Ok(text) = std::fs::read_to_string(&md_path) else {
+            // 列表与读写共用入口归属；未知目录和链接保持原样但不授予技能身份。
+            if validate_name(&name).is_err() {
+                continue;
+            }
+            let Ok((_, text)) = self.owned_skill(&name) else {
                 continue;
             };
             let parsed = parse_skill(&text);
@@ -89,9 +102,7 @@ impl SkillRegistry {
     /// 读取单条技能 + 正文 + 参考文档列表
     pub fn get(&self, name: &str) -> Result<SkillDetail> {
         let name = validate_name(name)?;
-        let md_path = self.skills_dir.join(&name).join("SKILL.md");
-        let text = std::fs::read_to_string(&md_path)
-            .with_context(|| format!("读取技能失败: {}", md_path.display()))?;
+        let (_, text) = self.owned_skill(&name)?;
         let parsed = parse_skill(&text);
         let references = self.list_references(&name)?;
         Ok(SkillDetail {
@@ -105,46 +116,63 @@ impl SkillRegistry {
     /// 列出某技能的参考文档相对路径（references/ 下的 .md/.txt，递归，按名排序）
     pub fn list_references(&self, name: &str) -> Result<Vec<String>> {
         let name = validate_name(name)?;
+        self.owned_skill(&name)?;
         self.scan_references(&name)
     }
 
     /// 读取某技能的参考文档正文（ref_path 相对 references/ 目录，如 "sub/foo.md"）
     pub fn read_reference(&self, name: &str, ref_path: &str) -> Result<String> {
         let name = validate_name(name)?;
+        let (dir, _) = self.owned_skill(&name)?;
         let rel = validate_ref_path(ref_path)?;
-        let p = self.skills_dir.join(&name).join("references").join(&rel);
-        std::fs::read_to_string(&p)
-            .with_context(|| format!("读取技能参考失败: {}", p.display()))
+        let ref_dir = dir.join("references");
+        // 旧目录下载曾多拼一层 references。兼容契约路径及旧列表返回路径；
+        // 所有候选均检查，异文不能被优先级或回退规则隐藏。
+        let mut candidates = vec![rel.clone(), format!("references/{rel}")];
+        if let Some(rest) = rel.strip_prefix("references/") {
+            candidates.push(rest.to_string());
+        }
+        let mut found: Option<String> = None;
+        for candidate in candidates {
+            let path = ref_dir.join(candidate);
+            check_path(&path)?;
+            let Some(meta) = metadata(&path)? else { continue };
+            if !meta.is_file() {
+                return Err(anyhow!("技能参考路径不是普通文件"));
+            }
+            let text = std::fs::read_to_string(&path).context("读取技能参考失败")?;
+            if found.as_ref().is_some_and(|previous| previous != &text) {
+                return Err(anyhow!("新旧技能参考内容冲突，请保全文件后明确选择"));
+            }
+            found = Some(text);
+        }
+        found.ok_or_else(|| anyhow!("技能参考不存在"))
     }
 
     /// 新增技能（写 data/skills/<name>/SKILL.md）
     pub fn create(&self, name: &str, description: &str, content: &str) -> Result<Skill> {
-        let _guard = self.write_lock.lock().unwrap();
-        let name = validate_name(name)?;
-        let dir = self.skills_dir.join(&name);
-        if dir.join("SKILL.md").exists() {
-            return Err(anyhow!("技能 '{name}' 已存在"));
-        }
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("创建技能目录失败: {}", dir.display()))?;
-        std::fs::write(dir.join("SKILL.md"), render_skill_md(&name, description, content))
-            .with_context(|| format!("写入技能失败: {}", dir.join("SKILL.md").display()))?;
-        Ok(Skill {
-            name,
-            description: description.trim().to_string(),
-        })
+        self.install(name, description, content, &[])
     }
 
     /// 更新技能（name 只读，改 description + content）
     pub fn update(&self, name: &str, description: &str, content: &str) -> Result<Skill> {
         let _guard = self.write_lock.lock().unwrap();
         let name = validate_name(name)?;
-        let md_path = self.skills_dir.join(&name).join("SKILL.md");
-        if !md_path.exists() {
-            return Err(anyhow!("技能 '{name}' 不存在"));
+        let (dir, original) = self.owned_skill(&name)?;
+        let staging = Staging::new(&dir)?;
+        let temp = staging.0.join("SKILL.md");
+        let text = render_skill_md(&name, description, content);
+        write_new_sync(&temp, &text)?;
+        #[cfg(test)]
+        self.test_checkpoint("update_ready", &temp)?;
+        verify_file(&temp, &text)?;
+        // 提交前再次检查入口，校验失败不触碰旧版。
+        if self.owned_skill(&name)?.1 != original {
+            return Err(anyhow!("技能入口已变化，已拒绝更新"));
         }
-        std::fs::write(&md_path, render_skill_md(&name, description, content))
-            .with_context(|| format!("写入技能失败: {}", md_path.display()))?;
+        #[cfg(test)]
+        self.test_checkpoint("update_publish", &temp)?;
+        std::fs::rename(&temp, dir.join("SKILL.md")).context("原子替换技能入口失败")?;
         Ok(Skill {
             name,
             description: description.trim().to_string(),
@@ -162,28 +190,46 @@ impl SkillRegistry {
     ) -> Result<Skill> {
         let _guard = self.write_lock.lock().unwrap();
         let name = validate_name(name)?;
+        let references = validate_references(references)?;
+        check_path(&self.skills_dir)?;
         let dir = self.skills_dir.join(&name);
-        if dir.join("SKILL.md").exists() {
-            return Err(anyhow!("技能 '{name}' 已存在"));
+        if metadata(&dir)?.is_some() {
+            return Err(anyhow!("技能目标 '{name}' 已被占用，已保留原数据"));
         }
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("创建技能目录失败: {}", dir.display()))?;
-        std::fs::write(dir.join("SKILL.md"), render_skill_md(&name, description, content))
-            .with_context(|| format!("写入技能失败: {}", dir.join("SKILL.md").display()))?;
-
-        if !references.is_empty() {
-            let ref_dir = dir.join("references");
-            for (rel, text) in references {
-                let rel = validate_ref_path(rel)?;
-                let target = ref_dir.join(&rel);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)
-                        .with_context(|| format!("创建参考目录失败: {}", parent.display()))?;
-                }
-                std::fs::write(&target, text)
-                    .with_context(|| format!("写入参考文档失败: {}", target.display()))?;
+        std::fs::create_dir_all(&self.skills_dir).context("创建技能根目录失败")?;
+        check_path(&self.skills_dir)?;
+        // 同级暂存不进入 skills 扫描。独立挂载拒绝暂存，发布原语也禁止跨卷复制。
+        let parent = self.skills_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&self.skills_dir)?.dev() != std::fs::metadata(parent)?.dev() {
+                return Err(anyhow!("技能根目录位于独立挂载点，无法建立同文件系统暂存"));
             }
         }
+        let staging = Staging::new(parent)?;
+        let entry_text = render_skill_md(&name, description, content);
+        let entry = staging.0.join("SKILL.md");
+        write_new_sync(&entry, &entry_text)?;
+        #[cfg(test)]
+        self.test_checkpoint("entry_written", &staging.0)?;
+        for (rel, text) in &references {
+            let target = staging.0.join("references").join(rel);
+            std::fs::create_dir_all(target.parent().unwrap()).context("创建参考目录失败")?;
+            #[cfg(test)]
+            self.test_checkpoint("reference", &target)?;
+            write_new_sync(&target, text)?;
+        }
+        verify_file(&entry, &entry_text)?;
+        for (rel, text) in &references {
+            verify_file(&staging.0.join("references").join(rel), text)?;
+        }
+        sync_tree(&staging.0)?;
+        #[cfg(test)]
+        self.test_checkpoint("publish", &staging.0)?;
+        check_path(&self.skills_dir)?;
+        publish_new(&staging.0, &dir)?;
+        staging.published();
         Ok(Skill {
             name,
             description: description.trim().to_string(),
@@ -194,19 +240,40 @@ impl SkillRegistry {
     pub fn delete(&self, name: &str) -> Result<()> {
         let _guard = self.write_lock.lock().unwrap();
         let name = validate_name(name)?;
-        let dir = self.skills_dir.join(&name);
-        if !dir.exists() {
-            return Err(anyhow!("技能 '{name}' 不存在"));
-        }
+        let (dir, _) = self.owned_skill(&name)?;
+        check_tree(&dir)?;
         std::fs::remove_dir_all(&dir)
             .with_context(|| format!("删除技能目录失败: {}", dir.display()))?;
+        Ok(())
+    }
+
+    /// 可读取的普通入口即旧技能的归属证据，不要求补写 frontmatter 或标记。
+    fn owned_skill(&self, name: &str) -> Result<(PathBuf, String)> {
+        let dir = self.skills_dir.join(name);
+        let entry = dir.join("SKILL.md");
+        check_path(&entry)?;
+        if !metadata(&dir)?.is_some_and(|meta| meta.is_dir())
+            || !metadata(&entry)?.is_some_and(|meta| meta.is_file())
+        {
+            return Err(anyhow!("无法确认技能 '{name}' 的有效入口，已保留原数据"));
+        }
+        let text = std::fs::read_to_string(entry).context("技能入口无法读取，已保留原数据")?;
+        Ok((dir, text))
+    }
+
+    #[cfg(test)]
+    fn test_checkpoint(&self, phase: &str, path: &Path) -> Result<()> {
+        if let Some(callback) = self.checkpoint.lock().unwrap().as_mut() {
+            callback(phase, path)?;
+        }
         Ok(())
     }
 
     /// 扫描 references/ 下的文本文件（.md/.txt），返回相对路径，递归、排序
     fn scan_references(&self, name: &str) -> Result<Vec<String>> {
         let ref_dir = self.skills_dir.join(name).join("references");
-        if !ref_dir.exists() {
+        check_path(&ref_dir)?;
+        if metadata(&ref_dir)?.is_none() {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -228,27 +295,80 @@ fn validate_name(name: &str) -> Result<String> {
     {
         return Err(anyhow!("技能名称只能包含字母、数字、- 或 _"));
     }
+    validate_component(name)?;
     Ok(name.to_string())
 }
 
-/// 校验参考文档相对路径（相对 references/ 目录），防路径穿越。返回 trim 后的路径。
+/// 各平台采用相同的参考路径语义，包括 Windows 分隔符和保留名称。
 fn validate_ref_path(path: &str) -> Result<String> {
-    let path = path.trim();
-    if path.is_empty() {
+    let portable = path.trim().replace('\\', "/");
+    if portable.starts_with('/') {
+        return Err(anyhow!("参考文档不能使用绝对路径"));
+    }
+    let mut parts = Vec::new();
+    for part in portable.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(anyhow!("参考文档路径不能含 .."));
+        }
+        validate_component(part)?;
+        parts.push(part);
+    }
+    if parts.is_empty() {
         return Err(anyhow!("参考文档路径不能为空"));
     }
-    let norm = Path::new(path);
-    for comp in norm.components() {
-        match comp {
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
-                return Err(anyhow!("参考文档路径非法（不能含 .. 或绝对路径）"));
+    Ok(parts.join("/"))
+}
+
+fn validate_component(part: &str) -> Result<()> {
+    let device = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && matches!(device.as_bytes()[3], b'1'..=b'9'));
+    if reserved || part.ends_with(['.', ' '])
+        || part.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c))
+    {
+        return Err(anyhow!("技能路径含不支持的文件名"));
+    }
+    Ok(())
+}
+
+/// 整批预检：规范化重复、大小写别名及任意顺序的文件/目录冲突均不落盘。
+fn validate_references(references: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    let mut paths = std::collections::BTreeMap::<String, (String, bool)>::new();
+    let mut normalized = Vec::with_capacity(references.len());
+    for (path, text) in references {
+        let path = validate_ref_path(path)?;
+        let parts: Vec<_> = path.split('/').collect();
+        for i in 1..=parts.len() {
+            let spelling = parts[..i].join("/");
+            let key = spelling.to_lowercase();
+            let is_file = i == parts.len();
+            if let Some((previous, was_file)) = paths.get(&key) {
+                if previous != &spelling || *was_file || is_file {
+                    return Err(anyhow!("技能参考路径重名或文件目录冲突"));
+                }
+            } else {
+                paths.insert(key, (spelling, is_file));
             }
-            _ => {}
+        }
+        normalized.push((path, text.clone()));
+    }
+    Ok(normalized)
+}
+
+fn sync_tree(dir: &Path) -> Result<()> {
+    check_tree(dir)?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
         }
     }
-    Ok(path.to_string())
+    sync_dir(dir)
 }
 
 /// 递归遍历 references 目录，收集 .md/.txt 相对路径
@@ -263,9 +383,8 @@ fn walk_references(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()
         } else {
             format!("{prefix}/{name}")
         };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+        check_path(&entry.path())?;
+        let ft = entry.file_type().context("读取技能参考类型失败")?;
         if ft.is_dir() {
             walk_references(&entry.path(), &rel, out)?;
         } else if ft.is_file() && is_text_ref(&name) {
@@ -336,6 +455,9 @@ pub fn parse_skill(text: &str) -> ParsedSkill {
         content: body.trim_end().to_string(),
     }
 }
+
+#[cfg(test)]
+mod review6_e;
 
 #[cfg(test)]
 mod tests {

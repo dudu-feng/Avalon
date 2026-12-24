@@ -15,6 +15,7 @@ pub async fn chat(
     user_input: String,
     attachments: Option<Vec<ChatAttachment>>,
     delivery_files: Option<Vec<String>>,
+    image_acknowledgements: Option<Vec<String>>,
     run_id: Option<String>,
     engine: State<'_, Arc<Engine>>,
     on_event: Channel<EngineEvent>,
@@ -37,6 +38,7 @@ pub async fn chat(
         meta: Some(run.origin.clone()),
         attachments,
         delivery_files,
+        image_acknowledgements: image_acknowledgements.unwrap_or_default(),
     };
     // Channel 与命令结果可乱序。把已提交的附件终态随命令返回，前端按轮次只消费一次。
     let mut committed = None;

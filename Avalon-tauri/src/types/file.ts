@@ -32,6 +32,14 @@ export interface Observation {
   created_at: string;
 }
 
+/** 可能接收本次图片的模型服务。id 绑定服务、模型及账号，其他字段用于安全展示。 */
+export interface ImageRecipient {
+  id: string;
+  name: string;
+  model: string;
+  service: string;
+}
+
 /** 视觉能力状态（vision_status 命令返回） */
 export interface VisionStatus {
   enabled: boolean;
@@ -40,6 +48,8 @@ export interface VisionStatus {
   /** 活跃模型本身是否能看图 */
   active_supports_vision: boolean;
   ocr_enabled: boolean;
+  confirm_before_send: boolean;
+  recipients: ImageRecipient[];
 }
 
 /** 一次 temp/quarantine 清理的结果 */

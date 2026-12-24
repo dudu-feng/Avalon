@@ -123,7 +123,7 @@ impl LlmClient {
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("读取流失败")?;
+            let chunk = chunk.map_err(|error| error.without_url()).context("读取流失败")?;
             byte_buf.extend_from_slice(&chunk);
 
             // 只解码最后一个完整事件之前的字节，残缺事件的尾部（可能截断多字节字符）继续累积
@@ -208,9 +208,22 @@ impl LlmClient {
     /// 视觉层：非流式调用，messages 的 content 可以是 text + image_url 数组。
     /// 优先 JSON 模式（观察结果要求结构化），失败或空内容时降级为普通模式。
     pub async fn vision(&self, messages: &[Value]) -> Result<(String, TokenUsage)> {
+        self.vision_authorized(messages, || Ok(())).await
+    }
+
+    /// 每次实际请求前复核调用方授权，包括 JSON 模式失败或空内容后的兼容重试。
+    pub(crate) async fn vision_authorized(
+        &self,
+        messages: &[Value],
+        authorize: impl Fn() -> Result<()> + Send + Sync,
+    ) -> Result<(String, TokenUsage)> {
+        authorize()?;
         let (content, usage, _) = match self.invoke(messages, true).await {
             Ok(result) if !result.0.trim().is_empty() => Ok(result),
-            Ok(_) | Err(_) => self.invoke(messages, false).await,
+            Ok(_) | Err(_) => {
+                authorize()?;
+                self.invoke(messages, false).await
+            }
         }?;
         Ok((content, usage))
     }
@@ -235,12 +248,11 @@ impl LlmClient {
             req = req.timeout(Duration::from_secs(self.params.timeout_secs));
         }
 
-        let resp = req.send().await.context("请求 LLM 失败")?;
+        let resp = req.send().await.map_err(|error| error.without_url()).context("请求 LLM 失败")?;
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("LLM 请求失败 {}: {}", status.as_u16(), text));
+            // 任意服务正文不能进入公开错误链或另一家模型的输入。
+            return Err(anyhow!("LLM 请求失败（HTTP {}）", resp.status().as_u16()));
         }
         Ok(resp)
     }
@@ -276,7 +288,7 @@ impl LlmClient {
         }
 
         let resp = self.post(&body, false, None).await?;
-        let v: Value = resp.json().await.context("解析响应 JSON 失败")?;
+        let v: Value = resp.json().await.map_err(|error| error.without_url()).context("解析响应 JSON 失败")?;
 
         let content = v["choices"][0]["message"]["content"]
             .as_str()

@@ -71,6 +71,8 @@ pub struct UserInput<'a> {
     pub attachments: Vec<ChatAttachment>,
     /// 桌面用户选中用于本轮交付的上传文件。
     pub delivery_files: Vec<String>,
+    /// 桌面本次明确确认的图片接收方身份，不写入会话。
+    pub image_acknowledgements: Vec<String>,
 }
 
 impl<'a> UserInput<'a> {
@@ -82,6 +84,7 @@ impl<'a> UserInput<'a> {
             meta: None,
             attachments: Vec::new(),
             delivery_files: Vec::new(),
+            image_acknowledgements: Vec::new(),
         }
     }
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button, Card, ConfirmDialog, Input, Modal } from '../../ui';
-import { deleteContact, listContacts, updateContact, updateOwner } from '../../../lib/contactApi';
-import type { Contact, OwnerContact } from '../../../types/contact';
+import { deleteContact, listContacts, reloadContacts, updateContact, updateOwner } from '../../../lib/contactApi';
+import type { Contact, ContactStatus, OwnerContact } from '../../../types/contact';
 import styles from './ContactsSettings.module.css';
 
 const PROFILE_MAX_CHARS = 4000;
@@ -23,6 +23,9 @@ export function ContactsSettings() {
   const [users, setUsers] = useState<Contact[]>([]);
   const [owners, setOwners] = useState<Record<string, OwnerContact>>({});
   const [total, setTotal] = useState(0);
+  const [status, setStatus] = useState<ContactStatus | null>(null);
+  const [recovering, setRecovering] = useState(false);
+  const recoveryRequired = status?.recovery_required ?? false;
   const [query, setQuery] = useState('');
   const [reload, setReload] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -52,6 +55,7 @@ export function ContactsSettings() {
           setUsers(res.users);
           setOwners(res.owners ?? {});
           setTotal(res.total);
+          setStatus(res.status);
         } catch (e) {
           if (alive) setError(String(e));
         } finally {
@@ -75,7 +79,7 @@ export function ContactsSettings() {
   }
 
   async function handleSave() {
-    if (!editing) return;
+    if (!editing || recoveryRequired) return;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -92,7 +96,7 @@ export function ContactsSettings() {
   }
 
   async function handleDelete() {
-    if (!deleting) return;
+    if (!deleting || recoveryRequired) return;
     const target = deleting;
     setDeleting(null);
     setError(null);
@@ -116,19 +120,34 @@ export function ContactsSettings() {
   }
 
   async function handleSaveOwner() {
-    if (!editingOwner || !draftOwnerId.trim()) return;
+    if (!editingOwner || !draftOwnerId.trim() || recoveryRequired) return;
     setSavingOwner(true);
     setError(null);
     setNotice(null);
     try {
-      const updated = await updateOwner(editingOwner.key, draftOwnerId.trim(), draftOwnerName);
-      setOwners((map) => ({ ...map, [editingOwner.key]: updated }));
+      await updateOwner(editingOwner.key, draftOwnerId.trim(), draftOwnerName);
+      setReload((n) => n + 1);
       setNotice(`已保存${editingOwner.label}主人`);
       setEditingOwner(null);
     } catch (e) {
       setError(String(e));
     } finally {
       setSavingOwner(false);
+    }
+  }
+
+  async function handleRecover() {
+    setRecovering(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await reloadContacts();
+      setNotice('已重新读取修复后的通讯录');
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setReload((n) => n + 1);
+      setRecovering(false);
     }
   }
 
@@ -140,6 +159,19 @@ export function ContactsSettings() {
       title="通讯录"
       description="在这里核对或更正各渠道的主人绑定，并管理智能体在对话中登记的用户。"
     >
+      {recoveryRequired && (
+        <div role="status">
+          <p className={styles.error}>
+            通讯录待恢复：读取原文件失败，已暂停自动绑定、默认推送和资料修改。
+            原始材料已保留，请先备份主文件及同目录的 .bad 文件，再修复以下主文件并重新读取。
+          </p>
+          <p className={styles.id}>{status?.file_path}</p>
+          <p className={styles.hint}>不会自动选择备份或根据联系人猜测主人。主文件缺失时，请先恢复到上述位置。</p>
+          <Button variant="secondary" disabled={recovering || loading} onClick={() => void handleRecover()}>
+            {recovering ? '读取中…' : '重新读取修复文件'}
+          </Button>
+        </div>
+      )}
       <div className={styles.owners}>
         <div className={styles.ownerHead}>
           <span className={styles.ownerTitle}>主人</span>
@@ -164,12 +196,15 @@ export function ContactsSettings() {
                     <span className={styles.id}>{owner.id}</span>
                   </>
                 ) : (
-                  <span className={styles.ownerEmpty}>未绑定 · 请先用自己的账号私聊机器人</span>
+                  <span className={styles.ownerEmpty}>
+                    {recoveryRequired ? '待恢复 · 暂停主人绑定' : '未绑定 · 请先用自己的账号私聊机器人'}
+                  </span>
                 )}
               </div>
               <Button
                 variant="secondary"
                 size="sm"
+                disabled={recoveryRequired || loading || recovering}
                 onClick={() => openOwnerEdit(key, label, owner)}
               >
                 {owner ? '更正' : '补填'}
@@ -178,8 +213,9 @@ export function ContactsSettings() {
           );
         })}
         <p className={styles.hint}>
-          每个渠道分别绑定。首位符合准入条件的私聊者会自动绑定为主人，无需提前查找账号 ID。
-          私聊后点击「刷新绑定」核对结果；账号有误时点「更正」，缺少绑定时可手动「补填」。
+          {recoveryRequired
+            ? '恢复完成前不会接受新的主人绑定，也不会覆盖原始通讯录。'
+            : '每个渠道分别绑定。首位符合准入条件的私聊者会自动绑定为主人，无需提前查找账号 ID。私聊后点击「刷新绑定」核对结果；账号有误时点「更正」，缺少绑定时可手动「补填」。'}
         </p>
       </div>
 
@@ -206,9 +242,11 @@ export function ContactsSettings() {
 
       {users.length === 0 && !loading ? (
         <p className={styles.hint}>
-          {searching
-            ? '没有匹配的用户。'
-            : '通讯录为空。智能体在对话里遇到值得长期记住的人时，会主动记录到这里。'}
+          {recoveryRequired
+            ? '恢复前暂不显示原通讯录内容。'
+            : searching
+              ? '没有匹配的用户。'
+              : '通讯录为空。智能体在对话里遇到值得长期记住的人时，会主动记录到这里。'}
         </p>
       ) : (
         <ul className={styles.list}>
@@ -245,7 +283,7 @@ export function ContactsSettings() {
             <Button variant="secondary" onClick={() => setEditing(null)} disabled={saving}>
               取消
             </Button>
-            <Button onClick={() => void handleSave()} disabled={saving || !draftName.trim()}>
+            <Button onClick={() => void handleSave()} disabled={saving || recoveryRequired || !draftName.trim()}>
               {saving ? '保存中…' : '保存'}
             </Button>
           </>
@@ -289,7 +327,7 @@ export function ContactsSettings() {
             </Button>
             <Button
               onClick={() => void handleSaveOwner()}
-              disabled={savingOwner || !draftOwnerId.trim()}
+              disabled={savingOwner || recoveryRequired || !draftOwnerId.trim()}
             >
               {savingOwner ? '保存中…' : '保存'}
             </Button>

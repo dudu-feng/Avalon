@@ -9,10 +9,12 @@
 // 不记录消息数、最近活跃、群列表、关系、信任等级；用户说过的话在会话历史里，
 // 由智能体按 sender_id 自行检索。
 //
-// 存储为 data_root/channel/contacts.json，原子写；文件损坏时隔离为 .bad 并降级为空表。
+// 存储为 data_root/channel/contacts.json，提交成功后才发布内存；读取异常时保全原件并暂停写入。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{anyhow, Context, Result};
@@ -74,62 +76,124 @@ impl Default for ContactFile {
 }
 
 /// 内存中的完整通讯录。owners 与 users 分开放，保证主人不会混进用户列表
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ContactData {
     owners: BTreeMap<String, OwnerContact>,
     users: Vec<Contact>,
+    recovery_required: bool,
+}
+
+/// 设置页可显示待恢复状态及需要修复的主文件位置。
+#[derive(Debug, Serialize)]
+pub struct ContactStatus {
+    pub recovery_required: bool,
+    pub file_path: String,
+}
+
+/// 同一把锁下生成的普通用户、主人和恢复状态快照。
+#[derive(Serialize)]
+pub struct ContactView {
+    pub total: usize,
+    pub users: Vec<Contact>,
+    pub owners: BTreeMap<String, OwnerContact>,
+    pub status: ContactStatus,
 }
 
 /// 通讯录存储。跨渠道共享，用 Mutex 保证读改写串行
 pub struct ContactStore {
     path: PathBuf,
     inner: Mutex<ContactData>,
+    #[cfg(test)]
+    failure: Mutex<Option<TestFailure>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestFailure {
+    BeforeWrite,
+    Write,
+    Sync,
+    Rename,
+    Quarantine,
 }
 
 impl ContactStore {
-    /// 构造：读一次文件进内存。文件不存在/损坏时降级为空表，不阻断应用启动
+    /// 只有主文件和历史隔离件均不存在时，才视为首次空表。
     pub fn new(path: PathBuf) -> Self {
-        let data = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<ContactFile>(&text) {
-                Ok(file) => ContactData {
-                    owners: file.owners,
-                    users: file.users,
-                },
-                Err(e) => {
-                    log::warn!(
-                        target: "contact",
-                        "通讯录文件解析失败，已隔离并降级为空表: {} - {e}",
-                        path.display()
-                    );
-                    quarantine(&path);
-                    ContactData::default()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ContactData::default(),
-            Err(e) => {
-                log::warn!(
-                    target: "contact",
-                    "读取通讯录失败，降级为空表: {} - {e}",
-                    path.display()
-                );
-                ContactData::default()
-            }
-        };
-
-        Self {
+        let store = Self {
             path,
-            inner: Mutex::new(data),
+            inner: Mutex::new(ContactData::default()),
+            #[cfg(test)]
+            failure: Mutex::new(None),
+        };
+        *store.lock() = store.load(true).unwrap_or_else(|e| {
+            log::warn!(target: "contact", "通讯录待恢复，已暂停绑定和写入: {e:#}");
+            ContactData {
+                recovery_required: true,
+                ..ContactData::default()
+            }
+        });
+        store
+    }
+
+    /// 显式重读用户修复的主文件；不会选择备份，也不把缺失文件当作新空表。
+    pub fn reload(&self) -> Result<()> {
+        let mut data = self.lock();
+        match self.load(false) {
+            Ok(loaded) => {
+                *data = loaded;
+                Ok(())
+            }
+            Err(e) => {
+                *data = ContactData {
+                    recovery_required: true,
+                    ..ContactData::default()
+                };
+                Err(e.context("通讯录仍待恢复，请保全原件并修复主文件后重试"))
+            }
         }
+    }
+
+    fn load(&self, allow_first: bool) -> Result<ContactData> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if allow_first && !has_quarantined_file(&self.path)? {
+                    return Ok(ContactData::default());
+                }
+                return Err(anyhow!("通讯录主文件缺失，需要恢复"));
+            }
+            Err(e) => return Err(e).context("读取通讯录失败，原文件已保留"),
+        };
+        let parsed = (|| -> Result<ContactData> {
+            let file: ContactFile = serde_json::from_slice(&bytes).context("通讯录格式无效")?;
+            if file.version != 1 {
+                return Err(anyhow!("不支持的通讯录版本"));
+            }
+            let data = ContactData {
+                owners: file.owners,
+                users: file.users,
+                recovery_required: false,
+            };
+            validate_snapshot(&data)?;
+            Ok(data)
+        })();
+        if parsed.is_err() {
+            // 先独占建立并同步原始字节的隔离副本，再移除主文件。
+            // 无法保全时保留主文件，下次启动仍会遇到同一故障。
+            if let Err(e) = self.quarantine(&bytes) {
+                log::warn!(target: "contact", "隔离通讯录失败，主文件已保留: {e:#}");
+            }
+        }
+        parsed
     }
 
     // ============ 普通用户 ============
 
-    /// 记录一个新用户。id 已存在时拒绝，调用方应改用 update。
-    /// 主人 id 也拒绝：主人只存 id + 昵称，画像归灵魂模块，不能在 users 里重复登记
     pub fn record(&self, id: &str, name: &str, profile: &str) -> Result<Contact> {
         let contact = validate_contact(id, name, profile)?;
-
         let mut data = self.lock();
+        ensure_ready(&data)?;
         if is_owner_id(&data, &contact.id) {
             return Err(owner_conflict_error());
         }
@@ -139,13 +203,13 @@ impl ContactStore {
                 contact.id
             ));
         }
-        data.users.push(contact.clone());
-        self.write_locked(&data)?;
+        let mut candidate = data.clone();
+        candidate.users.push(contact.clone());
+        self.commit(&mut data, candidate)?;
         Ok(contact)
     }
 
-    /// 更新已有用户的 name / profile。profile 是整体替换。
-    /// 两个字段都为空表示没有实际更新，返回参数错误
+    /// 更新整体候选条目，全部校验通过后才进行 I/O。
     pub fn update(&self, id: &str, name: Option<&str>, profile: Option<&str>) -> Result<Contact> {
         let id = id.trim();
         if id.is_empty() {
@@ -154,8 +218,8 @@ impl ContactStore {
         if name.is_none() && profile.is_none() {
             return Err(anyhow!("name 与 profile 至少提供一个"));
         }
-
         let mut data = self.lock();
+        ensure_ready(&data)?;
         if is_owner_id(&data, id) {
             return Err(owner_conflict_error());
         }
@@ -164,117 +228,89 @@ impl ContactStore {
             .iter()
             .position(|u| u.id == id)
             .ok_or_else(|| anyhow!("没有找到该用户（{id}），请先 record_user"))?;
-
-        if let Some(name) = name {
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(anyhow!("name 不能为空"));
-            }
-            if name.chars().count() > NAME_MAX_CHARS {
-                return Err(anyhow!("name 过长（上限 {NAME_MAX_CHARS} 字符）"));
-            }
-            data.users[index].name = name.to_string();
-        }
-        if let Some(profile) = profile {
-            let profile = profile.trim();
-            if profile.chars().count() > PROFILE_MAX_CHARS {
-                return Err(anyhow!("profile 过长（上限 {PROFILE_MAX_CHARS} 字符）"));
-            }
-            data.users[index].profile = profile.to_string();
-        }
-
-        let updated = data.users[index].clone();
-        self.write_locked(&data)?;
+        let previous = &data.users[index];
+        let updated = validate_contact(
+            id,
+            name.unwrap_or(&previous.name),
+            profile.unwrap_or(&previous.profile),
+        )?;
+        let mut candidate = data.clone();
+        candidate.users[index] = updated.clone();
+        self.commit(&mut data, candidate)?;
         Ok(updated)
     }
 
-    /// 删除一个用户。只供前端主人管理，不暴露给智能体工具
     pub fn delete(&self, id: &str) -> Result<()> {
         let id = id.trim();
         if id.is_empty() {
             return Err(anyhow!("id 不能为空"));
         }
-
         let mut data = self.lock();
+        ensure_ready(&data)?;
+        if is_owner_id(&data, id) {
+            return Err(owner_conflict_error());
+        }
         let index = data
             .users
             .iter()
             .position(|u| u.id == id)
             .ok_or_else(|| anyhow!("没有找到该用户（{id}）"))?;
-        data.users.remove(index);
-        self.write_locked(&data)
+        let mut candidate = data.clone();
+        candidate.users.remove(index);
+        self.commit(&mut data, candidate)
     }
 
-    /// 按 id 精确查询（只在普通用户区查）
     pub fn get(&self, id: &str) -> Option<Contact> {
-        self.lock().users.iter().find(|u| u.id == id).cloned()
+        let data = self.lock();
+        let found = visible_users(&data).find(|u| u.id == id).cloned();
+        found
     }
 
-    /// 按 name 精确查询（去空白、大小写不敏感，只在普通用户区查）
     pub fn find_by_name(&self, name: &str) -> Vec<Contact> {
         let needle = name.trim().to_lowercase();
         if needle.is_empty() {
             return Vec::new();
         }
-        self.lock()
-            .users
-            .iter()
+        let data = self.lock();
+        visible_users(&data)
             .filter(|u| u.name.to_lowercase() == needle)
             .cloned()
             .collect()
     }
 
-    /// 列出普通用户。query 对 id / name / profile 做模糊匹配；limit 由调用方 clamp
     pub fn list(&self, query: Option<&str>, limit: usize) -> Vec<Contact> {
-        let needle = query
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
-        let mut users: Vec<Contact> = self
-            .lock()
-            .users
-            .iter()
-            .filter(|u| match &needle {
-                Some(q) => {
-                    u.id.to_lowercase().contains(q)
-                        || u.name.to_lowercase().contains(q)
-                        || u.profile.to_lowercase().contains(q)
-                }
-                None => true,
-            })
-            .cloned()
-            .collect();
-
-        users.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        users.truncate(limit);
-        users
+        list_users(&self.lock(), query, limit)
     }
 
-    /// 普通用户总数（不含主人）
     pub fn len(&self) -> usize {
-        self.lock().users.len()
+        visible_users(&self.lock()).count()
+    }
+
+    pub fn view(&self, query: Option<&str>, limit: usize) -> ContactView {
+        let data = self.lock();
+        ContactView {
+            total: visible_users(&data).count(),
+            users: list_users(&data, query, limit),
+            owners: data.owners.clone(),
+            status: ContactStatus {
+                recovery_required: data.recovery_required,
+                file_path: self.path.to_string_lossy().into_owned(),
+            },
+        }
     }
 
     // ============ 主人 ============
 
-    /// 全部已记录的主人，按渠道名索引
-    pub fn owners(&self) -> BTreeMap<String, OwnerContact> {
-        self.lock().owners.clone()
-    }
-
-    /// 某渠道的主人
     pub fn owner(&self, channel: &str) -> Option<OwnerContact> {
         self.lock().owners.get(channel.trim()).cloned()
     }
 
-    /// 某渠道主人的裸 id（去掉渠道前缀），渠道发送接口用这个
     pub fn owner_open_id(&self, channel: &str) -> Option<String> {
         let channel = channel.trim();
         self.owner(channel)
             .map(|o| strip_channel_prefix(&o.id, channel).to_string())
     }
 
-    /// 判断某个发送者是否该渠道主人。raw 可以带前缀，也可以是裸 id
     pub fn is_owner(&self, channel: &str, raw: &str) -> bool {
         let channel = channel.trim();
         let raw = raw.trim();
@@ -282,48 +318,41 @@ impl ContactStore {
             return false;
         }
         let id = canonical_id(channel, raw);
-        self.lock()
-            .owners
-            .get(channel)
-            .map(|o| o.id == id)
-            .unwrap_or(false)
+        self.lock().owners.get(channel).is_some_and(|o| o.id == id)
     }
 
-    /// 系统自动记录主人：第一个私聊并通过准入的人生效，已有主人时不覆盖。
-    ///
-    /// 同 id 再次到达且本地昵称为空时补上昵称（QQ 事件偶尔带 username，
-    /// 首次可能拿不到）。返回 true 表示本次首次写入。
+    /// 首次登记返回 true；已有主人或补齐同一主人的昵称返回 false。
     pub fn record_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<bool> {
         let channel = validate_owner_channel(channel)?;
         let id = validate_owner_id(raw_id, &channel)?;
         let name = normalize_owner_name(name)?;
-
         let mut data = self.lock();
+        ensure_ready(&data)?;
         if let Some(existing) = data.owners.get(&channel) {
             if existing.id == id && existing.name.is_empty() && !name.is_empty() {
-                if let Some(entry) = data.owners.get_mut(&channel) {
-                    entry.name = name;
-                }
-                self.write_locked(&data)?;
+                let mut candidate = data.clone();
+                candidate.owners.insert(channel, OwnerContact { id, name });
+                self.commit(&mut data, candidate)?;
             }
             return Ok(false);
         }
-
-        data.owners.insert(channel, OwnerContact { id, name });
-        self.write_locked(&data)?;
+        let mut candidate = data.clone();
+        candidate.owners.insert(channel, OwnerContact { id, name });
+        self.commit(&mut data, candidate)?;
         Ok(true)
     }
 
-    /// 手工更正主人（前端通讯录页）。id 与昵称整体替换，id 必填
     pub fn set_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<OwnerContact> {
         let channel = validate_owner_channel(channel)?;
-        let id = validate_owner_id(raw_id, &channel)?;
-        let name = normalize_owner_name(name)?;
-
-        let owner = OwnerContact { id, name };
+        let owner = OwnerContact {
+            id: validate_owner_id(raw_id, &channel)?,
+            name: normalize_owner_name(name)?,
+        };
         let mut data = self.lock();
-        data.owners.insert(channel, owner.clone());
-        self.write_locked(&data)?;
+        ensure_ready(&data)?;
+        let mut candidate = data.clone();
+        candidate.owners.insert(channel, owner.clone());
+        self.commit(&mut data, candidate)?;
         Ok(owner)
     }
 
@@ -331,25 +360,177 @@ impl ContactStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 锁内序列化 + 原子写（tmp + rename）
-    fn write_locked(&self, data: &ContactData) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建通讯录目录失败: {}", parent.display()))?;
+    fn commit(&self, current: &mut ContactData, candidate: ContactData) -> Result<()> {
+        validate_snapshot(&candidate)?;
+        self.write_locked(&candidate)?;
+        *current = candidate;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_at(&self, point: TestFailure) -> Result<()> {
+        if *self.failure.lock().unwrap() == Some(point) {
+            return Err(anyhow!("通讯录测试注入故障"));
         }
-        let content = serde_json::to_string_pretty(&ContactFile {
+        Ok(())
+    }
+
+    fn write_locked(&self, data: &ContactData) -> Result<()> {
+        let content = serde_json::to_vec_pretty(&ContactFile {
             version: 1,
             owners: data.owners.clone(),
             users: data.users.clone(),
         })
         .context("序列化通讯录失败")?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &content)
-            .with_context(|| format!("写入通讯录临时文件失败: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("原子替换通讯录文件失败: {}", self.path.display()))?;
-        Ok(())
+        #[cfg(test)]
+        self.fail_at(TestFailure::BeforeWrite)?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).context("创建通讯录目录失败")?;
+        }
+        let (tmp, mut file) = exclusive_file(&self.path, "tmp")?;
+        let result = (|| -> Result<()> {
+            #[cfg(test)]
+            {
+                file.write_all(&content[..content.len() / 2])?;
+                self.fail_at(TestFailure::Write)?;
+            }
+            #[cfg(test)]
+            file.write_all(&content[content.len() / 2..])
+                .context("写入通讯录临时文件失败")?;
+            #[cfg(not(test))]
+            file.write_all(&content).context("写入通讯录临时文件失败")?;
+            #[cfg(test)]
+            self.fail_at(TestFailure::Sync)?;
+            file.sync_all().context("同步通讯录临时文件失败")?;
+            drop(file);
+            #[cfg(test)]
+            self.fail_at(TestFailure::Rename)?;
+            std::fs::rename(&tmp, &self.path).context("原子替换通讯录文件失败")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
+
+    fn quarantine(&self, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        self.fail_at(TestFailure::Quarantine)?;
+        let (bad, mut file) = exclusive_file(&self.path, "bad")?;
+        let saved = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = saved {
+            let _ = std::fs::remove_file(&bad);
+            return Err(e).context("保存通讯录原始字节失败");
+        }
+        // 完整隔离件已落盘。即使移除主文件失败，也保留两份材料。
+        std::fs::remove_file(&self.path).context("移除已保全的损坏主文件失败")
+    }
+}
+
+fn ensure_ready(data: &ContactData) -> Result<()> {
+    if data.recovery_required {
+        return Err(anyhow!(
+            "通讯录待恢复，已暂停主人绑定和写入；请修复主文件后在设置中重新读取"
+        ));
+    }
+    Ok(())
+}
+
+fn visible_users(data: &ContactData) -> impl Iterator<Item = &Contact> {
+    data.users.iter().filter(|u| !is_owner_id(data, &u.id))
+}
+
+fn list_users(data: &ContactData, query: Option<&str>, limit: usize) -> Vec<Contact> {
+    let needle = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut users: Vec<_> = visible_users(data)
+        .filter(|u| match &needle {
+            Some(q) => {
+                u.id.to_lowercase().contains(q)
+                    || u.name.to_lowercase().contains(q)
+                    || u.profile.to_lowercase().contains(q)
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    users.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    users.truncate(limit);
+    users
+}
+
+fn validate_snapshot(data: &ContactData) -> Result<()> {
+    ensure_ready(data)?;
+    let mut ids = BTreeSet::new();
+    for user in &data.users {
+        if validate_contact(&user.id, &user.name, &user.profile)? != *user || !ids.insert(&user.id)
+        {
+            return Err(anyhow!("通讯录用户字段或重复 id 无效"));
+        }
+    }
+    for (channel, owner) in &data.owners {
+        let channel = validate_owner_channel(channel)?;
+        if validate_owner_id(&owner.id, &channel)? != owner.id
+            || normalize_owner_name(&owner.name)? != owner.name
+        {
+            return Err(anyhow!("通讯录主人字段无效"));
+        }
+    }
+    // users 中与主人同 id 的历史资料保留，只在普通视图隐藏。
+    Ok(())
+}
+
+/// 每次独占创建一个新文件；已存在的未知临时件永不覆盖或清理。
+fn exclusive_file(path: &Path, kind: &str) -> Result<(PathBuf, std::fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!(
+            "{}.{kind}-{}-{stamp}-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp = path.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("独占创建通讯录文件失败"),
+        }
+    }
+}
+
+fn has_quarantined_file(path: &Path) -> Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("无法确认通讯录隔离文件状态"),
+    };
+    let prefix = format!(
+        "{}.bad-",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    for entry in entries {
+        if entry?.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 主人 id 与普通用户 id 冲突时的统一提示
@@ -401,6 +582,9 @@ fn validate_owner_id(raw: &str, channel: &str) -> Result<String> {
         return Err(anyhow!("主人 id 不能为空"));
     }
     let id = canonical_id(channel, raw);
+    if !id.starts_with(&format!("{channel}:")) || strip_channel_prefix(&id, channel).is_empty() {
+        return Err(anyhow!("主人 id 与渠道不匹配"));
+    }
     if channel == "feishu" && !valid_feishu_id(strip_channel_prefix(&id, channel), "ou_") {
         return Err(anyhow!("飞书主人必须是 ou_ 开头的用户 ID"));
     }
@@ -448,19 +632,8 @@ fn validate_contact(id: &str, name: &str, profile: &str) -> Result<Contact> {
     })
 }
 
-/// 损坏文件隔离为 contacts.json.bad-<时间戳>，保留现场供排查
-fn quarantine(path: &Path) {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let bad = path.with_extension(format!("json.bad-{stamp}"));
-    if let Err(e) = std::fs::rename(path, &bad) {
-        log::warn!(
-            target: "contact",
-            "隔离损坏通讯录失败: {} -> {}: {e}",
-            path.display(),
-            bad.display()
-        );
-    }
-}
+#[cfg(test)]
+mod review6_a;
 
 #[cfg(test)]
 mod tests {

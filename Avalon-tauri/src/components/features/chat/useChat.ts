@@ -49,8 +49,8 @@ export function useChatActions() {
 
   return useMemo(
     () => ({
-      send: (text: string, attachments?: MessageAttachment[], deliveryFiles?: DeliveryFileSelection[]) =>
-        chatStore.send(store, text, attachments, deliveryFiles),
+      send: (text: string, attachments?: MessageAttachment[], deliveryFiles?: DeliveryFileSelection[], imageAcknowledgements?: string[]) =>
+        chatStore.send(store, text, attachments, deliveryFiles, imageAcknowledgements),
       newSession: () => chatStore.newSession(store),
       stop: () => chatStore.stop(store),
       compressNow: () => chatStore.compressNow(store),

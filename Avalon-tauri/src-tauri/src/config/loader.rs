@@ -199,8 +199,8 @@ max_parallel = 4                      # 文件读取并发上限（1–4，1 为
 shell_allowlist = ["where", "ping", "ipconfig", "tasklist", "systeminfo", "hostname"]
 
 # 非主人（群聊成员、陌生人）允许调用的工具名。默认空 = 完全无工具。
-# 只有安全工具会生效：web_search、read_web_page、search_session_memory、
-# list_session_history、read_session_history。
+# 只有安全工具会生效：web_search、read_web_page、search_session_memory。
+# 会话原文 list_session_history、read_session_history 仅对主人开放。
 non_owner_allowlist = []
 
 # ============================================================

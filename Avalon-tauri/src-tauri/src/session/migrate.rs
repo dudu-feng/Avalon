@@ -43,10 +43,9 @@ pub fn group_turns(messages: &[Message]) -> Vec<Vec<Message>> {
     groups
 }
 
-/// 回填一组消息的 origin：
-/// - user 缺失时按桌面主人补齐；
-/// - assistant/tool 缺失时继承该轮 user 的 origin；
-/// - 旧外部消息的 trust 保持 Unknown，避免误标「非主人」。
+/// 补齐展示与去重所需来源，不补发历史回读权限：
+/// - user 缺失时保留 Unknown；assistant 缺失时继承该轮展示来源；
+/// - tool 缺失时仍缺失，不能用用户轮次替代工具自己的来源证据。
 pub fn fill_group_origin(group: &mut [Message]) {
     let group_origin = group
         .iter()
@@ -54,20 +53,21 @@ pub fn fill_group_origin(group: &mut [Message]) {
             Message::User { meta, .. } => meta.clone(),
             _ => None,
         })
-        .unwrap_or_else(MessageOrigin::desktop_owner);
+        .unwrap_or_else(|| MessageOrigin::new(MessageSource::Desktop, TrustLevel::Unknown));
 
     for message in group.iter_mut() {
         match message {
             Message::User { meta, .. } => {
                 if meta.is_none() {
-                    *meta = Some(MessageOrigin::desktop_owner());
+                    *meta = Some(group_origin.clone());
                 }
             }
-            Message::Assistant { origin, .. } | Message::Tool { origin, .. } => {
+            Message::Assistant { origin, .. } => {
                 if origin.is_none() {
                     *origin = Some(group_origin.clone());
                 }
             }
+            Message::Tool { .. } => {}
         }
     }
 }
@@ -96,7 +96,6 @@ pub fn prepare_merge_group(group: &mut [Message], legacy: Option<(&str, usize)>)
             Message::Assistant { origin, .. } | Message::Tool { origin, .. } => origin,
         };
         if let Some(origin) = origin {
-            normalize_legacy_trust(origin);
             if let Some((id, turn)) = legacy.filter(|_| !identified) {
                 origin.extra.insert(
                     "avalon_legacy_turn".into(),
@@ -125,16 +124,6 @@ pub fn complete_tool_turn(group: &[Message]) -> bool {
         }
         _ => true,
     })
-}
-
-/// 旧数据里外部来源缺少可信级别时，统一落成 Unknown；任务/桌面按主人。
-pub fn normalize_legacy_trust(origin: &mut MessageOrigin) {
-    if origin.trust != TrustLevel::Unknown {
-        return;
-    }
-    if matches!(origin.source, MessageSource::Desktop | MessageSource::Task) {
-        origin.trust = TrustLevel::Owner;
-    }
 }
 
 /// 清理不完整工具链，返回删除的消息数。

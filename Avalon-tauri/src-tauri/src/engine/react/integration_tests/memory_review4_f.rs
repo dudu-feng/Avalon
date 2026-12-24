@@ -70,7 +70,9 @@ async fn manual_compression_keeps_diagnostics_private() {
         .unwrap();
     let work = async {
         let error = f.session.compress_session().await.unwrap_err();
-        assert!(format!("{error:#}").contains("REVIEW4_BODY_718"));
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("LLM 请求失败（HTTP 500）"));
+        assert!(!diagnostic.contains("REVIEW4_BODY_718"));
         // 与手动 IPC 使用完全相同的公开映射。
         let public = crate::session::public_compress_error(&error);
         assert!(!public.contains("REVIEW4_BODY_718"));

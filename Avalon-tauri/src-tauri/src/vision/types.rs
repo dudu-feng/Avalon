@@ -97,6 +97,8 @@ pub struct VisionCapability {
     /// 活跃模型本身是否能看图
     pub active_supports_vision: bool,
     pub ocr_enabled: bool,
+    pub confirm_before_send: bool,
+    pub recipients: Vec<super::plan::ImageRecipient>,
 }
 
 /// 视觉缓存 schema 版本

@@ -5,7 +5,7 @@
 
 #![allow(dead_code)] // session 模块供未来 engine/tool 引用，当前无调用方，接入后移除
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::engine::ToolExecutionStatus;
@@ -89,31 +89,25 @@ impl TrustLevel {
 ///
 /// 字段名在存储层继续叫 `meta`，旧会话文件可直接读取；未知字段（附件快照等）
 /// 收进 `extra`，序列化时原样展开，前端仍然能读到 `meta.attachments`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageOrigin {
     pub source: MessageSource,
-    #[serde(default)]
     pub trust: TrustLevel,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_name: Option<String>,
     /// 旧字段与附件快照等扩展信息；不做强类型约束
-    #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+// 仅供序列化保留原始字段，绝不作为授信标记；解码时始终以实际输入重建。
+// 放在已有 extra 中，保持跨工程的 struct literal 兼容。
+const ORIGIN_RAW: &str = "\0avalon_origin_raw";
 
 impl Default for MessageOrigin {
     fn default() -> Self {
@@ -182,10 +176,37 @@ impl MessageOrigin {
         })
     }
 
-    /// 从旧 `meta` JSON 反序列化：识别已知字段，其余原样保留。
+    /// 类型字段是展示投影；只有业务实际修改过的字段才使用投影值写回。
+    fn projected_fields(&self) -> Map<String, Value> {
+        let mut map = self.extra.clone();
+        map.remove(ORIGIN_RAW);
+        map.insert("source".into(), serde_json::json!(self.source));
+        map.insert("trust".into(), serde_json::json!(self.trust));
+        for (key, value) in [
+            ("run_id", &self.run_id),
+            ("chat_id", &self.chat_id),
+            ("chat_type", &self.chat_type),
+            ("sender_id", &self.sender_id),
+            ("sender_name", &self.sender_name),
+            ("message_id", &self.message_id),
+            ("task_id", &self.task_id),
+            ("task_name", &self.task_name),
+        ] {
+            map.remove(key);
+            if let Some(value) = value {
+                map.insert(key.into(), Value::String(value.clone()));
+            }
+        }
+        map
+    }
+
+    /// 从旧 `meta` JSON 反序列化：识别已知字段，保留原始证据供再次写出。
     pub fn from_value(value: Value) -> Self {
+        let original = value.clone();
         let Value::Object(mut map) = value else {
-            return Self::default();
+            let mut origin = Self::default();
+            origin.extra.insert(ORIGIN_RAW.into(), original);
+            return origin;
         };
 
         let sender_id = take_string(&mut map, "sender_id");
@@ -220,6 +241,8 @@ impl MessageOrigin {
                 .or_insert(Value::String(sender));
         }
 
+        // 历史里即使出现同名扩展字段，也不能替换本次解码看到的证据。
+        map.insert(ORIGIN_RAW.into(), original);
         Self {
             source,
             trust,
@@ -233,6 +256,34 @@ impl MessageOrigin {
             task_name: take_string(&mut map, "task_name"),
             extra: map,
         }
+    }
+}
+
+impl Serialize for MessageOrigin {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = self.projected_fields();
+        if let Some(raw) = self.extra.get(ORIGIN_RAW) {
+            let Some(original) = raw.as_object() else {
+                // 非对象旧来源没有可安全补齐的字段，按原样保全。
+                return raw.serialize(serializer);
+            };
+            let baseline = Self::from_value(raw.clone()).projected_fields();
+            for key in [
+                "source", "trust", "run_id", "chat_id", "chat_type", "sender_id", "sender_name",
+                "sender", "message_id", "task_id", "task_name",
+            ] {
+                if fields.get(key) == baseline.get(key) {
+                    fields.remove(key);
+                    if let Some(value) = original.get(key) {
+                        fields.insert(key.into(), value.clone());
+                    }
+                }
+            }
+            if let Some(value) = original.get(ORIGIN_RAW) {
+                fields.insert(ORIGIN_RAW.into(), value.clone());
+            }
+        }
+        fields.serialize(serializer)
     }
 }
 

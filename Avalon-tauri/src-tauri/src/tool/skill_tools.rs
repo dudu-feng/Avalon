@@ -110,6 +110,8 @@ pub async fn install_skill(
     args: &Value,
     registry: &SkillRegistry,
     http: &reqwest::Client,
+    ctx: &super::ToolContext,
+    contacts: Option<&crate::channel::contact::ContactStore>,
 ) -> String {
     let Some(url) = args.get("url").and_then(Value::as_str) else {
         return "参数错误: 缺少 url".to_string();
@@ -124,8 +126,8 @@ pub async fn install_skill(
     }
 
     // GitHub 目录链接 → 拉取整个技能文件夹
-    if let Some((owner, repo, branch, dirpath)) = parse_github_tree(url) {
-        return install_from_dir(args, registry, http, &owner, &repo, &branch, &dirpath).await;
+    if let Some(directory) = parse_github_tree(url) {
+        return install_from_dir(args, registry, http, &directory, ctx, contacts).await;
     }
 
     // 单文件形态：抓取 → 解析 → 落库（无 references）
@@ -156,6 +158,9 @@ pub async fn install_skill(
         },
     };
 
+    if let Err(error) = super::check_current_owner(ctx, contacts) {
+        return error;
+    }
     finish_install(registry, &name, &description, &parsed.content, &[])
 }
 
@@ -164,22 +169,19 @@ async fn install_from_dir(
     args: &Value,
     registry: &SkillRegistry,
     http: &reqwest::Client,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    dirpath: &str,
+    directory: &(String, String, String, String),
+    ctx: &super::ToolContext,
+    contacts: Option<&crate::channel::contact::ContactStore>,
 ) -> String {
+    let (owner, repo, branch, dirpath) = directory;
     let files = match fetch_skill_dir(http, owner, repo, branch, dirpath).await {
         Ok(f) => f,
         Err(e) => return format!("技能安装失败: {e}"),
     };
 
-    let skill_md = files
-        .iter()
-        .find(|(rel, _)| rel.eq_ignore_ascii_case("SKILL.md"))
-        .map(|(_, c)| c.clone());
-    let Some(skill_md) = skill_md else {
-        return "技能安装失败: 目录中未找到 SKILL.md".to_string();
+    let (skill_md, references) = match split_directory_downloads(files) {
+        Ok(parts) => parts,
+        Err(error) => return format!("技能安装失败: {error}"),
     };
     let parsed = parse_skill(&skill_md);
 
@@ -198,17 +200,39 @@ async fn install_from_dir(
         _ => dir_name,
     };
 
-    let references: Vec<(String, String)> = files
-        .into_iter()
-        .filter(|(rel, _)| !rel.eq_ignore_ascii_case("SKILL.md"))
-        .collect();
     let ref_count = references.len();
+    if let Err(error) = super::check_current_owner(ctx, contacts) {
+        return error;
+    }
     let msg = finish_install(registry, &name, &description, &parsed.content, &references);
     if ref_count > 0 && msg.starts_with("已安装") {
         format!("{msg}（含 {ref_count} 个参考文档）")
     } else {
         msg
     }
+}
+
+type DownloadedFiles = Vec<(String, String)>;
+
+/// 下载路径相对技能目录；注册表路径相对 references，且只剥离最外一层。
+fn split_directory_downloads(files: DownloadedFiles) -> Result<(String, DownloadedFiles)> {
+    let mut skill_md = None;
+    let mut references = Vec::new();
+    for (path, text) in files {
+        if path.eq_ignore_ascii_case("SKILL.md") {
+            if skill_md.replace(text).is_some() {
+                bail!("目录含多个技能入口，无法唯一识别");
+            }
+        } else if let Some((outer, relative)) = path.split_once('/') {
+            if !outer.eq_ignore_ascii_case("references") || relative.is_empty() {
+                bail!("目录下载结果含不支持的参考路径");
+            }
+            references.push((relative.to_string(), text));
+        } else {
+            bail!("目录下载结果含不支持的参考路径");
+        }
+    }
+    Ok((skill_md.context("目录中未找到 SKILL.md")?, references))
 }
 
 /// 统一落库并格式化结果
@@ -358,17 +382,26 @@ async fn fetch_text(http: &reqwest::Client, url: &str) -> Result<String> {
         .get(url)
         .send()
         .await
-        .with_context(|| format!("请求失败: {url}"))?;
+        .map_err(|error| error.without_url())
+        .context("技能下载请求失败")?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("HTTP {status} 拉取 {url}");
+        bail!("技能下载失败（HTTP {}）", status.as_u16());
     }
-    let bytes = resp.bytes().await.context("读取响应失败")?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|error| error.without_url())
+        .context("读取技能下载响应失败")?;
     if bytes.len() > MAX_FETCH_BYTES {
         bail!("内容超过 {}KB 上限，已拒绝", MAX_FETCH_BYTES / 1024);
     }
     String::from_utf8(bytes.to_vec()).context("内容不是合法 UTF-8 文本")
 }
+
+#[cfg(test)]
+#[path = "skill_tools_review6_f.rs"]
+mod review6_f;
 
 #[cfg(test)]
 mod tests {
@@ -383,6 +416,36 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         SkillRegistry::new(dir)
+    }
+
+    #[test]
+    fn review6_e_directory_downloads_strip_only_one_outer_reference_layer() {
+        let (entry, references) = split_directory_downloads(vec![
+            ("skill.md".into(), "plain body".into()),
+            ("references/auth.md".into(), "auth".into()),
+            ("References/references/deep.md".into(), "deep".into()),
+        ]).unwrap();
+        assert_eq!(entry, "plain body");
+        assert_eq!(references, vec![
+            ("auth.md".to_string(), "auth".to_string()),
+            ("references/deep.md".to_string(), "deep".to_string()),
+        ]);
+        let root = std::env::temp_dir().join(format!("avalon-review6-e-download-{:032x}", rand::random::<u128>()));
+        let registry = SkillRegistry::new(root.join("skills"));
+        let result = registry.install("sample", "", &entry, &references);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(registry.read_reference("sample", "auth.md").unwrap(), "auth");
+        assert_eq!(registry.get("sample").unwrap().references, vec!["auth.md", "references/deep.md"]);
+        assert!(root.join("skills/sample/references/auth.md").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review6_e_directory_downloads_require_one_unambiguous_entry() {
+        assert!(split_directory_downloads(vec![("references/a.md".into(), "a".into())]).is_err());
+        assert!(split_directory_downloads(vec![
+            ("SKILL.md".into(), "one".into()), ("skill.md".into(), "different".into())
+        ]).is_err());
     }
 
     #[test]

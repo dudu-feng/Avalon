@@ -206,6 +206,9 @@ impl ToolSet {
 
     /// 当前暴露的全部工具定义（基础工具 + 可选记忆检索 + 通讯录）
     fn defs(&self, ctx: &ToolContext) -> Vec<ToolDef> {
+        if super::check_current_owner(ctx, self.contacts.as_deref()).is_err() {
+            return Vec::new();
+        }
         let sandbox = self.sandbox();
         let mut defs = tool_defs(&sandbox);
         if ctx.is_owner
@@ -317,7 +320,7 @@ impl ToolSet {
         name: &str,
         args: &Value,
     ) -> super::channel_send::SendResult {
-        check_tool_permission(self.config.as_ref(), ctx, name)?;
+        check_tool_permission(self.config.as_ref(), self.contacts.as_deref(), ctx, name)?;
         // 旧版通知只保留内容，始终发给通讯录主人。
         let legacy;
         let args = match name {
@@ -362,6 +365,7 @@ impl ToolSet {
             return None;
         }
         let config = self.config.clone();
+        let contacts = self.contacts.clone();
         let ctx = ctx.clone();
         let args = args.clone();
         let cancel = cancel.clone();
@@ -373,7 +377,7 @@ impl ToolSet {
                 return None;
             }
             let started = std::time::Instant::now();
-            let result = check_tool_permission(config.as_ref(), &ctx, "read_file").and_then(|()| {
+            let result = check_tool_permission(config.as_ref(), contacts.as_deref(), &ctx, "read_file").and_then(|()| {
                 fs_tools::read_file_with_evidence(
                     &args,
                     &sandbox_from_config(config.as_ref()),
@@ -427,9 +431,11 @@ fn is_channel_send(name: &str) -> bool {
 
 fn check_tool_permission(
     config: Option<&ConfigStore>,
+    contacts: Option<&ContactStore>,
     ctx: &ToolContext,
     name: &str,
 ) -> Result<(), String> {
+    super::check_current_owner(ctx, contacts)?;
     // 即使旧白名单或历史工具调用仍存在，私人记忆也不对群聊和未知来源开放。
     if (diary_tools::is_diary_tool(name)
         || matches!(
@@ -525,7 +531,7 @@ impl ToolRegistry for ToolSet {
                 }
                 let started = std::time::Instant::now();
                 let result =
-                    check_tool_permission(self.config.as_ref(), ctx, name).and_then(|()| {
+                    check_tool_permission(self.config.as_ref(), self.contacts.as_deref(), ctx, name).and_then(|()| {
                         fs_tools::get_directory_contents_with_evidence(args, &self.sandbox(), true)
                     });
                 Some(timed_fs_result(result, started, tracker))
@@ -549,7 +555,7 @@ impl ToolRegistry for ToolSet {
                 .await
                 .map_err(|error| error.message);
         }
-        check_tool_permission(self.config.as_ref(), ctx, name)?;
+        check_tool_permission(self.config.as_ref(), self.contacts.as_deref(), ctx, name)?;
         if name == "import_reply_image" {
             let delivery = ctx
                 .desktop_delivery
@@ -564,10 +570,14 @@ impl ToolRegistry for ToolSet {
                 .filter(|path| !path.trim().is_empty())
                 .ok_or_else(|| "请提供图片的 file_path".to_string())?;
             let path = self.sandbox().resolve(requested)?;
-            return tokio::task::spawn_blocking(move || delivery.import_image(&path))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string());
+            let contacts = self.contacts.clone();
+            let ctx = ctx.clone();
+            return tokio::task::spawn_blocking(move || {
+                super::check_current_owner(&ctx, contacts.as_deref())?;
+                delivery.import_image(&path).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())?;
         }
         if matches!(name, "attach_file" | "create_reply_file") {
             let delivery = ctx
@@ -590,12 +600,15 @@ impl ToolRegistry for ToolSet {
             let registry = self.diary.clone().ok_or_else(|| "日记未配置".to_string())?;
             let name = name.to_string();
             let args = args.clone();
+            let contacts = self.contacts.clone();
+            let ctx = ctx.clone();
             return tokio::task::spawn_blocking(move || {
+                super::check_current_owner(&ctx, contacts.as_deref())?;
                 diary_tools::invoke(&name, &args, &registry)
+                    .map_err(|e| format!("日记操作失败: {e}"))
             })
             .await
-            .map_err(|_| "日记操作失败: 后台任务异常".to_string())?
-            .map_err(|e| format!("日记操作失败: {e}"));
+            .map_err(|_| "日记操作失败: 后台任务异常".to_string())?;
         }
 
         let output = match name {
@@ -626,7 +639,22 @@ impl ToolRegistry for ToolSet {
             "get_directory_contents" => fs_tools::get_directory_contents(args, &self.sandbox()),
             "view_image" => match &self.vision {
                 Some(v) => {
-                    vision_tools::view_image(args, v, &self.sandbox(), self.config.as_ref()).await
+                    let execution_ctx = ctx.clone();
+                    let contacts = self.contacts.clone();
+                    let vision = v.with_execution_authorization(move || {
+                        super::check_current_owner(&execution_ctx, contacts.as_deref())
+                            .map_err(anyhow::Error::msg)
+                    });
+                    let output = vision_tools::view_image(
+                        args,
+                        &vision,
+                        &self.sandbox(),
+                        self.config.as_ref(),
+                    )
+                    .await;
+                    // 同样阻止等待期间撤销后的缓存回读，并返回结构化权限拒绝。
+                    super::check_current_owner(ctx, self.contacts.as_deref())?;
+                    output
                 }
                 None => "图片查看未启用（设置 → 视觉）".to_string(),
             },
@@ -681,11 +709,13 @@ impl ToolRegistry for ToolSet {
                         let session = session.clone();
                         let args = args.clone();
                         let ctx = ctx.clone();
+                        let contacts = self.contacts.clone();
                         tokio::task::spawn_blocking(move || {
-                            history_tools::read_tool_result(&args, session.as_ref(), &ctx)
+                            super::check_current_owner(&ctx, contacts.as_deref())?;
+                            Ok::<_, String>(history_tools::read_tool_result(&args, session.as_ref(), &ctx))
                         })
                         .await
-                        .map_err(|_| "读取工具结果失败: 记录暂不可用".to_string())?
+                        .map_err(|_| "读取工具结果失败: 记录暂不可用".to_string())??
                     }
                     None => "读取工具结果失败: 会话历史未配置".into(),
                 }
@@ -735,7 +765,7 @@ impl ToolRegistry for ToolSet {
                 None => "技能未配置".to_string(),
             },
             "install_skill" => match &self.skill {
-                Some(s) => skill_tools::install_skill(args, s, &self.http).await,
+                Some(s) => skill_tools::install_skill(args, s, &self.http, ctx, self.contacts.as_deref()).await,
                 None => "技能未配置".to_string(),
             },
             "get_soul_entry" => match &self.soul {
@@ -1079,7 +1109,11 @@ mod tests {
             .map(|d| d.name)
             .collect();
         cfg.tools.non_owner_allowlist = private.iter().map(|n| n.to_string()).collect();
+        let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
+        contacts.set_owner("feishu", "ou_fixture", "").unwrap();
+        contacts.set_owner("qq", "fixture", "").unwrap();
         let set = ToolSet::new()
+            .with_contacts(contacts)
             .with_soul(soul.clone())
             .with_diary(diary)
             .with_config(ConfigStore::from_config(cfg));
@@ -1111,6 +1145,7 @@ mod tests {
                 let origin = crate::session::MessageOrigin {
                     source,
                     trust: crate::session::TrustLevel::Owner,
+                    sender_id: Some(if channel == "feishu" { "feishu:ou_fixture" } else { "qq:fixture" }.into()),
                     chat_type: chat_type.map(str::to_string),
                     ..Default::default()
                 };
@@ -1121,6 +1156,7 @@ mod tests {
             let origin = crate::session::MessageOrigin {
                 source,
                 trust: crate::session::TrustLevel::Owner,
+                sender_id: Some(if channel == "feishu" { "feishu:ou_fixture" } else { "qq:fixture" }.into()),
                 chat_type: Some(if channel == "feishu" { "p2p" } else { "c2c" }.into()),
                 ..Default::default()
             };
@@ -1299,8 +1335,8 @@ mod tests {
         assert!(history_tool_defs(false).is_empty());
         let names: Vec<&str> = history_tool_defs(true).iter().map(|d| d.name).collect();
         assert_eq!(names, vec!["list_session_history", "read_session_history"]);
-        assert_eq!(tool_scope("list_session_history"), ToolScope::NonOwnerSafe);
-        assert_eq!(tool_scope("read_session_history"), ToolScope::NonOwnerSafe);
+        assert_eq!(tool_scope("list_session_history"), ToolScope::OwnerOnly);
+        assert_eq!(tool_scope("read_session_history"), ToolScope::OwnerOnly);
     }
 
     #[test]

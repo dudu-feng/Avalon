@@ -1,7 +1,9 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent } from 'react';
 import { Button, CircleProgress, ConfirmDialog, Dropdown, Tooltip } from '../../ui';
-import { saveAttachment } from '../../../lib/fileApi';
+import { saveAttachment, visionStatus } from '../../../lib/fileApi';
+import { confirmImagePlan, missingImageRecipients } from './visionConfirmation';
+import type { ImageSendPlan } from './visionConfirmation';
 import type { ContextUsage, DeliveryFileSelection, MessageAttachment } from '../../../types/chat';
 import { attachmentInputError, canDeliverAttachment, DELIVERY_EXTENSIONS } from './attachmentInput';
 import styles from './ChatInput.module.css';
@@ -12,7 +14,7 @@ export interface ModelOption {
 }
 
 export interface ChatInputProps {
-  onSubmit: (text: string, attachments: MessageAttachment[], deliveryFiles: DeliveryFileSelection[]) => void;
+  onSubmit: (text: string, attachments: MessageAttachment[], deliveryFiles: DeliveryFileSelection[], imageAcknowledgements: string[]) => Promise<boolean | void> | boolean | void;
   onStop: () => void;
   isBusy?: boolean;
   /** 外部状态不允许发送（如后台渠道仍在流式输出），输入框保持可编辑 */
@@ -29,10 +31,6 @@ export interface ChatInputProps {
   visionEnabled?: boolean;
   /** 当前模型支持图片，但视觉总开关没开（提示去设置页启用） */
   visionCapableButDisabled?: boolean;
-  /** 实际视觉模型标识（用于首次外发确认文案与按模型记录确认） */
-  visionModel?: string;
-  /** 首次向该视觉模型发送图片前是否弹确认 */
-  confirmBeforeSend?: boolean;
 }
 
 /** textarea 自动增长的封顶高度（与 CSS 的 max-height 一致） */
@@ -40,34 +38,6 @@ const MAX_HEIGHT = 160;
 
 /** 单条消息最多携带的附件数，与后端 MAX_ATTACHMENTS_PER_MESSAGE 一致 */
 const MAX_ATTACHMENTS = 4;
-
-/** 已确认过外发的视觉模型列表：同一模型只提示一次，换模型重新提示 */
-const VISION_ACK_KEY = 'avalon.vision.acknowledged_models';
-
-function acknowledgedModels(): string[] {
-  try {
-    const raw = localStorage.getItem(VISION_ACK_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === 'string')
-      : [];
-  } catch {
-    // localStorage 不可用或内容损坏时按未确认处理：宁可多问一次
-    return [];
-  }
-}
-
-function markModelAcknowledged(model: string) {
-  try {
-    const list = acknowledgedModels();
-    if (!list.includes(model)) {
-      localStorage.setItem(VISION_ACK_KEY, JSON.stringify([...list, model]));
-    }
-  } catch {
-    // 持久化失败只影响下次是否重复确认，不阻断发送
-  }
-}
 
 interface PendingAttachment extends DeliveryFileSelection {
   interpretImage: boolean;
@@ -96,13 +66,14 @@ function ChatInputImpl({
   compressing = false,
   visionEnabled = false,
   visionCapableButDisabled = false,
-  visionModel = '',
-  confirmBeforeSend = true,
 }: ChatInputProps) {
   const [value, setValue] = useState('');
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [visionConfirmOpen, setVisionConfirmOpen] = useState(false);
+  const [visionPlan, setVisionPlan] = useState<ImageSendPlan | null>(null);
+  const preparingRef = useRef(false);
+  const valueRef = useRef('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [attachmentError, setAttachmentError] = useState('');
@@ -115,6 +86,7 @@ function ChatInputImpl({
     text: string;
     attachments: MessageAttachment[];
     deliveryFiles: DeliveryFileSelection[];
+    plan: ImageSendPlan;
   } | null>(null);
   /** 上传互斥：拖拽与选择器可能并发触发，不串行会突破 MAX_ATTACHMENTS 上限 */
   const uploadingRef = useRef(false);
@@ -197,18 +169,24 @@ function ChatInputImpl({
     field.style.height = `${Math.min(field.scrollHeight, MAX_HEIGHT)}px`;
   };
 
-  const sendNow = (text: string, payload: MessageAttachment[], deliveryFiles: DeliveryFileSelection[]) => {
-    onSubmit(text, payload, deliveryFiles);
-    setValue('');
+  const sendNow = async (text: string, payload: MessageAttachment[], deliveryFiles: DeliveryFileSelection[], acknowledgements: string[]) => {
+    const submittedValue = text;
+    const submittedAttachments = attachmentsRef.current.filter((item) => payload.some((image) => image.path === item.path) || deliveryFiles.some((file) => file.path === item.path));
+    const accepted = await onSubmit(text, payload, deliveryFiles, acknowledgements);
+    if (accepted === false || !mountedRef.current) return;
+    // 请求期间新输入的草稿和新加的附件仍保留。
+    if (valueRef.current.trim() === submittedValue) {
+      valueRef.current = '';
+      setValue('');
+      if (fieldRef.current) fieldRef.current.style.height = 'auto';
+    }
     setAttachmentError('');
-    attachmentsRef.current.forEach(revokePreview);
-    updateAttachments([]);
-    // 清空后复位为单行（height:auto 随空内容缩回）
-    if (fieldRef.current) fieldRef.current.style.height = 'auto';
+    submittedAttachments.forEach(revokePreview);
+    updateAttachments(attachmentsRef.current.filter((item) => !submittedAttachments.includes(item)));
   };
 
-  const submit = () => {
-    if (visionConfirmOpen) return;
+  const submit = async () => {
+    if (pendingSendRef.current || preparingRef.current) return;
     const trimmed = value.trim();
     const selected = attachmentsRef.current;
     if ((!trimmed && selected.length === 0) || isBusy || sendDisabled || uploadingRef.current) return;
@@ -227,27 +205,46 @@ function ChatInputImpl({
     }));
     const deliveryFiles = selected.filter((a) => a.deliverable).map(({ path, name }) => ({ path, name }));
 
-    // 图片会离开本机：首次向该视觉模型发送前确认一次
-    if (
-      payload.length > 0 &&
-      confirmBeforeSend &&
-      visionModel &&
-      !acknowledgedModels().includes(visionModel)
-    ) {
-      pendingSendRef.current = { text: trimmed, attachments: payload, deliveryFiles };
-      setVisionConfirmOpen(true);
-      return;
-    }
-
-    sendNow(trimmed, payload, deliveryFiles);
+    preparingRef.current = true;
+    try {
+      if (payload.length > 0) {
+        const plan = await visionStatus();
+        if (!mountedRef.current) return;
+        if (missingImageRecipients(plan).length > 0) {
+          pendingSendRef.current = { text: trimmed, attachments: payload, deliveryFiles, plan };
+          setVisionPlan(plan);
+          setVisionConfirmOpen(true);
+          return;
+        }
+        await sendNow(trimmed, payload, deliveryFiles, plan.recipients.map((recipient) => recipient.id));
+      } else {
+        await sendNow(trimmed, payload, deliveryFiles, []);
+      }
+    } catch (error) {
+      if (mountedRef.current) setAttachmentError(String(error));
+    } finally { preparingRef.current = false; }
   };
 
-  const confirmVisionSend = () => {
-    if (visionModel) markModelAcknowledged(visionModel);
-    setVisionConfirmOpen(false);
+  const confirmVisionSend = async () => {
     const pending = pendingSendRef.current;
-    pendingSendRef.current = null;
-    if (pending) sendNow(pending.text, pending.attachments, pending.deliveryFiles);
+    if (!pending || preparingRef.current || isBusy || sendDisabled) return;
+    preparingRef.current = true;
+    try {
+      const current = await visionStatus();
+      if (!mountedRef.current || pendingSendRef.current !== pending) return;
+      const confirmed = confirmImagePlan(pending.plan, current);
+      if (!confirmed.ready) {
+        pendingSendRef.current = { ...pending, plan: current };
+        setVisionPlan(current);
+        setAttachmentError('图片接收方已变化，请核对新的接收方后确认。');
+        return;
+      }
+      pendingSendRef.current = null;
+      setVisionConfirmOpen(false);
+      await sendNow(pending.text, pending.attachments, pending.deliveryFiles, confirmed.acknowledgements);
+    } catch (error) {
+      if (mountedRef.current) setAttachmentError(String(error));
+    } finally { preparingRef.current = false; }
   };
 
   const cancelVisionSend = () => {
@@ -273,6 +270,7 @@ function ChatInputImpl({
   };
 
   const onChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    valueRef.current = e.currentTarget.value;
     setValue(e.currentTarget.value);
     adjustHeight();
   };
@@ -459,9 +457,7 @@ function ChatInputImpl({
       <ConfirmDialog
         open={visionConfirmOpen}
         title="发送图片到模型服务商？"
-        description={`图片会先在本机缩放并去除 EXIF 元数据，然后发送给视觉模型${
-          visionModel ? `「${visionModel}」` : ''
-        }。请确认该服务商可信，且图片不含敏感信息。此确认每个模型只出现一次。`}
+        description={`图片会先在本机缩放并去除 EXIF 元数据，然后可能发送给：${visionPlan?.recipients.map((recipient) => `「${recipient.name} / ${recipient.model}」 ${recipient.service}（${recipient.id.slice(0, 8)}）`).join('；') ?? ''}。请确认这些服务可信，且图片不含敏感信息。服务地址、模型或账号变化后会再次确认。`}
         confirmText="发送"
         onConfirm={confirmVisionSend}
         onCancel={cancelVisionSend}

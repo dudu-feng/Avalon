@@ -408,6 +408,7 @@ pub fn run() {
             commands::channel::qq_status,
             commands::channel::qq_test_connection,
             commands::contacts::list_contacts,
+            commands::contacts::reload_contacts,
             commands::contacts::update_contact,
             commands::contacts::update_owner,
             commands::contacts::delete_contact,

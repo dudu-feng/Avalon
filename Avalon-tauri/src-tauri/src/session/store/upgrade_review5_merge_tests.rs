@@ -1,5 +1,6 @@
 use super::*;
 use crate::session::context::build_history_messages;
+include!("review6_c_tests.rs");
 
 #[test]
 fn indistinguishable_text_from_different_legacy_sessions_is_preserved() {

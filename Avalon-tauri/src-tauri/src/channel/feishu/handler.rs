@@ -230,7 +230,7 @@ impl MessageHandler {
         if !self.config.allow_users.is_empty()
             && !self.config.allow_users.contains(&msg.sender_open_id)
         {
-            log::info!(target: "feishu", "用户 {} 不在白名单，已忽略", msg.sender_open_id);
+            log::info!(target: "feishu", "消息准入拒绝：不在白名单，已忽略");
             return Ok(());
         }
 
@@ -439,6 +439,7 @@ impl MessageHandler {
             meta: Some(msg.origin()),
             attachments,
             delivery_files,
+            image_acknowledgements: Vec::new(),
         };
 
         // on_event 是同步闭包，里面不能 await，所以所有推送都挪到 pump 任务里

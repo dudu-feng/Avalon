@@ -274,10 +274,12 @@ impl FileSessionStore {
         // ① app → main：保留旧 id，raw / 向量 chunk / artifact 都不失效
         if !main_path.is_file() && app_path.is_file() {
             match self.read_session_file(&app_path) {
-                Ok(mut app) => {
-                    app.status = SessionStatus::Active;
-                    self.write_session_file(&main_path, &app)?;
-                    self.write_session_index(&app)?;
+                Ok(app) => {
+                    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&app_path)?)?;
+                    raw["status"] = serde_json::json!(SessionStatus::Active);
+                    let bytes = serde_json::to_vec_pretty(&raw)?;
+                    self.write_atomic(&main_path, &bytes)?;
+                    self.write_atomic(&self.history_dir().join(&app.id).join("index.json"), &bytes)?;
                     consumed_app = Some(app_path.clone());
                 }
                 Err(e) => {
@@ -361,7 +363,10 @@ impl FileSessionStore {
             if let Err(e) = if reusable {
                 Ok(())
             } else {
-                self.write_session_index(&data)
+                // 先保存原始来源和全部扩展字段；只改变状态，不能先写展示默认值。
+                let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+                raw["status"] = serde_json::json!(SessionStatus::Archived);
+                self.write_atomic(&index, &serde_json::to_vec_pretty(&raw)?)
             } {
                 log::warn!(
                     target: "session",
@@ -374,6 +379,12 @@ impl FileSessionStore {
             report.archived += 1;
 
             for (turn, mut group) in group_turns(&data.messages).into_iter().enumerate() {
+                // 参数也属于受限工具记录，即使没有全文引用也不能用轮次补齐授信。
+                if !verifiable_tool_origins(&group)? {
+                    report.skipped_turns += 1;
+                    log::warn!(target: "session", "迁移：工具来源无法核实，整轮保留在归档 {}", data.id);
+                    continue;
+                }
                 prepare_merge_group(&mut group, Some((&data.id, turn)));
                 merge.push((data.id.clone(), group));
             }
@@ -581,6 +592,23 @@ impl FileSessionStore {
         }
         Ok(())
     }
+}
+
+fn verifiable_tool_origins(group: &[Message]) -> Result<bool> {
+    for message in group {
+        if let Message::Tool { origin, .. } = message {
+            let Some(origin) = origin else {
+                return Ok(false);
+            };
+            let raw = serde_json::to_value(origin)?;
+            if !super::recall::identifiable_source(&raw)
+                || !crate::session::recall_origin_matches(origin, origin)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// 比较正文和未知字段，只有活动/归档状态差异可以忽略。

@@ -113,7 +113,7 @@ impl MessageHandler {
         if !self.config.allow_users.is_empty()
             && !self.config.allow_users.contains(&msg.sender_open_id)
         {
-            log::info!(target: "qq", "用户 {} 不在白名单，已忽略", msg.sender_open_id);
+            log::info!(target: "qq", "消息准入拒绝：不在白名单，已忽略");
             return Ok(());
         }
 
@@ -318,6 +318,7 @@ impl MessageHandler {
             meta: Some(msg.origin()),
             attachments,
             delivery_files,
+            image_acknowledgements: Vec::new(),
         };
 
         let stream_enabled = !msg.is_group() && self.config.official.stream_c2c;

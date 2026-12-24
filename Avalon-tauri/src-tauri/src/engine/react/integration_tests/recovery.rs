@@ -21,10 +21,9 @@ async fn session_recovery_public_failure() {
             .run(&tools, &mut cancel, |e| events.push(e))
             .await
             .unwrap_err();
-        assert!(
-            format!("{error:#}").contains(marker),
-            "内部诊断仍可追踪根因"
-        );
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("LLM 请求失败（HTTP 500）"), "诊断保留请求阶段与状态");
+        assert!(!diagnostic.contains(marker), "完整错误链也不保留任意服务正文");
         assert!(!error.to_string().contains(marker));
         let saved = fixture.session.get_current_session().unwrap();
         let disk = serde_json::to_string(&saved).unwrap();

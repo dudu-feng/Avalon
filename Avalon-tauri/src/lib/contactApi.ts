@@ -11,6 +11,11 @@ export async function listContacts(query?: string): Promise<ContactList> {
   });
 }
 
+/** 显式重读已修复的主文件；失败继续保持待恢复状态 */
+export async function reloadContacts(): Promise<void> {
+  return invoke<void>('reload_contacts');
+}
+
 /** 更新显示名或画像。profile 是整体替换 */
 export async function updateContact(
   id: string,

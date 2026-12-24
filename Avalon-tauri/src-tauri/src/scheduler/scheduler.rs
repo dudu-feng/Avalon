@@ -108,6 +108,7 @@ impl Scheduler {
                 meta: Some(origin),
                 attachments: Vec::new(),
                 delivery_files: Vec::new(),
+                image_acknowledgements: Vec::new(),
             };
 
             // 静默：过程事件不推前端，仅收集最终回复用于通知

@@ -71,8 +71,8 @@ impl ToolContext {
 
     /// 从已判定的消息来源构造工具上下文。
     ///
-    /// 信任级别在 engine 层结合通讯录判定后写入 origin；工具层只消费结论，
-    /// 不再重复查询通讯录，避免两处判断口径不一致。
+    /// 信任级别在 engine 层结合通讯录判定后写入 origin；该快照不会在同轮提权，
+    /// 工具实际执行前仍复核外部渠道主人的当前绑定。
     pub fn from_origin(origin: &MessageOrigin) -> Self {
         let channel_kind = match origin.source {
             MessageSource::Feishu => "feishu",
@@ -124,6 +124,23 @@ impl ToolContext {
     }
 }
 
+/// 只撤销外部渠道主人快照，不允许旧非主人轮次随绑定变化提权。
+pub(crate) fn check_current_owner(
+    ctx: &ToolContext,
+    contacts: Option<&crate::channel::contact::ContactStore>,
+) -> Result<(), String> {
+    if ctx.is_owner {
+        if let Some(channel) = ctx.channel_prefix() {
+            let sender = ctx.sender_id.as_deref().unwrap_or_default();
+            let raw = sender.strip_prefix(&format!("{channel}:")).unwrap_or(sender);
+            if !contacts.is_some_and(|store| store.is_owner(channel, raw)) {
+                return Err("权限不足: 本轮主人身份已失效，请由当前主人重新发起操作".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 工具权限级别：非主人白名单只能放行 NonOwnerSafe。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolScope {
@@ -134,11 +151,7 @@ pub enum ToolScope {
 /// 工具名 → 权限级别。新增工具时必须在这里归类，默认按 OwnerOnly 处理。
 pub fn tool_scope(name: &str) -> ToolScope {
     match name {
-        "web_search"
-        | "read_web_page"
-        | "search_session_memory"
-        | "list_session_history"
-        | "read_session_history" => ToolScope::NonOwnerSafe,
+        "web_search" | "read_web_page" | "search_session_memory" => ToolScope::NonOwnerSafe,
         // read_tool_result 读的是全局 main 会话的 artifact，无法区分归属：
         // 非主人放行会读到主人轮次的完整工具输出，因此归为 OwnerOnly。
         _ => ToolScope::OwnerOnly,

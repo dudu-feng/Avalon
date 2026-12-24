@@ -15,7 +15,7 @@ fn target(args: &Value, contacts: Option<&ContactStore>) -> Result<Target, Strin
     let Some(id) = arg(args, &["chat_id", "open_id"]) else {
         let owner = contacts
             .and_then(|c| c.owner_open_id("feishu"))
-            .ok_or("尚未记录飞书主人，请先私聊机器人或在设置 → 通讯录补填")?;
+            .ok_or("尚未记录有效的飞书主人，请先私聊机器人或在设置 → 通讯录补填 ou_ 开头的用户 ID；通讯录待恢复时请先修复")?;
         // 旧通讯录可能存有会话 ID，不能把默认主人推送变成群消息。
         if !valid_feishu_id(&owner, "ou_") {
             return Err("通讯录里的飞书主人必须是 ou_ 开头的用户，请在设置 → 通讯录更正".into());
@@ -41,6 +41,7 @@ pub(super) async fn send_to(
     let message = channel_send::prepare(args, ctx, sandbox)
         .await
         .map_err(|e| format!("参数错误: {e}。本次未发送。"))?;
+    super::check_current_owner(ctx, contacts)?;
     let target = target(args, contacts)?;
     let quote = arg(args, &["quote_message_id", "reply_to", "quote_id"]);
     if let Some(id) = quote.as_deref() {
@@ -71,6 +72,7 @@ pub(super) async fn send_to(
         Target::Chat(id) => format!("飞书会话 {id}"),
         Target::User(id) => format!("飞书用户 {id}"),
     };
+    super::check_current_owner(ctx, contacts)?;
     let mut receipt = Receipt::default();
     if let Some(text) = message.text {
         let result = match quote.as_deref() {
@@ -82,6 +84,10 @@ pub(super) async fn send_to(
         }
     }
     for (file, bytes) in message.attachments {
+        if let Err(error) = super::check_current_owner(ctx, contacts) {
+            receipt.details.push(error);
+            break;
+        }
         match handle
             .send_attachment(&target, quote.as_deref(), &run_id, &file, bytes)
             .await
@@ -108,8 +114,9 @@ mod tests {
 
     #[test]
     fn resolves_default_owner_and_explicit_user_or_chat() {
-        let path =
-            std::env::temp_dir().join(format!("avalon-send-{:032x}.json", rand::random::<u128>()));
+        let root = std::env::temp_dir().join(format!("avalon-send-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("contacts.json");
         let contacts = ContactStore::new(path.clone());
         contacts.record_owner("feishu", "ou_owner", "").unwrap();
         assert!(
@@ -139,7 +146,9 @@ mod tests {
             target(&json!({"chat_id":"oc_room"}), Some(&contacts)),
             Ok(Target::Chat(_))
         ));
-        std::fs::remove_file(path).unwrap();
+        assert!(!root.join("contacts.json").exists());
+        assert!(std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".bad-")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

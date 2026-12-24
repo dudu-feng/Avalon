@@ -88,8 +88,6 @@ export function ChatPage() {
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [activeModel, setActiveModelName] = useState('');
   const [visionEnabled, setVisionEnabled] = useState(false);
-  const [visionModel, setVisionModel] = useState('');
-  const [confirmBeforeSend, setConfirmBeforeSend] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const visibleMessages = useMemo(
@@ -114,7 +112,6 @@ export function ChatPage() {
     visionStatus()
       .then((s) => {
         setVisionEnabled(s.enabled);
-        setVisionModel(s.model ?? '');
       })
       .catch((e) => console.error('vision_status 失败:', e));
   };
@@ -125,7 +122,6 @@ export function ChatPage() {
       .then((cfg) => {
         setModels(cfg.models);
         setActiveModelName(cfg.active_model);
-        setConfirmBeforeSend(cfg.vision.confirm_before_send !== false);
       })
       .catch((e) => console.error('get_config 失败:', e));
     refreshVision();
@@ -214,8 +210,6 @@ export function ChatPage() {
             compressing={compressing}
             visionEnabled={visionEnabled}
             visionCapableButDisabled={!visionEnabled && activeSupportsVision}
-            visionModel={models.find((m) => m.name === visionModel)?.modelname || visionModel}
-            confirmBeforeSend={confirmBeforeSend}
           />
         ) : (
           <div className={styles.readonlyHint}>

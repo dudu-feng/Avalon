@@ -268,6 +268,10 @@ where
     }
     let mut tool_ctx = ToolContext::from_origin(&origin);
     let cfg = config.get();
+    if origin.source == MessageSource::Desktop && !input.attachments.is_empty() {
+        crate::vision::plan::verify_image_acknowledgements(&cfg, &input.image_acknowledgements)?;
+    }
+    let vision_snapshot = vision.snapshot(cfg.clone());
     let external_target =
         crate::channel::delivery::Target::from_reply(&run.reply).filter(|target| {
             target.allowed(&cfg, &origin)
@@ -376,7 +380,7 @@ where
         let paths: Vec<String> = input.attachments.iter().map(|a| a.path.clone()).collect();
         let Some(prepared) = until_stopped(
             cancel,
-            vision.build_user_message(&model_input, &paths, active_supports_vision),
+            vision_snapshot.build_user_message(&model_input, &paths, active_supports_vision),
         )
         .await
         else {
@@ -784,10 +788,8 @@ where
         } = &mut assistant
         {
             for call in calls {
-                if call.name == "create_reply_file" {
-                    // 交付正文只保留在文件。历史中的调用保留协议配对和文件名。
-                    call.arguments = visible_tool_arguments(&call.name, &call.arguments);
-                }
+                // 历史保留调用配对；交付正文和下载链接的敏感字段不进入公开副本。
+                call.arguments = visible_tool_arguments(&call.name, &call.arguments);
             }
         }
         if result.tool_calls.is_empty() {
@@ -1207,6 +1209,21 @@ fn tool_offered(tools_schema: &[Value], name: &str) -> bool {
 fn visible_tool_arguments(name: &str, arguments: &Value) -> Value {
     if name == "create_reply_file" {
         json!({"name": arguments.get("name").and_then(Value::as_str)})
+    } else if name == "install_skill" {
+        let mut public = arguments.clone();
+        if let Some(Value::String(link)) = public.get_mut("url") {
+            *link = match url::Url::parse(link) {
+                Ok(mut parsed) => {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                    parsed.set_query(None);
+                    parsed.set_fragment(None);
+                    parsed.to_string()
+                }
+                Err(_) => "[链接无法安全展示]".into(),
+            };
+        }
+        public
     } else {
         arguments.clone()
     }
@@ -1217,12 +1234,18 @@ fn assistant_tool_calls_msg(result: &ChatResult) -> Value {
         .tool_calls
         .iter()
         .map(|tc| {
+            // 执行仍用原参数，后续模型上下文只接收下载链接的公开副本。
+            let arguments = if tc.name == "install_skill" {
+                visible_tool_arguments(&tc.name, &tc.arguments)
+            } else {
+                tc.arguments.clone()
+            };
             json!({
                 "id": tc.id,
                 "type": "function",
                 "function": {
                     "name": tc.name,
-                    "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
+                    "arguments": serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string()),
                 }
             })
         })

@@ -48,9 +48,17 @@ impl VisionService {
             .acquire_many(cfg.concurrency as u32)
             .await
             .context("获取图片预处理许可失败")?;
+        self.authorize_execution()?;
         let files = self.files.clone();
         let relative = relative.to_string();
-        tokio::task::spawn_blocking(move || Self::prepare_blocking(&files, &relative, &cfg))
+        let authorization = self.execution_authorization.clone();
+        tokio::task::spawn_blocking(move || {
+            // 阻塞线程池也可能排队，文件读取及派生写入前再复核。
+            if let Some(authorize) = authorization {
+                authorize()?;
+            }
+            Self::prepare_blocking(&files, &relative, &cfg)
+        })
             .await
             .map_err(|e| anyhow::anyhow!("预处理任务失败: {e}"))?
     }
@@ -149,6 +157,7 @@ impl VisionService {
                 .acquire_many(cfg.concurrency as u32)
                 .await
                 .context("获取图片预处理许可失败")?;
+            self.authorize_execution()?;
             tokio::task::spawn_blocking(move || prepare::prepare(&bytes, &cfg))
                 .await
                 .map_err(|e| anyhow::anyhow!("预处理任务失败: {e}"))??
@@ -164,6 +173,8 @@ impl VisionService {
         sidecar: Option<&Sidecar>,
         question: Option<&str>,
     ) -> Result<Observation> {
+        // 预处理可能排队；撤销后连缓存观察也不能再向旧轮次返回。
+        self.authorize_execution()?;
         let model = self
             .resolve_model()
             .context("未配置视觉模型（[vision].enabled / [vision].model / supports_vision）")?;
@@ -411,8 +422,8 @@ impl VisionService {
         for (idx, path) in paths.iter().take(MAX_ATTACHMENTS_PER_MESSAGE).enumerate() {
             let prepared = match self.prepare(path).await {
                 Ok(p) => p,
-                Err(e) => {
-                    failures.push(format!("[图片 {} 读取失败：{e:#}]", idx + 1));
+                Err(_) => {
+                    failures.push(format!("[图片 {} 读取失败，请检查附件后重试]", idx + 1));
                     continue;
                 }
             };
@@ -432,9 +443,9 @@ impl VisionService {
                         .await
                     {
                         Ok(o) => Some(o),
-                        Err(e) => {
-                            // 图片本身仍会发给模型，观察失败只影响历史文本化
-                            failures.push(format!("[图片 {} 观察失败：{e:#}]", idx + 1));
+                        Err(_) => {
+                            // 图片本身仍会发给模型，观察失败只影响历史文本化。
+                            failures.push(format!("[图片 {} 观察失败，服务暂不可用]", idx + 1));
                             None
                         }
                     }
@@ -447,8 +458,8 @@ impl VisionService {
                     .await
                 {
                     Ok(o) => Some(o),
-                    Err(e) => {
-                        failures.push(format!("[图片 {} 识别失败：{e:#}]", idx + 1));
+                    Err(_) => {
+                        failures.push(format!("[图片 {} 识别失败，服务暂不可用]", idx + 1));
                         None
                     }
                 }
@@ -573,7 +584,14 @@ impl VisionService {
         ];
 
         let client = self.llm.client(model.clone(), self.config.get().llm.clone());
-        client.vision(&messages).await
+        if self.execution_authorization.is_some() {
+            // 已经过视觉信号量等待；兼容重试也必须在每次实际请求前复核。
+            client
+                .vision_authorized(&messages, || self.authorize_execution())
+                .await
+        } else {
+            client.vision(&messages).await
+        }
     }
 }
 
