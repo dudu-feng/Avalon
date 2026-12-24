@@ -309,6 +309,8 @@ impl Heart {
 
     fn run_health_checks(&self, now: Instant) {
         for item in self.vitals.run_checks(now) {
+            // 健康状态属于快照；仅有健康变化时也要让状态桥推送。
+            self.state_dirty.store(true, Ordering::Relaxed);
             let level = if item.ok {
                 EventLevel::Info
             } else {
@@ -381,4 +383,55 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod review8_tests {
+    use super::*;
+
+    #[test]
+    fn health_changes_dirty_snapshot_but_unchanged_checks_do_not() {
+        let mut cfg = crate::config::default_config().heart;
+        cfg.telemetry_enabled = false;
+        let heart = Heart::new(cfg, PathBuf::new());
+        let healthy = Arc::new(AtomicBool::new(true));
+        let flag = healthy.clone();
+        heart.register_check(Arc::new(FnHealthCheck::new(
+            "synthetic_dir",
+            Duration::from_secs(300),
+            move || {
+                if flag.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err("synthetic unavailable".into())
+                }
+            },
+        )));
+        let now = Instant::now();
+        heart.run_health_checks(now);
+        assert!(heart.snapshot().health[0].ok);
+        assert!(heart.state_dirty.swap(false, Ordering::Relaxed));
+        let first_seq = heart.snapshot().seq;
+
+        heart.run_health_checks(now + Duration::from_secs(301));
+        assert!(!heart.state_dirty.swap(false, Ordering::Relaxed));
+        assert_eq!(heart.snapshot().seq, first_seq);
+
+        healthy.store(false, Ordering::Relaxed);
+        heart.run_health_checks(now + Duration::from_secs(602));
+        assert!(!heart.snapshot().health[0].ok);
+        assert!(heart.snapshot().seq > first_seq);
+        assert!(heart.state_dirty.swap(false, Ordering::Relaxed));
+        let failed_seq = heart.snapshot().seq;
+
+        heart.run_health_checks(now + Duration::from_secs(903));
+        assert!(!heart.state_dirty.swap(false, Ordering::Relaxed));
+        assert_eq!(heart.snapshot().seq, failed_seq);
+
+        healthy.store(true, Ordering::Relaxed);
+        heart.run_health_checks(now + Duration::from_secs(1204));
+        assert!(heart.snapshot().health[0].ok);
+        assert!(heart.state_dirty.swap(false, Ordering::Relaxed));
+        assert!(heart.snapshot().seq > failed_seq);
+    }
 }

@@ -304,6 +304,7 @@ export type ChatMessage =
       id: string;
       /** 压缩上下文提示（运行时过程提示，不入历史）：running=压缩中 / done=完成 / error=失败 */
       role: 'compress';
+      runId?: string;
       status: 'running' | 'done' | 'error';
       error?: string;
     };

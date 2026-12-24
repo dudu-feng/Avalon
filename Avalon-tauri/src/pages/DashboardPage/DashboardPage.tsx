@@ -18,6 +18,10 @@ import {
 import type { DashboardKpi, DashboardRange } from '../../types/dashboard';
 import styles from './DashboardPage.module.css';
 
+const SOURCE_LABELS = {
+  usage: '用量', sessions: '会话', context: '上下文', config: '模型配置', tasks: '定时任务', subscription: '任务事件监听',
+};
+
 const RANGE_OPTIONS = [
   { value: '7', label: '7 天' },
   { value: '14', label: '14 天' },
@@ -59,6 +63,8 @@ export function DashboardPage() {
     trends,
     modelRanking,
     runStatus,
+    errors,
+    refresh,
     rangeDays,
     setRangeDays,
     loading,
@@ -87,6 +93,18 @@ export function DashboardPage() {
           onChange={(v) => setRangeDays(Number(v) as DashboardRange)}
         />
       </div>
+
+      {Object.values(errors).some(Boolean) && (
+        <div role="alert">
+          <p>部分数据未能更新，相关指标保留上次成功值；首次读取失败时的占位值不代表实际数量。</p>
+          <ul>
+            {Object.entries(errors).filter(([, error]) => error).map(([source, error]) => (
+              <li key={source}>{SOURCE_LABELS[source as keyof typeof SOURCE_LABELS]}：{error}</li>
+            ))}
+          </ul>
+          <button type="button" onClick={refresh} disabled={refreshing}>重新读取</button>
+        </div>
+      )}
 
       {/* 切区间时保留上一次渲染、只降低透明度，避免骨架屏闪一下造成跳动 */}
       <div className={`${styles.content} ${refreshing ? styles.dimmed : ''}`}>

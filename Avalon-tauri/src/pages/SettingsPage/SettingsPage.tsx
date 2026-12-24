@@ -19,11 +19,12 @@ import { SessionPanel } from './panels/SessionPanel';
 import { ToolsPanel } from './panels/ToolsPanel';
 import { ChannelPanel } from './panels/ChannelPanel';
 import { StoragePanel } from './panels/StoragePanel';
+import { ConfigRecoveryPanel } from './panels/ConfigRecoveryPanel';
 import { MaintenancePanel } from './panels/MaintenancePanel';
 import styles from './SettingsPage.module.css';
 
 export function SettingsPage() {
-  const { config, dirty, warnings, saving, saved, update, mutate, handleSave } = useSettingsConfig();
+  const { config, dirty, warnings, saving, saved, update, mutate, handleSave, replaceLoaded } = useSettingsConfig();
   const { confirm, requestConfirm, runConfirm, closeConfirm } = useSettingsConfirm();
   const { addModel, updateModel, removeModel, setActive } = useModelOperations(
     config,
@@ -43,7 +44,7 @@ export function SettingsPage() {
   }
 
   return (
-    <PageContainer title="设置" description="配置应用与模型调用列表，保存后即时生效。">
+    <PageContainer title="设置" description="配置应用与模型调用列表；路径改动在重启后生效。">
       {/* 顶部工具行：标签页 + 保存 */}
       <div className={styles.toolbar}>
         <Tabs options={TABS} value={tab} onChange={setTab} />
@@ -52,11 +53,13 @@ export function SettingsPage() {
             {dirty && <Badge variant="outline">未保存</Badge>}
             {saved && !dirty && <Badge variant="muted">已保存</Badge>}
           </div>
-          <Button variant="primary" onClick={handleSave} disabled={saving || !dirty}>
+          <Button variant="primary" onClick={handleSave} disabled={saving || !dirty || config.runtime_status?.recovery_required}>
             {saving ? '保存中…' : '保存配置'}
           </Button>
         </div>
       </div>
+
+      <ConfigRecoveryPanel config={config} dirty={dirty && !config.runtime_status?.recovery_required} onReload={replaceLoaded} />
 
       {/* 校验警告（跨标签页，始终置顶） */}
       {warnings.length > 0 && (

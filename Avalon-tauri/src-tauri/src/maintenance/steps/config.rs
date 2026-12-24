@@ -13,6 +13,12 @@ pub fn check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
     match fs::read_to_string(&path) {
         Ok(content) => {
             let bytes = content.len() as u64;
+            if toml::from_str::<crate::config::AppConfig>(&content).is_err() {
+                return CheckResult::new(ItemState::Warning, "配置格式无效，原件已保留；请修复后在设置重新读取").with_counts(1, 0, bytes);
+            }
+            if ctx.config.editable().runtime_status.is_some_and(|s| s.recovery_required) {
+                return CheckResult::new(ItemState::Warning, "配置仍处于待恢复状态，请显式重新读取后核对").with_counts(1, 0, bytes);
+            }
             if config_legacy(&content) {
                 CheckResult::new(
                     ItemState::Warning,

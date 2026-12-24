@@ -28,7 +28,7 @@ import {
   refreshUsage,
   runInit,
 } from './lifecycle';
-import { applyEvent, mapHistoryMessages, newStream, prependHistoryMessages, streamToMessage } from './reducer';
+import { applyEvent, displaySource, mapHistoryMessages, newStream, prependHistoryMessages, streamToMessage } from './reducer';
 import { newRunId, rememberDesktopRun } from './runs';
 import { enqueueDesktopEvent, flushStreams } from './streaming';
 import type { ChatStore } from './types';
@@ -49,6 +49,7 @@ export async function newSession(store: ChatStore) {
     await recoverSessionOperation(store, epoch);
   } finally {
     setState(store, { resetting: false });
+    await flushStaleRefresh();
   }
 }
 
@@ -72,6 +73,7 @@ export async function switchSession(store: ChatStore, id: string) {
     await recoverSessionOperation(store, epoch);
   } finally {
     setState(store, { switching: false });
+    await flushStaleRefresh();
   }
 }
 
@@ -227,14 +229,21 @@ export async function send(
   let finalized = false;
   let receivedTerminal = false;
   let saved = false;
+  let terminalId = '';
 
   try {
     const receive = (ev: EngineEvent) => {
       // 停止请求发出后仍接收已启动工具的结果，直到收到终止事件。
       const terminal = ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error';
-      if (finalized || (receivedTerminal && (terminal || ev.type === 'tool_result'))) return;
+      if (store.epoch !== runEpoch) return;
+      if (finalized && ev.type !== 'compress_start' && ev.type !== 'compress_done') return;
+      if (receivedTerminal && (terminal || ev.type === 'tool_result')) return;
       if (terminal) receivedTerminal = true;
       enqueueDesktopEvent(store, runEpoch, runId, ev);
+      if (terminal) {
+        const last = store.state.messages[store.state.messages.length - 1];
+        if (last?.role === 'assistant') terminalId = last.id;
+      }
     };
     const committed = await chat(
       trimmed,
@@ -243,22 +252,43 @@ export async function send(
       receive,
       deliveryFiles.map((file) => file.path),
       imageAcknowledgements,
+      st.historySessionId || st.activeId,
     );
-    if (committed) receive(committed);
     saved = true;
-  } catch (error) {
-    // 命令本身失败（还没走到事件流）：把当前流式内容落成错误气泡
-    const stream = store.state.streaming;
-    if (stream) {
+    const missingTerminal = !receivedTerminal;
+    if (committed?.delivery) receive(committed);
+    // 普通 Done 的正文是跨轮累计值。通道缺终态时，以已落盘历史补齐正文和工具。
+    if (missingTerminal) {
+      finalized = true;
+      flushStreams();
+      try {
+        const session = await getCurrentSession();
+        if (store.epoch === runEpoch) await loadCurrentTimeline(store, session, runEpoch);
+      } catch {
+        // 命令已经保存成功，回读失败不能诱导重发已执行的工具。
+        setState(store, { sessionUncertain: true, sessionError: '本轮已执行，但历史暂时无法读取。请重试恢复后继续。' });
+      }
+    }
+  } catch (cause) {
+    finalized = true;
+    flushStreams();
+    const publicCause = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
+    if (publicCause.startsWith('当前会话已变化')) {
+      setState(store, { activeId: '', sessionUncertain: true, sessionError: '当前会话已变化，输入尚未执行。请重试恢复后再发送。' });
+    }
+    const error = store.stopRequested
+      ? '本轮已停止，但停止记录未能保存。请核对后再操作。'
+      : store.state.messages.some((message) => message.role === 'tool' && message.tool.runId === runId && (message.tool.status === 'success' || message.tool.status === 'failed' || message.tool.status === 'uncertain'))
+        ? '本轮工具已执行，但结果未能保存。请核对后再操作。'
+        : '本轮未能完成或保存，请核对会话后重试。';
+    const terminal = store.state.messages.find((message) => message.id === terminalId);
+    if (terminal?.role === 'assistant') {
       setState(store, {
-        messages: [
-          ...store.state.messages,
-          streamToMessage(stream, { status: 'error', error: String(error) }),
-        ],
+        messages: store.state.messages.map((message) => message === terminal ? { ...terminal, status: 'error', error } : message),
         streaming: null,
       });
-    } else if (store.stopRequested || (deliveryFiles.length > 0 && !receivedTerminal)) {
-      applyEvent(store, { type: 'error', code: 1, message: String(error) }, 'desktop', runId);
+    } else {
+      applyEvent(store, { type: 'error', code: 1, message: error }, 'desktop', runId);
     }
   } finally {
     // 收尾前把缓冲里的增量落进状态，包括停止时已收到的部分回复。
@@ -298,7 +328,7 @@ export async function loadTaskMessages(taskId: string): Promise<ChatMessage[]> {
   let inTask = false;
   for (const m of s.messages) {
     if (m.role === 'user') {
-      inTask = m.meta?.source === 'task' && m.meta?.task_id === taskId;
+      inTask = displaySource(m.meta) === 'task' && m.meta?.task_id === taskId;
       if (inTask) picked.push(m);
     } else if (inTask) {
       picked.push(m);

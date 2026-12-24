@@ -75,12 +75,29 @@ impl FileSessionStore {
     }
 
     pub(super) fn read_raw_chunk(&self, id: &str, n: u64) -> Result<Vec<Message>> {
-        let path = self
+        let root = self
             .history_dir()
+            .parent()
+            .context("历史目录无效")?
+            .to_owned();
+        let mut budget = super::recall::MAX_SCAN_BYTES;
+        Self::read_owned_raw(&root, id, n, &mut budget)
+    }
+
+    /// 普通历史与梦境取证共用限额、路径和信封归属规则。
+    pub(crate) fn read_owned_raw(
+        root: &std::path::Path,
+        id: &str,
+        n: u64,
+        budget: &mut usize,
+    ) -> Result<Vec<Message>> {
+        super::files::ensure_safe_session_id(id)?;
+        anyhow::ensure!(n > 0, "原始历史块号无效");
+        let path = std::path::Path::new("history")
             .join(id)
             .join("raw")
             .join(format!("{n}.json"));
-        let content = std::fs::read_to_string(path).context("读取原始历史块失败")?;
+        let content = Self::read_bounded_record(root, &path, budget)?;
         let raw: RawChunkContent = serde_json::from_str(&content).context("解析原始历史块失败")?;
         if let RawChunkContent::Envelope(file) = &raw {
             anyhow::ensure!(
@@ -89,6 +106,43 @@ impl FileSessionStore {
             );
         }
         Ok(raw.into_messages())
+    }
+
+    pub(crate) fn read_bounded_record(
+        root: &std::path::Path,
+        relative: &std::path::Path,
+        budget: &mut usize,
+    ) -> Result<String> {
+        let root = root.canonicalize()?;
+        let text =
+            super::recall::read_file(&root, relative, super::recall::MAX_RECORD_FILE.min(*budget))?
+                .context("历史文件不可用")?;
+        *budget -= text.len();
+        Ok(text)
+    }
+
+    /// 校验整个已提交范围；不读取写入后尚未提交的额外块。
+    pub(crate) fn check_committed_raw(
+        root: &std::path::Path,
+        id: &str,
+        round: usize,
+    ) -> Result<()> {
+        super::files::ensure_safe_session_id(id)?;
+        anyhow::ensure!(round <= 4096, "已提交历史范围超出预检上限");
+        let root = root.canonicalize()?;
+        for n in 1..=round {
+            let relative = std::path::Path::new("history")
+                .join(id)
+                .join("raw")
+                .join(format!("{n}.json"));
+            let meta =
+                super::recall::checked_metadata(&root, &relative)?.context("原始历史缺失块")?;
+            anyhow::ensure!(
+                meta.is_file() && meta.len() <= super::recall::MAX_RECORD_FILE as u64,
+                "原始历史块类型或大小异常"
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn load_history_chunk(

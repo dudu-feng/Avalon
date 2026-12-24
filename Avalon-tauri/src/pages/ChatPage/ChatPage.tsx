@@ -10,7 +10,8 @@ import {
 import { Button, Drawer } from '../../components/ui';
 import { visionStatus } from '../../lib/fileApi';
 import { getConfig, setActiveModel } from '../../lib/settingsApi';
-import type { ChatMessage, MessageSource } from '../../types/chat';
+import type { MessageSource } from '../../types/chat';
+import { filterBySource } from '../../components/features/chat/store/reducer';
 import type { ModelConfig } from '../../types/config';
 import styles from './ChatPage.module.css';
 
@@ -30,24 +31,6 @@ const FILTERS: [SourceFilter, string][] = [
   ['qq', 'QQ'],
   ['task', '定时任务'],
 ];
-
-/** 按来源筛选时间线：以 user 消息为组边界，assistant / tool 跟随所在组。
- *  实时流式消息没有 origin 时沿用上一组的来源，避免筛选后凭空消失。 */
-function filterBySource(messages: ChatMessage[], filter: SourceFilter): ChatMessage[] {
-  if (filter === 'all') return messages;
-  const out: ChatMessage[] = [];
-  let current: MessageSource = 'desktop';
-  for (const m of messages) {
-    const origin = 'origin' in m ? m.origin : undefined;
-    if (m.role === 'user') {
-      current = origin?.source ?? 'desktop';
-    } else if (origin?.source) {
-      current = origin.source;
-    }
-    if (current === filter) out.push(m);
-  }
-  return out;
-}
 
 export function ChatPage() {
   // 分片订阅：messages / ui 低频，流式增量不会让整页重渲染（由 MessageList 内部的
@@ -187,6 +170,7 @@ export function ChatPage() {
         )}
         <MessageList
           messages={visibleMessages}
+          filtered={sourceFilter !== 'all'}
           loading={loading}
           resetKey={activeId}
           hasEarlier={hasEarlier}

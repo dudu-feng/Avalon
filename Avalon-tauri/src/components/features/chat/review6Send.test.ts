@@ -10,7 +10,7 @@ describe('review6 图片发送收尾', () => {
     const store = createStore();
     expect(await Reflect.apply(send, undefined, [store, '保留输入', [{ path: 'fixture.png' }], [], ['old-recipient']])).toBe(false);
     expect(store.state.isBusy).toBe(false);
-    expect(api.chat).toHaveBeenCalledWith('保留输入', expect.any(String), [{ path: 'fixture.png' }], expect.any(Function), [], ['old-recipient']);
+    expect(api.chat).toHaveBeenCalledWith('保留输入', expect.any(String), [{ path: 'fixture.png' }], expect.any(Function), [], ['old-recipient'], '');
   });
   it('忙碌时返回失败且不调用后端', async () => {
     const store = createStore();store.state = { ...store.state, isBusy: true };

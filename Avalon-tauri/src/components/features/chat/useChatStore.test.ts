@@ -435,6 +435,13 @@ describe("桌面交付附件", () => {
   it.each([true, false])("命令与 Channel 以任意顺序返回时附件只落一次，命令先到=%s", async (commandFirst) => {
     const store = createStore();
     const committed = { ...done(""), delivery };
+    if (commandFirst) vi.mocked(chatApi.getCurrentSession).mockResolvedValueOnce({
+      id: 'synthetic', status: 'active', compress_round: 0,
+      messages: [
+        {role:'user',time:'t',content:'生成 CSV'},
+        {role:'assistant',time:'t',content:'',token_usage:USAGE,origin:{source:'desktop',desktop_delivery:delivery}},
+      ],
+    });
     let late!: (event: EngineEvent) => void;
     vi.mocked(chatApi.chat).mockImplementationOnce(async (_text, _id, _vision, emit) => {
       late = emit;

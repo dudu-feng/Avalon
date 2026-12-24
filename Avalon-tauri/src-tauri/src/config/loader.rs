@@ -249,9 +249,13 @@ health_checks = ["channels", "data_dir", "heart_lag", "model_config"]
 pub fn load() -> Result<AppConfig> {
     let config_path = locate_config()?;
 
-    if !config_path.exists() {
-        write_default(&config_path)?;
-        log::info!(target: "config", "已生成默认配置文件: {}", config_path.display());
+    match fs::metadata(&config_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_default(&config_path)?;
+            log::info!(target: "config", "已生成默认配置文件: {}", config_path.display());
+        }
+        Err(e) => return Err(e).context("无法确认配置是否首次创建，原件未改动"),
     }
 
     let content = fs::read_to_string(&config_path)
@@ -264,8 +268,6 @@ pub fn load() -> Result<AppConfig> {
 
     migrate_legacy_llm(&content, &mut config)?;
 
-    apply_env_overrides(&mut config);
-
     Ok(config)
 }
 
@@ -274,6 +276,7 @@ pub fn load() -> Result<AppConfig> {
 /// 先写临时文件再 rename，与 scheduler/store.rs 的写法一致。裸 `fs::write` 的
 /// truncate + write 不是原子的：设置页保存与后台线程（owner 自动填充）撞在一起时
 /// 可能产出半截 TOML，下次启动解析失败就会兜底成默认配置，用户整份配置全丢。
+#[cfg(test)]
 pub fn save(config: &AppConfig) -> Result<()> {
     let content = toml::to_string_pretty(config).context("序列化配置失败")?;
 
@@ -282,13 +285,65 @@ pub fn save(config: &AppConfig) -> Result<()> {
             .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
     }
 
-    let tmp = config.config_path.with_extension("toml.tmp");
-    fs::write(&tmp, &content)
-        .with_context(|| format!("写入配置临时文件失败: {}", tmp.display()))?;
-    fs::rename(&tmp, &config.config_path)
-        .with_context(|| format!("原子替换配置文件失败: {}", config.config_path.display()))?;
+    write_exclusive(&config.config_path, content.as_bytes())
+}
 
-    Ok(())
+/// 跨配置句柄使用独占写入协调，锁文件残留时保留并拒写。
+pub(crate) fn write_checked(
+    path: &std::path::Path,
+    content: &[u8],
+    expected: Option<&[u8]>,
+) -> Result<()> {
+    let lock = path.with_extension("toml.lock");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)
+        .context("配置正由其他写入者使用或存在待核对锁，未覆盖")?;
+    let result = write_verified(path, content, || {
+        let current = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).context("核对配置原件失败"),
+        };
+        anyhow::ensure!(current.as_deref() == expected, "配置原件已变化，未覆盖");
+        Ok(())
+    });
+    drop(file);
+    let _ = fs::remove_file(lock);
+    result
+}
+
+/// 独占临时件只清理本次自己建立的文件，不接管旧 `.toml.tmp`。
+#[cfg(test)]
+pub(crate) fn write_exclusive(path: &std::path::Path, content: &[u8]) -> Result<()> {
+    write_verified(path, content, || Ok(()))
+}
+
+fn write_verified(
+    path: &std::path::Path,
+    content: &[u8],
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("toml.{:032x}.tmp", rand::random::<u128>()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .context("建立配置独占临时文件失败")?;
+    let result = (|| -> Result<()> {
+        file.write_all(content).context("写入配置临时文件失败")?;
+        file.sync_all().context("同步配置临时文件失败")?;
+        drop(file);
+        verify()?;
+        fs::rename(&tmp, path).context("替换配置文件失败")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 /// 校验配置完整性，返回警告列表
@@ -331,8 +386,7 @@ pub fn validate(config: &AppConfig) -> Vec<String> {
     }
     if config.heart.idle_interval_secs < config.heart.base_interval_secs {
         warnings.push(
-            "heart.idle_interval_secs 小于 base_interval_secs，空闲频率将回落到基线"
-                .to_string(),
+            "heart.idle_interval_secs 小于 base_interval_secs，空闲频率将回落到基线".to_string(),
         );
     }
     if config.heart.event_capacity < 16 {
@@ -380,7 +434,7 @@ pub fn validate(config: &AppConfig) -> Vec<String> {
     // 2. active_model 存在
     if !config.models.iter().any(|m| m.name == config.active_model) {
         warnings.push(format!(
-            "active_model '{}' 不在模型列表中，将回退到第一个模型",
+            "active_model '{}' 不在模型列表中，已暂停模型调用，请明确选择接收服务",
             config.active_model
         ));
     }
@@ -494,12 +548,30 @@ pub fn default_config() -> AppConfig {
 
 /// 首次启动：写入默认模板到指定位置
 fn write_default(path: &std::path::Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+        let prefix = path.file_stem().unwrap_or_default().to_string_lossy();
+        for entry in fs::read_dir(parent)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            anyhow::ensure!(
+                !(name.starts_with(prefix.as_ref())
+                    && (name.ends_with(".tmp") || name.ends_with(".lock"))),
+                "配置主文件缺失但存在待核对临时材料，已保全并暂停初始化"
+            );
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
     }
-    fs::write(path, DEFAULT_TEMPLATE)
-        .with_context(|| format!("写入默认配置失败: {}", path.display()))?;
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("独占建立默认配置失败: {}", path.display()))?;
+    file.write_all(DEFAULT_TEMPLATE.as_bytes())
+        .context("写入默认配置失败")?;
+    file.sync_all().context("同步默认配置失败")?;
     Ok(())
 }
 
@@ -549,7 +621,7 @@ pub(crate) fn migrate_legacy_llm(content: &str, config: &mut AppConfig) -> Resul
 }
 
 /// 环境变量覆盖敏感项（不落盘明文，支持按环境注入）
-fn apply_env_overrides(config: &mut AppConfig) {
+pub(crate) fn apply_env_overrides(config: &mut AppConfig) {
     if let Ok(v) = std::env::var("AVALON_LLM_API_KEY") {
         if !v.is_empty() {
             // 覆盖活跃模型的 key；无活跃则覆盖第一个
@@ -559,8 +631,6 @@ fn apply_env_overrides(config: &mut AppConfig) {
                 .find(|m| m.name == config.active_model)
             {
                 model.key = v;
-            } else if let Some(first) = config.models.first_mut() {
-                first.key = v;
             }
         }
     }

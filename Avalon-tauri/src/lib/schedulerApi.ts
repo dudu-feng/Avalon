@@ -6,7 +6,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { ScheduledTask, TaskNotifyChannel } from '../types/scheduler';
+import type { ScheduledTask, TaskNotifyChannel, TaskReadRun } from '../types/scheduler';
 
 export type ScheduleKind = 'once' | 'daily' | 'weekly';
 
@@ -55,8 +55,9 @@ export async function updateScheduledTask(
   prompt: string,
   scheduleType: ScheduleKind,
   scheduleValue: string,
-  notifyChannel: TaskNotifyChannel = 'none',
-  notifyTarget: string | null = null,
+  notifyChannel: TaskNotifyChannel,
+  notifyTarget: string | null,
+  expectedRevision: number,
 ): Promise<ScheduledTask> {
   return invoke<ScheduledTask>('update_scheduled_task', {
     taskId,
@@ -66,12 +67,13 @@ export async function updateScheduledTask(
     scheduleValue,
     notifyChannel,
     notifyTarget,
+    expectedRevision,
   });
 }
 
 /** 清除某任务未读标记（查看执行历史后调用） */
-export async function markTaskRead(taskId: string): Promise<void> {
-  await invoke('mark_task_read', { taskId });
+export async function markTaskRead(taskId: string, displayedRuns: TaskReadRun[]): Promise<void> {
+  await invoke('mark_task_read', { taskId, displayedRuns });
 }
 
 export async function retryInterruptedTask(taskId: string, runIndex: number): Promise<void> {

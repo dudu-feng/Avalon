@@ -258,7 +258,7 @@ async fn process(
                 DreamAction::KeepMemoriesSeparate { reason } => (None, reason),
                 _ => unreachable!(),
             };
-            if a.current() && b.current() {
+            if a.current(root) && b.current(root) {
                 let folded = summary.is_some();
                 let decision = Decision {
                     run: run.into(),
@@ -294,6 +294,8 @@ async fn analyze(client: &LlmClient, root: &Path, items: [&Item; 2]) -> Result<(
     let schemas = tools();
     let mut tokens = 0;
     for _ in 0..5 {
+        // 候选与此前工具结果都只能随仍可证明归属及版本的组再次外发。
+        for item in items { item.preflight(root)?; }
         let result = client.chat_stream(&history, &schemas, |_| {}).await?;
         tokens += result.usage.total_tokens;
         if result.tool_calls.is_empty() {

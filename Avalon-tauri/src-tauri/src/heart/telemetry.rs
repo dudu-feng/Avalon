@@ -69,6 +69,8 @@ struct JsonlWriter {
     file: Option<File>,
     size: u64,
     warned: bool,
+    retry_at: Option<std::time::Instant>,
+    retry_delay: std::time::Duration,
 }
 
 impl JsonlWriter {
@@ -81,19 +83,29 @@ impl JsonlWriter {
             file: None,
             size: 0,
             warned: false,
+            retry_at: None,
+            retry_delay: std::time::Duration::from_millis(100),
         }
     }
 
     fn write_line(&mut self, line: &str) {
         let today = Local::now().date_naive();
-        if self.date != Some(today) {
-            self.open(today, 0);
+        if self
+            .retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
         }
-
-        // 单文件超限才轮转；空文件不轮转，否则一条超长事件会无限开新文件
+        // 单文件超限才轮转；只有成功打开后才发布日期、编号和长度。
         let line_len = line.len() as u64;
-        if self.size > 0 && self.size + line_len > self.max_bytes {
-            let next = self.index + 1;
+        let next = if self.date != Some(today) {
+            0
+        } else if self.size > 0 && self.size.saturating_add(line_len) > self.max_bytes {
+            self.index + 1
+        } else {
+            self.index
+        };
+        if self.file.is_none() || self.date != Some(today) || next != self.index {
             self.open(today, next);
         }
 
@@ -104,22 +116,17 @@ impl JsonlWriter {
             Ok(()) => self.size += line_len,
             Err(e) => {
                 // 磁盘满/权限问题会持续发生，只提醒一次，避免刷屏
-                if !self.warned {
-                    self.warned = true;
-                    log::warn!(target: "heart.telemetry", "写入结构化日志失败: {e}");
-                }
+                self.warn_once(&format!("写入结构化日志失败: {e}"));
+                self.failed();
             }
         }
     }
 
     fn open(&mut self, date: NaiveDate, index: u32) {
-        self.date = Some(date);
-        self.index = index;
         self.file = None;
-        self.size = 0;
-
         if let Err(e) = fs::create_dir_all(&self.dir) {
             self.warn_once(&format!("创建 telemetry 目录失败: {e}"));
+            self.failed();
             return;
         }
 
@@ -133,9 +140,23 @@ impl JsonlWriter {
             Ok(file) => {
                 self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
                 self.file = Some(file);
+                self.date = Some(date);
+                self.index = index;
+                self.retry_at = None;
+                self.retry_delay = std::time::Duration::from_millis(100);
+                self.warned = false;
             }
-            Err(e) => self.warn_once(&format!("打开 telemetry 文件失败: {e}")),
+            Err(e) => {
+                self.warn_once(&format!("打开 telemetry 文件失败: {e}"));
+                self.failed();
+            }
         }
+    }
+
+    fn failed(&mut self) {
+        self.file = None;
+        self.retry_at = Some(std::time::Instant::now() + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(std::time::Duration::from_secs(30));
     }
 
     fn warn_once(&mut self, message: &str) {
@@ -197,6 +218,37 @@ fn is_sensitive_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn storage_telemetry_recovers_same_day_and_rotates() {
+        let dir = std::env::temp_dir().join(format!(
+            "avalon-storage-telemetry-{:032x}",
+            rand::random::<u128>()
+        ));
+        fs::write(&dir, "temporary blocker").unwrap();
+        let mut writer = JsonlWriter::new(dir.clone(), 8);
+        writer.write_line("{}\n");
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for _ in 0..10 {
+            writer.write_line("{}\n");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        writer.write_line("{}\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "same-day open must retry after backoff"
+        );
+        writer.write_line("{}\n");
+        writer.write_line("{}\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let tomorrow = Local::now().date_naive().succ_opt().unwrap();
+        writer.open(tomorrow, 0);
+        assert_eq!(writer.date, Some(tomorrow));
+        drop(writer);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn redacts_sensitive_keys_and_sk_values() {

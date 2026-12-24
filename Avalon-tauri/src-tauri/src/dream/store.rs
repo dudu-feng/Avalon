@@ -1,5 +1,5 @@
 use crate::{
-    session::{SessionData, SessionStatus},
+    session::{FileSessionStore, SessionData, SessionStatus},
     vector::MemoryHit,
 };
 use anyhow::{Context, Result};
@@ -29,18 +29,24 @@ pub fn snapshot(root: &Path) -> Result<Vec<Item>> {
     let mut paths = vec![(root.join("current/main.json"), SessionStatus::Active)];
     let history = root.join("history");
     if history.is_dir() {
-        for entry in fs::read_dir(history)? {
+        for (n, entry) in fs::read_dir(history)?.enumerate() {
+            anyhow::ensure!(n < 4096, "梦境候选目录超出预检上限");
             paths.push((entry?.path().join("index.json"), SessionStatus::Archived));
         }
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut items = Vec::new();
+    let mut budget = 32 * 1024 * 1024;
     for (index, status) in paths {
         if !index.is_file() {
             continue;
         }
-        let data: SessionData = serde_json::from_slice(&fs::read(&index)?)
-            .with_context(|| format!("无法读取会话 {}", index.display()))?;
+        let data: SessionData = serde_json::from_str(&FileSessionStore::read_bounded_record(
+            root,
+            index.strip_prefix(root)?,
+            &mut budget,
+        )?)
+        .context("无法读取梦境候选会话")?;
         if data.status != status
             || data.id.is_empty()
             || data.id.contains(['/', '\\', ':'])
@@ -48,14 +54,15 @@ pub fn snapshot(root: &Path) -> Result<Vec<Item>> {
         {
             continue;
         }
+        if status == SessionStatus::Archived
+            && index != root.join("history").join(&data.id).join("index.json")
+        {
+            continue;
+        }
+        FileSessionStore::check_committed_raw(root, &data.id, data.compress_round)?;
         for c in &data.compressed {
             let text = c.index_text();
-            let raw: Vec<u64> = c
-                .merged_from_chunks
-                .iter()
-                .chain(std::iter::once(&c.chunk))
-                .filter_map(|s| s.parse().ok())
-                .collect();
+            let raw = source_chunks(c, data.compress_round)?;
             for line in text.lines().collect::<BTreeSet<_>>() {
                 if line.trim().is_empty() {
                     continue;
@@ -74,43 +81,72 @@ pub fn snapshot(root: &Path) -> Result<Vec<Item>> {
     Ok(items)
 }
 
+fn source_chunks(c: &crate::session::CompressedChunk, round: usize) -> Result<Vec<u64>> {
+    c.merged_from_chunks
+        .iter()
+        .chain(std::iter::once(&c.chunk))
+        .map(|s| {
+            let n: u64 = s.parse().context("梦境出处块号无效")?;
+            anyhow::ensure!(
+                n > 0 && n <= round as u64 && n.to_string() == *s,
+                "梦境出处不在已提交范围"
+            );
+            Ok(n)
+        })
+        .collect()
+}
+
 impl Item {
-    pub fn current(&self) -> bool {
-        fs::read(&self.index)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<SessionData>(&b).ok())
-            .is_some_and(|d| {
-                d.id == self.session
-                    && d.compressed.iter().any(|c| {
-                        self.doc == format!("{}_chunk_{}", d.id, c.chunk)
-                            && digest(&c.index_text()) == self.version
-                    })
-            })
+    pub fn preflight(&self, root: &Path) -> Result<()> {
+        let relative = self.index.strip_prefix(root)?;
+        let mut budget = 32 * 1024 * 1024;
+        let data: SessionData = serde_json::from_str(&FileSessionStore::read_bounded_record(
+            root,
+            relative,
+            &mut budget,
+        )?)?;
+        let expected = match data.status {
+            SessionStatus::Active => root.join("current/main.json"),
+            SessionStatus::Archived => root.join("history").join(&data.id).join("index.json"),
+            _ => anyhow::bail!("梦境候选状态已改变"),
+        };
+        anyhow::ensure!(
+            data.id == self.session && self.index == expected,
+            "梦境候选归属不符"
+        );
+        FileSessionStore::check_committed_raw(root, &data.id, data.compress_round)?;
+        let chunk = data
+            .compressed
+            .iter()
+            .find(|c| self.doc == format!("{}_chunk_{}", data.id, c.chunk))
+            .context("梦境候选已移除")?;
+        anyhow::ensure!(
+            digest(&chunk.index_text()) == self.version
+                && chunk.index_text().lines().any(|line| line == self.text)
+                && source_chunks(chunk, data.compress_round)? == self.raw,
+            "梦境候选版本已改变"
+        );
+        Ok(())
     }
+    pub fn current(&self, root: &Path) -> bool {
+        self.preflight(root).is_ok()
+    }
+
     pub fn evidence(&self, root: &Path) -> Result<String> {
+        self.preflight(root)?;
         let mut evidence = Vec::new();
-        for n in self.raw.iter().take(3) {
-            let path = root
-                .join("history")
-                .join(&self.session)
-                .join("raw")
-                .join(format!("{n}.json"));
-            if !path.is_file() {
-                continue;
-            }
-            let raw: crate::session::store::RawChunkContent =
-                serde_json::from_slice(&fs::read(path)?)?;
-            let excerpt: String = crate::session::compress::build_transcript(&raw.into_messages())
+        let mut budget = 32 * 1024 * 1024;
+        for &n in self.raw.iter().take(3) {
+            let raw = FileSessionStore::read_owned_raw(root, &self.session, n, &mut budget)?;
+            let excerpt: String = crate::session::compress::build_transcript(&raw)
                 .chars()
                 .take(1600)
                 .collect();
             evidence.push(format!("块 {n} 的转录节选：{excerpt}"));
         }
-        Ok(if evidence.is_empty() {
-            "无可定位的原话，只有块摘要".into()
-        } else {
-            evidence.join("\n")
-        })
+        self.preflight(root)?;
+        anyhow::ensure!(!evidence.is_empty(), "梦境证据不可用");
+        Ok(evidence.join("\n"))
     }
 }
 
@@ -282,6 +318,9 @@ pub fn verify(
     }
     Ok(observed)
 }
+
+#[cfg(test)]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {

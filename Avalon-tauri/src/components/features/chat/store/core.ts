@@ -78,6 +78,14 @@ export function setState(
 
 /** 列表刷新优先沿用已确认的时间线身份，避免旧侧栏快照改变发送目标。 */
 export function setSessions(store: ChatStore, sessions: SessionMeta[]) {
+  const actual = sessions.find((session) => session.status === 'active')?.id;
+  if (actual && store.state.historySessionId && actual !== store.state.historySessionId) {
+    setState(store, {
+      sessions, sessionsLoading: false, activeId: '', sessionUncertain: true,
+      sessionError: '会话身份已变化，请重新读取后继续发送。',
+    });
+    return;
+  }
   setState(store, {
     sessions,
     activeId: store.state.sessionUncertain ? '' : (store.state.historySessionId || sessions.find((s) => s.status === 'active')?.id || ''),

@@ -15,13 +15,111 @@ static CLAIM_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) struct InboundStore {
     root: PathBuf,
     capacity: usize,
+    continuity_required: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Layout {
+    version: u32,
+    data_root: PathBuf,
+    legacy_launch_roots: Vec<PathBuf>,
+    legacy_inbound_present: Vec<bool>,
+}
+
+fn read_layout(data_root: &Path) -> Result<Layout> {
+    let path = data_root.join("channels/inbound-layout-v2.json");
+    anyhow::ensure!(
+        fs::metadata(&path)?.len() <= 65536,
+        "入站路径确认文件超过限制"
+    );
+    let layout: Layout = serde_json::from_slice(&fs::read(path)?)?;
+    anyhow::ensure!(
+        layout.version == 2 && layout.data_root == data_root,
+        "入站路径确认归属不符"
+    );
+    anyhow::ensure!(
+        layout.legacy_launch_roots.len() <= 32
+            && layout
+                .legacy_launch_roots
+                .iter()
+                .all(|p| p.is_absolute() && p.is_dir()),
+        "旧启动目录缺失或无效，已暂停入站"
+    );
+    anyhow::ensure!(
+        layout.legacy_inbound_present.len() == layout.legacy_launch_roots.len(),
+        "旧入站目录清单不完整"
+    );
+    for (root, present) in layout
+        .legacy_launch_roots
+        .iter()
+        .zip(&layout.legacy_inbound_present)
+    {
+        if *present {
+            anyhow::ensure!(
+                root.join("channels/inbound-v1").is_dir(),
+                "已确认的旧领取目录缺失，已暂停入站"
+            );
+        }
+    }
+    Ok(layout)
+}
+
+pub(crate) fn layout_needs_confirmation(data_root: &Path) -> bool {
+    read_layout(data_root).is_err()
+}
+
+/// 用户显式确认已核对全部旧启动目录；只登记位置，不合并、搬移或删除旧记录。
+pub(crate) fn confirm_layout(data_root: &Path, legacy_launch_roots: &[PathBuf]) -> Result<()> {
+    anyhow::ensure!(data_root.is_absolute(), "数据根必须为绝对路径");
+    anyhow::ensure!(
+        legacy_launch_roots.len() <= 32
+            && legacy_launch_roots
+                .iter()
+                .all(|p| p.is_absolute() && p.is_dir()),
+        "请填写存在的旧启动目录绝对路径，最多32项"
+    );
+    let _lock = CLAIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let layout = Layout {
+        version: 2,
+        data_root: data_root.to_owned(),
+        legacy_launch_roots: legacy_launch_roots.to_vec(),
+        legacy_inbound_present: legacy_launch_roots
+            .iter()
+            .map(|root| root.join("channels/inbound-v1").is_dir())
+            .collect(),
+    };
+    let body = serde_json::to_vec_pretty(&layout)?;
+    let path = data_root.join("channels/inbound-layout-v2.json");
+    fs::create_dir_all(path.parent().unwrap())?;
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(&body)?;
+            file.sync_all()?;
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let existing =
+                read_layout(data_root).context("已有路径确认文件无法核对，请保全并人工修复")?;
+            anyhow::ensure!(
+                existing.legacy_launch_roots == layout.legacy_launch_roots,
+                "已有不同的路径确认，未覆盖；请保全并人工核对"
+            );
+        }
+        Err(e) => return Err(e).context("保存入站路径确认失败"),
+    }
+    Ok(())
 }
 impl InboundStore {
     pub(crate) fn new(data_root: &Path) -> Self {
         Self {
             root: data_root.join("channels/inbound-v1"),
             capacity: MAX_CLAIMS,
+            continuity_required: false,
         }
+    }
+    pub(crate) fn with_continuity(data_root: &Path, required: bool) -> Self {
+        let mut store = Self::new(data_root);
+        store.continuity_required = required;
+        store
     }
     pub(crate) fn claim(
         &self,
@@ -43,6 +141,30 @@ impl InboundStore {
         let encoded = serde_json::to_vec(&(1u8, channel, app, chat_type, chat, message))?;
         let digest = hex::encode(Sha256::digest(encoded));
         let _lock = CLAIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots = vec![self.root.clone()];
+        if self.continuity_required {
+            let data_root = self
+                .root
+                .parent()
+                .and_then(Path::parent)
+                .context("入站根无效")?;
+            let layout = read_layout(data_root)
+                .context("旧版入站领取位置尚未确认，已暂停处理，请到设置核对旧启动目录")?;
+            for launch_root in layout.legacy_launch_roots {
+                let legacy = launch_root.join("channels/inbound-v1");
+                if !roots.contains(&legacy) {
+                    roots.push(legacy);
+                }
+            }
+        }
+        // 已知旧位置直接参与查询，保留原字节，未知占位同样挡重。
+        for root in &roots {
+            match fs::symlink_metadata(root.join(format!("{digest}.json"))) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("旧入站记录无法核对，已暂停处理"),
+            }
+        }
         fs::create_dir_all(&self.root).context("无法打开入站领取记录，已暂停处理")?;
         let path = self.root.join(format!("{digest}.json"));
         match fs::symlink_metadata(&path) {
@@ -51,11 +173,18 @@ impl InboundStore {
             Err(e) => return Err(e).context("无法核对入站领取记录，已暂停处理"),
         }
         let mut count = 0;
-        for entry in fs::read_dir(&self.root).context("无法核对入站领取容量")? {
-            entry.context("入站领取目录读取失败，已暂停处理")?;
-            count += 1;
-            if count >= self.capacity {
-                bail!("入站领取记录已满，需人工核对，未删除旧记录");
+        for root in &roots {
+            let entries = match fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound && root != &self.root => continue,
+                Err(e) => return Err(e).context("无法核对入站领取容量"),
+            };
+            for entry in entries {
+                entry.context("入站领取目录读取失败，已暂停处理")?;
+                count += 1;
+                if count >= self.capacity {
+                    bail!("入站领取记录已满，需人工核对，未删除旧记录");
+                }
             }
         }
         let mut record = match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -77,6 +206,10 @@ impl InboundStore {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+#[path = "inbound_review8.rs"]
+mod review8;
 
 #[cfg(test)]
 mod review7_c {

@@ -112,6 +112,18 @@ pub struct TaskRunMeta {
     /// 本次通知解析后的实际目标；任务后来改目标也保留原记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_destination: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// 查看历史时展示过的终结记录；身份与状态都匹配才推进已读。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskReadRun {
+    pub index: usize,
+    #[serde(default)]
+    pub id: String,
+    pub triggered_at: String,
+    pub status: RunStatus,
 }
 
 /// 定时任务定义
@@ -124,6 +136,9 @@ pub struct ScheduledTask {
     pub deleted: bool,
     #[serde(default)]
     pub notify_version: u64,
+    /// 只跟随任务定义变化，运行状态和已读变化不递增。旧文件从 0 开始。
+    #[serde(default)]
+    pub definition_revision: u64,
     pub source: TaskSource,
     /// 任务名称（卡片标题，简短）
     pub name: String,
@@ -143,6 +158,8 @@ pub struct ScheduledTask {
     /// 可选通知目标；缺省时发给主人
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_target: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 fn default_true() -> bool {

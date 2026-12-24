@@ -32,6 +32,8 @@ export interface MessageListProps {
   /** 是否存在可见的流式气泡（由外部按 store 存在性 + 来源筛选推导，低频）。
    *  不能在列表内部等气泡上报：消息为空时气泡根本不会挂载。 */
   streamPresent?: boolean;
+  /** 已选择来源时，即使耗尽历史也显示筛选空态。 */
+  filtered?: boolean;
 }
 
 export function MessageList({
@@ -44,6 +46,7 @@ export function MessageList({
   withStreaming = false,
   streamingVisible = true,
   streamPresent = false,
+  filtered = false,
 }: MessageListProps) {
   const endRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -268,8 +271,14 @@ export function MessageList({
   if (messages.length === 0 && !streamPresent) {
     return (
       <div className={styles.empty}>
-        <p className={styles.emptyTitle}>开始和 Avalon 对话</p>
-        <p className={styles.emptyHint}>输入消息，与你的智能助手交流。</p>
+        <p className={styles.emptyTitle}>{hasEarlier || filtered ? '暂无匹配消息' : '开始和 Avalon 对话'}</p>
+        {hasEarlier ? (
+          <button type="button" onClick={onLoadEarlier} disabled={loadingEarlier}>
+            {loadingEarlier ? '正在加载更早消息…' : '加载更早消息'}
+          </button>
+        ) : (
+          <p className={styles.emptyHint}>{filtered ? '该来源的历史已加载完毕。' : '输入消息，与你的智能助手交流。'}</p>
+        )}
       </div>
     );
   }

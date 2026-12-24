@@ -15,6 +15,7 @@ pub fn feishu_start(
     config: State<'_, ConfigStore>,
     engine: State<'_, Arc<Engine>>,
 ) -> Result<(), String> {
+    config.ensure_ready().map_err(|e| e.to_string())?;
     channels.start_feishu(config.get().feishu, engine.inner().clone())
 }
 
@@ -38,6 +39,7 @@ pub fn qq_start(
     config: State<'_, ConfigStore>,
     engine: State<'_, Arc<Engine>>,
 ) -> Result<(), String> {
+    config.ensure_ready().map_err(|e| e.to_string())?;
     channels.start_qq(config.get().qq, engine.inner().clone())
 }
 
@@ -60,6 +62,7 @@ pub async fn qq_test_connection(
     channels: State<'_, Arc<ChannelManager>>,
     config: State<'_, ConfigStore>,
 ) -> Result<(), String> {
+    config.ensure_ready().map_err(|e| e.to_string())?;
     let cfg = config.get().qq;
     if cfg.official.app_id.is_empty() || cfg.official.app_secret.is_empty() {
         return Err("请先填写 AppID 与 AppSecret".to_string());
@@ -88,6 +91,7 @@ pub async fn feishu_test_connection(
     channels: State<'_, Arc<ChannelManager>>,
     config: State<'_, ConfigStore>,
 ) -> Result<(), String> {
+    config.ensure_ready().map_err(|e| e.to_string())?;
     let cfg = config.get().feishu;
     if cfg.app_id.is_empty() || cfg.app_secret.is_empty() {
         return Err("请先填写 app_id 与 app_secret".to_string());

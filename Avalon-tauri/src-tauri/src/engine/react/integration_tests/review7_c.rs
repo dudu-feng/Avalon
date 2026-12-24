@@ -255,6 +255,106 @@ fn user_count(f: &Fixture) -> usize {
         .count()
 }
 
+#[tokio::test]
+async fn review8_renamed_model_reopens_on_the_same_service() {
+    let a = Site::new().await;
+    let b = Site::new().await;
+    let f = Fixture::with_config(&a.listener, |cfg| {
+        let mut second = cfg.models[0].clone();
+        second.name = "B".into();
+        second.url = format!("http://{}", b.listener.local_addr().unwrap());
+        cfg.models.push(second);
+        cfg.active_model = "B".into();
+        cfg.vision.model = "B".into();
+    });
+    let mut edited = f.config.editable();
+    edited.models[1].name = "B2".into();
+    edited.active_model = "B2".into();
+    edited.vision.model = "B2".into();
+    f.config.save(edited).unwrap();
+    let path = f.config.get().config_path;
+    let mut saved: crate::config::AppConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    saved.config_path = path;
+    let reopened = crate::config::ConfigStore::from_config(saved);
+    assert_eq!(reopened.get().active_model_config().unwrap().name, "B2");
+    assert_eq!(reopened.get().vision.model, "B2");
+    let cfg = reopened.get();
+    let (index, _) = vector::build(&cfg, EmbedderHandle::new(cfg.clone())).unwrap();
+    let session = Arc::new(FileSessionStore::new(reopened.clone(), f.llm.clone(), index));
+    let runner = Engine::new(
+        reopened.clone(), f.llm.clone(), Arc::new(PromptAssembler::new(Arc::new(SoulRegistry::new(f.root.join("soul"))))),
+        Arc::new(ToolSet::new().with_config(reopened).with_contacts(f.contacts.clone())),
+        session, f.usage.clone(), Arc::new(f.vision.snapshot(cfg)), f.contacts.clone(),
+    );
+    let (result, calls) = b.serve(
+        runner.run_with_input(UserInput::plain("synthetic rename"), RunContext::desktop("review8-rename"), |_| {}), answer,
+    ).await;
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    assert_eq!(model_count(&calls), 1);
+    assert!(tokio::time::timeout(Duration::from_millis(30), a.listener.accept()).await.is_err());
+    println!("review8 rename reopen: service A=0, service B2=1, vision=B2");
+}
+
+// 仅子进程改变启动目录与开发根，父测试及并行测试的环境不变。
+#[tokio::test]
+async fn review8_inbound_launch_child() {
+    let Some(root) = std::env::var_os("AVALON_REVIEW8_CHILD_ROOT") else { return; };
+    let root = std::path::PathBuf::from(root);
+    let provider = std::env::var("AVALON_REVIEW8_CHILD_PROVIDER").unwrap();
+    let kind = if std::env::var("AVALON_REVIEW8_CHILD_KIND").unwrap() == "feishu" { Kind::Feishu } else { Kind::Qq };
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = Fixture::with_config(&unused, |cfg| {
+        cfg.config_path = root.join("synthetic.toml");
+        cfg.paths.data_root = if std::env::var("AVALON_REVIEW8_CHILD_LAYOUT").unwrap() == "default" { Default::default() } else { "data".into() };
+        cfg.paths.file_root = root.join("files");
+        cfg.models[0].url = provider.clone();
+    });
+    assert_eq!(f.config.get().data_root(), root.join("data"));
+    f.config.confirm_inbound_layout(&[root.join("launch1"), root.join("launch2")]).unwrap();
+    let site = Site::new().await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let endpoint = Site {
+        listener: site.listener,
+        fa: fs::api::FeishuApi::new(http.clone(), &provider, Arc::new(fs::token::TokenProvider::new(http.clone(), &provider, "test", "fixture"))),
+        qa: qq::QqApi::new(http.clone(), &provider, Arc::new(qq::TokenProvider::new(http, &format!("{provider}/token"), "test", "fixture"))),
+    };
+    Handler::new(kind, &f, &endpoint, reopened_engine(&f), "synthetic-app")
+        .handle(kind, "synthetic-event", "synthetic-message", "synthetic-chat").await;
+}
+
+#[tokio::test]
+async fn review8_both_channels_replay_across_launch_directories_and_default_relative_roots() {
+    for layout in ["default", "relative"] {
+        let site = Site::new().await;
+        let f = Fixture::new(&site.listener);
+        std::fs::create_dir_all(f.root.join("app/src-tauri")).unwrap();
+        for launch in ["launch1", "launch2"] { std::fs::create_dir(f.root.join(launch)).unwrap(); }
+        for kind in ["feishu", "qq"] {
+            let mut counts = Vec::new();
+            for launch in ["launch1", "launch1", "launch2"] {
+                let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "engine::react::integration_tests::review7_c::review8_inbound_launch_child", "--nocapture"])
+                    .current_dir(f.root.join(launch))
+                    .env("AVALON_REVIEW8_CHILD_ROOT", &f.root)
+                    .env("AVALON_REVIEW8_CHILD_PROVIDER", format!("http://{}", site.listener.local_addr().unwrap()))
+                    .env("AVALON_REVIEW8_CHILD_KIND", kind)
+                    .env("AVALON_REVIEW8_CHILD_LAYOUT", layout)
+                    .env("CARGO_MANIFEST_DIR", f.root.join("app/src-tauri"));
+                for key in ["AVALON_LOCAL_TESTS", "AVALON_SESSION_SAMPLE", "AVALON_CONFIG_PATH", "AVALON_LLM_API_KEY", "AVALON_FEISHU_APP_SECRET", "AVALON_QQ_APP_SECRET", "AVALON_QQ_ONEBOT_TOKEN", "ANYSEARCH_API_KEY"] { command.env_remove(key); }
+                let (output, calls) = site.serve(command.output(), answer).await;
+                let output = output.unwrap();
+                assert!(output.status.success(), "child failed: {} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "子测试必须真实命中");
+                counts.push((model_count(&calls), calls.len() - model_count(&calls)));
+            }
+            assert_eq!(counts[0].0, 1, "{kind}/{layout}: 首次正常执行");
+            assert!(counts[0].1 > 0, "{kind}/{layout}: 首次确有业务 POST");
+            assert_eq!(&counts[1..], &[(0, 0), (0, 0)], "{kind}/{layout}: 重开及换启动目录均无业务副作用");
+            println!("review8 {kind}/{layout}: (model, business POST) = {counts:?}");
+        }
+    }
+}
+
 async fn replay(kind: Kind) {
     let site = Site::new().await;
     let f = Fixture::new(&site.listener);

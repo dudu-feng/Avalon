@@ -43,13 +43,13 @@ export function StoragePanel({ config, update }: Props) {
           <PathInput
             label="文件目录 file_root"
             value={config.paths.file_root}
-            placeholder="留空 = 项目根下的 file/"
+            placeholder="留空 = 数据根下的 file/"
             onChange={(v) => update('paths', { ...config.paths, file_root: v })}
           />
         </div>
         <p className={styles.hint}>
           改动需重启应用才生效 —— 会话记忆、向量库、日志的位置在启动时确定。
-          默认工作区是 data_root/workspace，换了数据根目录，模型的工作区也跟着搬。
+          默认工作区是 data_root/workspace；重启后使用新位置，应用不会自动搬移旧资料。相对路径以配置文件所在目录为基准。
         </p>
       </Card>
     </>

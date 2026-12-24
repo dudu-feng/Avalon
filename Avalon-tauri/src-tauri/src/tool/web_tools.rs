@@ -66,11 +66,11 @@ impl SearchClient {
             body["zone"] = json!(self.config.zone);
         }
 
-        log::debug!(target: "search", "搜索 {max_results} 条: {query}");
+        log::debug!(target: "search", "发起搜索 max_results={max_results}");
         let data = match self.post("/v1/search", &body).await {
             Ok(d) => d,
             Err(e) => {
-                log::warn!(target: "search", "搜索失败 query={query}: {e:#}");
+                log::warn!(target: "search", "搜索失败 category={}", failure_category(&e));
                 return format!("搜索失败: {e}");
             }
         };
@@ -99,11 +99,11 @@ impl SearchClient {
             Err(e) => return e,
         };
 
-        log::debug!(target: "search", "读取网页: {url}");
+        log::debug!(target: "search", "发起网页读取");
         let data = match self.extract_cached(url).await {
             Ok(d) => d,
             Err(e) => {
-                log::warn!(target: "search", "读取网页失败 url={url}: {e:#}");
+                log::warn!(target: "search", "读取网页失败 category={}", failure_category(&e));
                 return format!("读取网页失败: {e}");
             }
         };
@@ -155,6 +155,23 @@ impl SearchClient {
     }
 }
 
+// 仅从类型生成固定诊断，不格式化可能复述查询、URL 或响应正文的错误链。
+fn failure_category(error: &anyhow::Error) -> &'static str {
+    if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+        if http.is_timeout() {
+            "timeout"
+        } else if http.is_connect() {
+            "connect"
+        } else {
+            "transport"
+        }
+    } else if error.downcast_ref::<serde_json::Error>().is_some() {
+        "invalid_response"
+    } else {
+        "service"
+    }
+}
+
 /// 搜索结果 → 给模型读的列表。
 ///
 /// 只取 snippet 不取 content：实测两者经常相同，不同的时候 content 多出来的
@@ -169,7 +186,10 @@ fn format_results(data: &Value, query: &str) -> String {
 
     let mut out = format!("找到 {} 条结果：\n", results.len());
     for (i, item) in results.iter().enumerate() {
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("(无标题)");
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("(无标题)");
         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
         // snippet 缺失时退回 content，总比只给一个标题强
         let summary = item
@@ -246,7 +266,11 @@ fn format_page(data: &Value, url: &str, limit: usize, offset: usize) -> String {
     let next = offset + taken;
 
     // 结构化分页元信息：机器/脚本可稳定解析，不必去猜中文提示
-    let next_offset = if finished { "null".to_string() } else { next.to_string() };
+    let next_offset = if finished {
+        "null".to_string()
+    } else {
+        next.to_string()
+    };
     let paging = format!(
         "[paging: total={total}, offset={offset}, returned={taken}, next_offset={next_offset}, upstream_limited={upstream_limited}]"
     );
@@ -255,7 +279,9 @@ fn format_page(data: &Value, url: &str, limit: usize, offset: usize) -> String {
     // 避免把残缺结尾误判成「被截断」而陷入续读—到末尾—再续读的重试黑洞
     let tail = if finished {
         if upstream_limited {
-            format!("已到正文末尾；但正文总长 {total} 字符已逼近上游 5 万字符上限，本页可能不完整。")
+            format!(
+                "已到正文末尾；但正文总长 {total} 字符已逼近上游 5 万字符上限，本页可能不完整。"
+            )
         } else {
             "已到正文末尾，无更多内容。".to_string()
         }
@@ -289,6 +315,9 @@ fn format_page(data: &Value, url: &str, limit: usize, offset: usize) -> String {
     out.push('）');
     out
 }
+
+#[cfg(test)]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {

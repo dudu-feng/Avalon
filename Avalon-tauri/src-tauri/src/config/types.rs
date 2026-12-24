@@ -54,16 +54,25 @@ pub struct AppConfig {
     /// Avalon-config.toml 完整路径（保存时写回原位置）
     #[serde(skip)]
     pub config_path: PathBuf,
+    /// 只在设置 IPC 中附带，不接收客户端提供的运行状态。
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub runtime_status: Option<ConfigRuntimeStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigRuntimeStatus {
+    pub config_path: String,
+    pub recovery_required: bool,
+    pub restart_required: bool,
+    pub message: String,
+    pub inbound_confirmation_required: bool,
+    pub environment_credentials: Vec<String>,
 }
 
 impl AppConfig {
-    /// 当前活跃模型（按名字查找；名字无效时回退到第一个模型，
-    /// 与校验提示「将回退到第一个模型」保持一致，避免配错名字后对话完全不可用）
+    /// 名字无效时拒绝选择，避免将输入静默交给另一个服务。
     pub fn active_model_config(&self) -> Option<&ModelConfig> {
-        self.models
-            .iter()
-            .find(|m| m.name == self.active_model)
-            .or_else(|| self.models.first())
+        self.models.iter().find(|m| m.name == self.active_model)
     }
 }
 

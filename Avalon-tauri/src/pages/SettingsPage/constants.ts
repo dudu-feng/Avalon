@@ -15,7 +15,6 @@ export const SEARCH_MODES = [
 ];
 export const VECTOR_BACKENDS = [
   { value: 'memory', label: 'memory（自研轻量）' },
-  { value: 'sqlite', label: 'sqlite（预留扩展）' },
 ];
 
 export const ENABLED_OPTIONS = [

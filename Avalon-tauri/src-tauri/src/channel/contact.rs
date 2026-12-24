@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "contact/review_final.rs"]
+mod review_final;
+
 // 渠道通讯录
 //
 // 存两类条目，刻意分开：
@@ -81,6 +85,8 @@ struct ContactData {
     owners: BTreeMap<String, OwnerContact>,
     users: Vec<Contact>,
     recovery_required: bool,
+    /// 首绑或旧主人迁移写入失败后保留候选；另一身份不得抢先绑定。
+    pending_owners: BTreeMap<String, String>,
 }
 
 /// 设置页可显示待恢复状态及需要修复的主文件位置。
@@ -88,6 +94,7 @@ struct ContactData {
 pub struct ContactStatus {
     pub recovery_required: bool,
     pub file_path: String,
+    pub pending_owner_channels: Vec<String>,
 }
 
 /// 同一把锁下生成的普通用户、主人和恢复状态快照。
@@ -140,13 +147,18 @@ impl ContactStore {
     pub fn reload(&self) -> Result<()> {
         let mut data = self.lock();
         match self.load(false) {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
+                loaded.pending_owners = data.pending_owners.iter()
+                    .filter(|(channel, _)| !loaded.owners.contains_key(*channel))
+                    .map(|(channel, id)| (channel.clone(), id.clone())).collect();
                 *data = loaded;
                 Ok(())
             }
             Err(e) => {
+                let pending_owners = data.pending_owners.clone();
                 *data = ContactData {
                     recovery_required: true,
+                    pending_owners,
                     ..ContactData::default()
                 };
                 Err(e.context("通讯录仍待恢复，请保全原件并修复主文件后重试"))
@@ -174,6 +186,7 @@ impl ContactStore {
                 owners: file.owners,
                 users: file.users,
                 recovery_required: false,
+                pending_owners: BTreeMap::new(),
             };
             validate_snapshot(&data)?;
             Ok(data)
@@ -295,6 +308,7 @@ impl ContactStore {
             status: ContactStatus {
                 recovery_required: data.recovery_required,
                 file_path: self.path.to_string_lossy().into_owned(),
+                pending_owner_channels: data.pending_owners.keys().cloned().collect(),
             },
         }
     }
@@ -321,6 +335,18 @@ impl ContactStore {
         self.lock().owners.get(channel).is_some_and(|o| o.id == id)
     }
 
+    /// 旧输入先保留为待迁移身份；读取失败后显式恢复空通讯录也不能被其他身份抢先绑定。
+    pub fn migrate_legacy_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<bool> {
+        let key = validate_owner_channel(channel)?;
+        let id = validate_owner_id(raw_id, &key)?;
+        {
+            let mut data = self.lock();
+            if data.owners.contains_key(&key) { return Ok(false); }
+            data.pending_owners.insert(key, id);
+        }
+        self.record_owner(channel, raw_id, name)
+    }
+
     /// 首次登记返回 true；已有主人或补齐同一主人的昵称返回 false。
     pub fn record_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<bool> {
         let channel = validate_owner_channel(channel)?;
@@ -336,9 +362,16 @@ impl ContactStore {
             }
             return Ok(false);
         }
+        if data.pending_owners.get(&channel).is_some_and(|pending| pending != &id) {
+            return Err(anyhow!("该渠道原主人登记待恢复，已暂停其他身份的首次绑定"));
+        }
         let mut candidate = data.clone();
-        candidate.owners.insert(channel, OwnerContact { id, name });
-        self.commit(&mut data, candidate)?;
+        candidate.pending_owners.remove(&channel);
+        candidate.owners.insert(channel.clone(), OwnerContact { id: id.clone(), name });
+        if let Err(e) = self.commit(&mut data, candidate) {
+            data.pending_owners.insert(channel, id);
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -351,6 +384,7 @@ impl ContactStore {
         let mut data = self.lock();
         ensure_ready(&data)?;
         let mut candidate = data.clone();
+        candidate.pending_owners.remove(&channel);
         candidate.owners.insert(channel, owner.clone());
         self.commit(&mut data, candidate)?;
         Ok(owner)

@@ -2,15 +2,15 @@
 //
 // 独立于会话生命周期的 token 聚合层：每次对话收尾时按「天 × 模型」增量累加，
 // 供首页控制台报表按模型/日期查询消耗。设计要点（见 doc/v0.2/03-usage-stats-module.md）：
-//   - 累计值常驻内存（构造时读一次文件），record_usage 只累加不读文件；
-//   - 即时原子写（tmp + rename），强杀进程最多丢最后一次，攒内存等退出则丢整段运行期；
+//   - 报表常驻内存；写入前重读累计值，避免旧快照覆盖外部变化；
+//   - 每次增量先独立保全，再以唯一身份合并，读取失败或恢复重试不会覆盖原件或重复累计；
 //   - 旁路失败静默：record_usage 失败只记日志，绝不把 chat 主流程带崩。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{CacheUsage, TokenUsage};
@@ -32,6 +32,8 @@ pub struct ModelUsage {
     pub cache_usage: Option<CacheUsage>,
     #[serde(default)]
     pub requests: u64,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 /// 报表查询返回的一行（展平 date + model + 用量），前端直接映射表格/图
@@ -53,24 +55,37 @@ pub struct DailyUsageRow {
 struct UsageFile {
     #[serde(default)]
     daily: HashMap<String, HashMap<String, ModelUsage>>,
+    #[serde(default)]
+    applied_deltas: std::collections::BTreeSet<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
+}
+
+mod persistence;
+
+#[derive(Default)]
+struct UsageState {
+    view: UsageFile,
+    // 尚未成功保全的增量留在内存，下次写入按原 ID 重试。
+    unsaved: Vec<persistence::Delta>,
 }
 
 /// 用量统计存储：内存累计 + 即时原子写
 pub struct UsageStore {
     path: PathBuf,
-    file: Mutex<UsageFile>,
+    file: Mutex<UsageState>,
 }
 
 impl UsageStore {
-    /// 构造：读一次文件进内存；文件不存在/损坏 → 空 map 静默降级（不影响启动）
+    /// 只有明确缺失才视为空表。失败不阻断聊天，也不授权覆盖原件。
     pub fn new(path: PathBuf) -> Self {
-        let file = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<UsageFile>(&s).ok())
-            .unwrap_or_default();
+        let mut state = UsageState::default();
+        if let Err(e) = persistence::recover(&path, &mut state) {
+            log::warn!(target: "usage", "用量历史暂不可用，统计不完整，待恢复后合并增量: {e}");
+        }
         Self {
             path,
-            file: Mutex::new(file),
+            file: Mutex::new(state),
         }
     }
 
@@ -87,26 +102,17 @@ impl UsageStore {
         usage: &TokenUsage,
         date: &str,
     ) -> Result<()> {
-        let mut file = self.file.lock().unwrap();
-        let e = file
-            .daily
-            .entry(date.to_string())
-            .or_default()
-            .entry(model.to_string())
-            .or_default();
-        e.input_tokens += usage.input_tokens as u64;
-        e.output_tokens += usage.output_tokens as u64;
-        e.total_tokens += usage.total_tokens as u64;
-        e.reasoning_tokens += usage.reasoning_tokens as u64;
-        e.cached_tokens += usage.cached_tokens as u64;
-        CacheUsage::add_sample_totals(&mut e.cache_usage, usage.cache_usage);
-        e.requests += 1;
-        self.write_locked(&file)
+        let mut state = self.file.lock().unwrap();
+        let delta = persistence::Delta::new(model, usage, date);
+        delta.apply(&mut state.view);
+        state.unsaved.push(delta);
+        persistence::recover(&self.path, &mut state)
     }
 
     /// 报表读取：直接读内存，返回最近 days 天（日期升序、同天按模型名升序，无数据的天跳过）
     pub fn query_daily(&self, days: usize) -> Vec<DailyUsageRow> {
-        let file = self.file.lock().unwrap();
+        let state = self.file.lock().unwrap();
+        let file = &state.view;
         let mut dates: Vec<&String> = file.daily.keys().collect();
         dates.sort();
         // %Y-%m-%d 字典序即时间序，取最近 days 天
@@ -134,22 +140,10 @@ impl UsageStore {
         }
         rows
     }
-
-    /// 锁内序列化 + 原子写（tmp + rename，自动建目录；与 session store 同款）
-    fn write_locked(&self, file: &UsageFile) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建用量统计目录失败: {}", parent.display()))?;
-        }
-        let content = serde_json::to_string_pretty(file).context("序列化用量统计失败")?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &content)
-            .with_context(|| format!("写入用量统计临时文件失败: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("原子替换用量统计文件失败: {}", self.path.display()))?;
-        Ok(())
-    }
 }
+
+#[cfg(test)]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {

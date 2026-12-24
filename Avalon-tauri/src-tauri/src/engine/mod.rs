@@ -126,6 +126,9 @@ pub struct RunContext {
     pub run_id: String,
     pub origin: MessageOrigin,
     pub reply: ReplyTarget,
+    /// 仅桌面 IPC 绑定界面确认的会话；渠道仍共享当前 main。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<String>,
 }
 
 impl RunContext {
@@ -134,6 +137,7 @@ impl RunContext {
             run_id: run_id.into(),
             origin,
             reply,
+            expected_session_id: None,
         }
     }
 
@@ -347,7 +351,7 @@ impl Engine {
     }
 
     pub(crate) fn inbound_store(&self) -> crate::channel::common::inbound::InboundStore {
-        crate::channel::common::inbound::InboundStore::new(&self.config.get().paths.data_root)
+        self.config.inbound_store()
     }
 
     /// 外部生命周期停止只发协作信号，始终等待原运行完成保存和队列清理。
@@ -550,12 +554,17 @@ impl Engine {
             // 原等待票据已移除。先告知前端，再经单写者队列补记停止历史。
             emit(EngineEvent::Stopped);
             let _history_permit = self.queue.acquire(0).await;
+            self.config.ensure_ready()?;
+            self.check_expected_session(run)?;
             let origin = react::resolve_origin(
                 input.meta.clone().or_else(|| Some(run.origin.clone())),
                 &self.contacts,
             );
             return react::save_stopped_input(&input, &origin, &self.vision, self.session.as_ref());
         };
+
+        self.config.ensure_ready()?;
+        self.check_expected_session(run)?;
 
         if let Some(heart) = self.heart() {
             heart.set_busy(true);
@@ -586,6 +595,20 @@ impl Engine {
             &mut emit,
         )
         .await
+    }
+
+    /// 必须在取得单写许可之后调用，排队前确认过的身份可能已经变化。
+    fn check_expected_session(&self, run: &RunContext) -> Result<()> {
+        if let Some(expected) = &run.expected_session_id {
+            let current = self.session.get_current_session()?;
+            anyhow::ensure!(
+                !expected.is_empty()
+                    && current.id == *expected
+                    && current.status == crate::session::SessionStatus::Active,
+                "当前会话已变化，请重新读取会话后发送；输入尚未执行"
+            );
+        }
+        Ok(())
     }
 
     fn emit(&self, event: &str, payload: serde_json::Value) {

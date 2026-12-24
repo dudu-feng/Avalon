@@ -5,6 +5,7 @@ import type {
   EngineEvent,
   HistoryMessage,
   MessageSource,
+  MessageOrigin,
   TokenUsage,
 } from '../../../../types/chat';
 import { nextId, setState } from './core';
@@ -15,7 +16,7 @@ type ToolMessage = Extract<ChatMessage, { role: 'tool' }>;
 type CompressMessage = Extract<ChatMessage, { role: 'compress' }>;
 
 /** 与 MessageOrigin::public_run_error 一致；旧错误链只投影为固定说明。 */
-function publicRunError(raw?: string): string {
+export function publicRunError(raw?: string): string {
   const messages = [
     '模型请求失败，本轮登记的附件未发送',
     '模型请求失败，本轮回复未完成',
@@ -23,8 +24,39 @@ function publicRunError(raw?: string): string {
     '模型回复未正常结束，本轮登记的附件未发送。',
     '模型回复未正常结束，以上是部分回复。',
     '附件保存失败，本轮登记的附件未发送',
+    '本轮已停止，但停止记录未能保存。请核对后再操作。',
+    '本轮工具已执行，但结果未能保存。请核对后再操作。',
+    '本轮未能完成或保存，请核对会话后重试。',
   ];
   return messages.find((message) => raw?.startsWith(message)) ?? '本轮未完成';
+}
+
+/** 与后端旧来源解码一致的只读展示投影，不改写历史 origin。 */
+export function displaySource(origin?: MessageOrigin | null): MessageSource {
+  const parse = (value: unknown): MessageSource | undefined => {
+    if (typeof value !== 'string') return;
+    switch (value.trim().toLowerCase()) {
+      case 'app': case 'desktop': return 'desktop';
+      case 'scheduler': case 'task': return 'task';
+      case 'feishu': return 'feishu';
+      case 'qq': return 'qq';
+    }
+  };
+  const sender = typeof origin?.sender_id === 'string' && origin.sender_id.trim()
+    ? origin.sender_id : origin?.sender;
+  return parse(origin?.source)
+    ?? parse(typeof sender === 'string' && sender.includes(':') ? sender.trim().split(':')[0] : undefined)
+    ?? (typeof origin?.task_id === 'string' && origin.task_id.trim() ? 'task' : 'desktop');
+}
+
+export function filterBySource(messages: ChatMessage[], filter: 'all' | MessageSource): ChatMessage[] {
+  if (filter === 'all') return messages;
+  let current: MessageSource = 'desktop';
+  return messages.filter((message) => {
+    const origin = 'origin' in message ? message.origin : undefined;
+    if (message.role === 'user' || origin) current = displaySource(origin);
+    return current === filter;
+  });
 }
 
 /** 后端历史消息（user/assistant/tool 平铺）→ 前端展示消息（逐条直映，无归并）。
@@ -208,8 +240,9 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
 
   // 压缩开始：追加独立提示气泡（running），compress_done 再回填完成/失败
   if (ev.type === 'compress_start') {
+    if (st.messages.some((message) => message.role === 'compress' && message.runId === runId && message.status === 'running')) return;
     setState(store, {
-      messages: [...st.messages, { id: nextId(store), role: 'compress', status: 'running' }],
+      messages: [...st.messages, { id: nextId(store), role: 'compress', runId, status: 'running' }],
     });
     return;
   }
@@ -217,7 +250,11 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
   // 压缩结束：更新最后一条 compress 气泡的状态与错误信息
   if (ev.type === 'compress_done') {
     let idx = st.messages.length - 1;
-    while (idx >= 0 && st.messages[idx].role !== 'compress') idx--;
+    while (idx >= 0) {
+      const message = st.messages[idx];
+      if (message.role === 'compress' && message.runId === runId) break;
+      idx--;
+    }
     if (idx < 0) return;
     const copy = [...st.messages];
     const current = copy[idx] as CompressMessage;
@@ -252,8 +289,8 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
 
     const stream = st.streaming;
     if (!stream) {
-      // 异常路径（未收到任何流式事件）：用最终结果兜底；空结果不落空气泡
-      if (!ev.result.message) {
+      // result.message 跨轮累计；工具已封口的正文不能再作为末轮重播。
+      if (st.messages.some((message) => message.role === 'tool' && message.tool.runId === runId) || !ev.result.message) {
         setState(store, { streaming: null });
         return;
       }

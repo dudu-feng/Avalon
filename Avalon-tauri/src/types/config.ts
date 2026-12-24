@@ -155,6 +155,14 @@ export interface ModelConfig {
 
 /** 顶层配置：整体映射 Avalon-config.toml */
 export interface AppConfig {
+  runtime_status?: {
+    config_path?: string;
+    recovery_required: boolean;
+    restart_required: boolean;
+    message: string;
+    inbound_confirmation_required: boolean;
+    environment_credentials: string[];
+  };
   paths: {
     data_root: string;
     file_root: string;

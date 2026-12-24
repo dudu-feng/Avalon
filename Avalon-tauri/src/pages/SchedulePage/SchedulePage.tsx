@@ -17,8 +17,14 @@ import type {
   RunStatus,
   ScheduleType,
   TaskNotifyChannel,
+  TaskReadRun,
 } from '../../types/scheduler';
 import styles from './SchedulePage.module.css';
+
+function operationMessage(error: unknown): string {
+  if (error && typeof error === 'object' && 'message' in error) return String(error.message);
+  return String(error);
+}
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const RUN_STATUS_LABELS: Record<RunStatus, string> = {
@@ -75,6 +81,7 @@ export function SchedulePage() {
   const [confirmDelete, setConfirmDelete] = useState<ScheduledTask | null>(null);
   const [confirmRetry, setConfirmRetry] = useState<ScheduledTask | null>(null);
   const [retryError, setRetryError] = useState('');
+  const [operationError, setOperationError] = useState('');
 
   // 执行历史（内部 TaskHistoryModal 用 useChat 驱动，可继续对话）
   const [viewing, setViewing] = useState<ScheduledTask | null>(null);
@@ -97,20 +104,29 @@ export function SchedulePage() {
   // 提交：编辑走 update，新建走 create（TaskFormModal 内部处理校验/loading/错误）
   const submitForm: TaskFormSubmit = editing
     ? (name, prompt, scheduleType, value, notifyChannel, notifyTarget) =>
-        update(editing.id, name, prompt, scheduleType, value, notifyChannel, notifyTarget)
+        update(editing.id, name, prompt, scheduleType, value, notifyChannel, notifyTarget, editing.definition_revision ?? 0)
     : (name, prompt, scheduleType, value, notifyChannel, notifyTarget) =>
         create(name, prompt, scheduleType, value, notifyChannel, notifyTarget);
 
   const viewHistory = (task: ScheduledTask) => {
     setViewing(task);
-    if (unreadOf(task) > 0) markRead(task.id);
   };
 
   const doDelete = async () => {
     if (!confirmDelete) return;
-    const id = confirmDelete.id;
-    setConfirmDelete(null);
-    await remove(id);
+    setOperationError('');
+    try {
+      await remove(confirmDelete.id);
+      setConfirmDelete(null);
+    } catch (e) {
+      setOperationError(`删除「${confirmDelete.name}」失败：${operationMessage(e)}`);
+    }
+  };
+
+  const doToggle = async (task: ScheduledTask) => {
+    setOperationError('');
+    try { await toggle(task.id, !task.enabled); }
+    catch (e) { setOperationError(`${task.enabled ? '停用' : '启用'}「${task.name}」失败：${operationMessage(e)}`); }
   };
 
   const doRetry = async () => {
@@ -149,6 +165,7 @@ export function SchedulePage() {
         </Button>
       </div>
       {retryError && <p className={styles.error} role="alert">{retryError}</p>}
+      {operationError && !confirmDelete && <p className={styles.error} role="alert">{operationError}</p>}
 
       {loaded && !error && tasks.length === 0 ? (
         <div className={styles.empty}>
@@ -192,11 +209,11 @@ export function SchedulePage() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => toggle(task.id, !task.enabled)}
+                    onClick={() => doToggle(task)}
                   >
                     {task.enabled ? '停用' : '启用'}
                   </Button>
-                  <Button variant="danger" size="sm" onClick={() => setConfirmDelete(task)}>
+                  <Button variant="danger" size="sm" onClick={() => { setOperationError(''); setConfirmDelete(task); }}>
                     删除
                   </Button>
                 </div>
@@ -219,14 +236,17 @@ export function SchedulePage() {
 
       {/* 执行历史：从统一主会话中筛出该任务的轮次 */}
       {viewing && (
-        <TaskHistoryModal key={viewing.id} task={viewing} onClose={() => setViewing(null)} />
+        <TaskHistoryModal key={viewing.id} task={viewing} markRead={markRead} onClose={() => setViewing(null)} />
       )}
 
       {/* 删除确认 */}
       <ConfirmDialog
         open={confirmDelete != null}
         title="删除定时任务"
-        description={`确定删除「${confirmDelete?.name ?? ''}」？将停止后续排程并取消尚未发出的本轮通知；已经开始的执行仍会完成。`}
+        description={<>
+          <p>{`确定删除「${confirmDelete?.name ?? ''}」？将停止后续排程并取消尚未发出的本轮通知；已经开始的执行仍会完成。`}</p>
+          {operationError && <p role="alert">{operationError}</p>}
+        </>}
         confirmText="删除"
         danger
         onConfirm={doDelete}
@@ -245,7 +265,7 @@ export function SchedulePage() {
 }
 
 /** 新建/编辑共用的任务表单：initial 为空则新建，否则预填编辑；内部处理校验、loading 与错误显示 */
-function TaskFormModal({
+export function TaskFormModal({
   title,
   initial,
   onSubmit,
@@ -276,9 +296,11 @@ function TaskFormModal({
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [latest, setLatest] = useState<ScheduledTask | null>(null);
 
   const submit = async () => {
     setError('');
+    setLatest(null);
     let value = '';
     if (scheduleType === 'once') {
       value = onceValue.replace('T', ' ');
@@ -319,7 +341,10 @@ function TaskFormModal({
       );
       onClose();
     } catch (e) {
-      setError(String(e));
+      setError(operationMessage(e));
+      if (e && typeof e === 'object' && 'latest' in e && e.latest) {
+        setLatest(e.latest as ScheduledTask);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -429,7 +454,10 @@ function TaskFormModal({
           <select
             className={styles.select}
             value={notifyChannel}
-            onChange={(e) => setNotifyChannel(e.currentTarget.value as TaskNotifyChannel)}
+            onChange={(e) => {
+              setNotifyChannel(e.currentTarget.value as TaskNotifyChannel);
+              setNotifyTarget('');
+            }}
           >
             <option value="none">不通知（只写入会话）</option>
             <option value="desktop">桌面通知</option>
@@ -453,7 +481,13 @@ function TaskFormModal({
           任务结果同时写入统一会话；若任务内容里已自行调用发送工具，这里选「不通知」以免重复。
         </p>
 
-        {error && <p className={styles.error}>{error}</p>}
+        {error && <p className={styles.error} role="alert">{error}</p>}
+        {latest && <div role="alert">
+          <p>草稿已保留。请核对最新定义，关闭后重新编辑：</p>
+          <p>{latest.name} · {humanSchedule(latest.schedule)} · {latest.enabled ? '已启用' : '已停用'}</p>
+          <p>{latest.prompt}</p>
+          <p>通知：{latest.notify_channel} · {latest.notify_target || '默认主人'}</p>
+        </div>}
       </div>
     </Modal>
   );
@@ -461,35 +495,67 @@ function TaskFormModal({
 
 /** 执行历史模态框：从统一主会话中按 origin.task_id 筛出该任务的轮次回放。
  *  任务内容与模型结论都在主会话时间线里；这里只读，继续对话请回主会话。 */
-function TaskHistoryModal({ task, onClose }: { task: ScheduledTask; onClose: () => void }) {
+export function TaskHistoryModal({ task, onClose, markRead }: {
+  task: ScheduledTask;
+  onClose: () => void;
+  markRead: (id: string, displayedRuns: TaskReadRun[]) => Promise<void>;
+}) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [readError, setReadError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [displayedRuns] = useState<TaskReadRun[]>(() => task.runs.flatMap((run, index) =>
+    !run.read && run.status !== 'running'
+      ? [{ index, id: run.id ?? '', triggered_at: run.triggered_at, status: run.status }] : []));
 
   useEffect(() => {
     let alive = true;
+    setLoading(true);
+    setLoadError('');
     loadTaskMessages(task.id)
       .then((msgs) => {
-        if (alive) setMessages(msgs);
+        if (alive) { setMessages(msgs); setHistoryVersion(n => n + 1); }
       })
-      .catch((e) => console.error('加载任务历史失败:', e))
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [task.id]);
+      .catch((e) => { if (alive) setLoadError(`读取执行历史失败：${operationMessage(e)}`); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [task.id, attempt]);
+
+  // 在消息已经提交到视图的 effect 中确认，只携打开时展示范围，不清除后来结果。
+  useEffect(() => {
+    if (loading || loadError || messages.length === 0 || displayedRuns.length === 0) return;
+    let alive = true;
+    setReadError('');
+    void markRead(task.id, displayedRuns).catch((e) => {
+      if (alive) setReadError(`标记已读失败：${operationMessage(e)}`);
+    });
+    return () => { alive = false; };
+  }, [task.id, loading, loadError, messages, displayedRuns, historyVersion]);
 
   return (
     <Modal open onClose={onClose} title={`执行历史 · ${task.name}`} width={680}>
       <div className={styles.historyView}>
-        {!loading && messages.length === 0 ? (
+        {!loading && !loadError && messages.length > 0 && displayedRuns.map(run => (
+          <p key={`${run.index}-${run.id}`} className={styles.formHint}>
+            {run.triggered_at} · {RUN_STATUS_LABELS[run.status]}
+          </p>
+        ))}
+        {loadError ? <div role="alert">
+          <p>{loadError}</p>
+          <Button onClick={() => setAttempt(n => n + 1)}>重新读取</Button>
+        </div> : !loading && messages.length === 0 ? (
           <p className={styles.formHint}>
-            该任务较早的执行已压缩进会话历史，可在主会话中查看；当前未压缩段暂无记录。
+            当前主会话未找到该任务的未压缩消息。任务可能尚未执行、记录已归档或已切换主会话，请在主会话核对；未读标记保留。
           </p>
         ) : (
           <MessageList messages={messages} loading={loading} resetKey={task.id} />
         )}
+        {readError && <div role="alert">
+          <p>{readError}</p>
+          <Button onClick={() => setAttempt(n => n + 1)}>重新读取</Button>
+        </div>}
       </div>
     </Modal>
   );

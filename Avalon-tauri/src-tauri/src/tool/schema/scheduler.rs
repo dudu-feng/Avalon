@@ -25,7 +25,7 @@ pub(crate) fn scheduler_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_scheduled_tasks",
-            description: "列出全部定时任务（id、来源、触发时间、内容、是否启用），供创建前查重".to_string(),
+            description: "列出全部定时任务（id、definition_revision、名称、来源、触发时间、内容、启用及通知渠道），供查重和条件更新；不返回收件目标".to_string(),
             parameters: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
@@ -41,7 +41,7 @@ pub(crate) fn scheduler_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "update_scheduled_task",
-            description: "编辑指定 id 的定时任务（名称、内容或触发时间）。task_id 用 list_scheduled_tasks 查得；schedule_type/schedule_value 格式同 create_scheduled_task".to_string(),
+            description: "编辑指定 id 的定时任务。先列表读取 definition_revision 并用 expected_revision 条件更新；冲突后核对最新定义，不自动重试。通知字段省略保留，none 显式关闭；切换渠道不沿用旧目标。schedule_type/schedule_value 格式同 create_scheduled_task".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -50,8 +50,9 @@ pub(crate) fn scheduler_tool_defs() -> Vec<ToolDef> {
                     "prompt": {"type": "string", "description": "任务内容（每次触发时喂给 agent 的输入）"},
                     "schedule_type": {"type": "string", "enum": ["once", "daily", "weekly"], "description": "触发方式"},
                     "schedule_value": {"type": "string", "description": "触发时间：once=YYYY-MM-DD HH:MM；daily=HH:MM；weekly=N HH:MM"},
-                    "notify_channel": {"type": "string", "enum": ["none", "desktop", "feishu", "qq"], "description": "结果通知渠道：none 只写入会话；desktop 桌面通知；feishu / qq 发给主人"},
-                    "notify_target": {"type": "string", "description": "可选通知目标；缺省发给主人"}
+                    "expected_revision": {"type": "integer", "minimum": 0, "description": "列表返回的 definition_revision，锁内核对；冲突后不得盲目重试"},
+                    "notify_channel": {"type": "string", "enum": ["none", "desktop", "feishu", "qq"], "description": "省略保留原渠道；none 关闭并清目标；切换渠道而省略目标时恢复默认主人"},
+                    "notify_target": {"type": ["string", "null"], "description": "同渠道省略保留；空串/null 清为默认主人；跨渠道必须重新明确目标，不能沿用旧 ID"}
                 },
                 "required": ["task_id", "name", "prompt", "schedule_type", "schedule_value"]
             }),

@@ -14,3 +14,6 @@ pub mod types;
 pub use loader::default_config;
 pub use store::ConfigStore;
 pub use types::*;
+
+#[cfg(test)]
+mod review_final;

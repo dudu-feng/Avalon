@@ -15,6 +15,7 @@ import { ThinkingBlock } from './ThinkingBlock';
 import { ActionStepItem } from './ActionStepItem';
 import { MarkdownContent } from './MarkdownContent';
 import styles from './MessageBubble.module.css';
+import { displaySource, publicRunError } from './store/reducer';
 
 export interface MessageBubbleProps {
   message: ChatMessage;
@@ -35,7 +36,7 @@ function shortTime(time: string): string {
 
 /** 来源 + 信任 + 时间的元信息行（桌面也显示，保持统一时间线可溯源） */
 function MetaLine({ origin, time }: { origin?: MessageOrigin | null; time?: string }) {
-  const label = origin ? SOURCE_LABELS[origin.source] : '';
+  const label = origin ? SOURCE_LABELS[displaySource(origin)] : '';
   const isExternal =
     !!origin && origin.source !== 'desktop' && origin.trust !== undefined && origin.trust !== 'owner';
   if (!label && !isExternal && !time) return null;
@@ -268,7 +269,7 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
 
   if (isUser) {
     // 定时任务不用普通用户气泡：以任务卡片呈现，避免把任务名当成用户发言
-    if (message.origin?.source === 'task') {
+    if (displaySource(message.origin) === 'task') {
       return (
         <div className={`${styles.row} ${styles.assistant}`}>
           <TaskCard message={message} />
@@ -311,13 +312,10 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
       <MetaLine origin={message.origin} time={message.time} />
       <div className={styles.bubble}>
         {message.thought && <ThinkingBlock thought={message.thought} />}
-        {isError ? (
-          <p className={styles.text}>{message.error}</p>
-        ) : (
-          (message.content || isStreaming) && (
-            <MarkdownContent streaming={isStreaming}>{message.content}</MarkdownContent>
-          )
+        {(message.content || isStreaming) && (
+          <MarkdownContent streaming={isStreaming}>{message.content}</MarkdownContent>
         )}
+        {isError && <p className={styles.text}>{publicRunError(message.error)}</p>}
         {!!message.deliveryAttachments?.length && (
           <div className={styles.attachmentGrid}>
             {message.deliveryAttachments.map((attachment) => attachment.kind === 'image' ? (

@@ -20,6 +20,7 @@ export interface OwnerContact {
 export interface ContactStatus {
   recovery_required: boolean;
   file_path: string;
+  pending_owner_channels?: string[];
 }
 
 /** 通讯录列表结果：owners 按渠道名（feishu / qq）索引 */

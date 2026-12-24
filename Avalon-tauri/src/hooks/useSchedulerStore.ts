@@ -1,10 +1,10 @@
 // 定时任务状态 store：任务列表 + 未读角标，模块级单例（useSyncExternalStore）。
 //
 // 监听全局事件 task-finished，任务完成后自动刷新列表与角标。
-// initScheduler 幂等（initialized 标志），由 useScheduler 首次挂载时触发一次。
+// initScheduler 按事件幂等，挂载时只重试失败的订阅。
 
 import { useEffect, useSyncExternalStore } from 'react';
-import type { ScheduledTask, TaskNotifyChannel } from '../types/scheduler';
+import type { ScheduledTask, TaskNotifyChannel, TaskReadRun } from '../types/scheduler';
 import {
   createScheduledTask,
   deleteScheduledTask,
@@ -61,25 +61,36 @@ export async function refreshScheduler() {
   }
 }
 
-let initialized = false;
+interface EventSubscription {
+  pending: boolean;
+  unlisten?: () => void;
+}
 
-/** 应用级初始化：注册任务完成事件订阅（幂等，全局只订阅一次） */
+// 应用级订阅与模块同寿命，不随页面卸载释放。各项独立保留成功或进行中的注册。
+const finishedSubscription: EventSubscription = { pending: false };
+const runSubscription: EventSubscription = { pending: false };
+const notificationSubscription: EventSubscription = { pending: false };
+
+function ensureSubscription(slot: EventSubscription, event: string, register: () => Promise<() => void>) {
+  if (slot.pending || slot.unlisten) return;
+  slot.pending = true;
+  register()
+    .then((unlisten) => { slot.unlisten = unlisten; })
+    .catch((e) => console.error(`订阅 ${event} 失败:`, e))
+    .finally(() => { slot.pending = false; });
+}
+
+/** 应用级初始化：成功项保留，失败项在下次初始化时重试。 */
 export function initScheduler() {
-  if (initialized) return;
-  initialized = true;
-  // 订阅是异步的：失败时复位标志，下次挂载还能重试；同时吞掉 rejection
-  onTaskFinished(() => {
+  ensureSubscription(finishedSubscription, 'task-finished', () => onTaskFinished(() => {
     void refreshScheduler();
-  }).catch((e) => {
-    initialized = false;
-    console.error('订阅 task-finished 失败:', e);
-  });
-  onTaskRunUpdated(() => {
+  }));
+  ensureSubscription(runSubscription, 'task-run-updated', () => onTaskRunUpdated(() => {
     void refreshScheduler();
-  }).catch((e) => console.error('订阅 task-run-updated 失败:', e));
+  }));
   // 任务 notify_channel = desktop 时后端广播；WebView 的 Notification 会落到系统通知中心。
   // 权限未授予时先请求一次；失败只记日志，不影响任务本身。
-  onTaskNotification(({ title, body }) => {
+  ensureSubscription(notificationSubscription, 'task-notification', () => onTaskNotification(({ title, body }) => {
     try {
       if (typeof Notification === 'undefined') return;
       if (Notification.permission === 'granted') {
@@ -92,7 +103,7 @@ export function initScheduler() {
     } catch (e) {
       console.error('显示任务通知失败:', e);
     }
-  }).catch((e) => console.error('订阅 task-notification 失败:', e));
+  }));
 }
 
 /** 组件用：读状态 + 操作（操作后自动刷新） */
@@ -124,12 +135,12 @@ export function useScheduler() {
     await refreshScheduler();
   };
   const remove = async (id: string) => {
-    await deleteScheduledTask(id);
-    await refreshScheduler();
+    try { await deleteScheduledTask(id); }
+    finally { await refreshScheduler(); }
   };
   const toggle = async (id: string, enabled: boolean) => {
-    await toggleScheduledTask(id, enabled);
-    await refreshScheduler();
+    try { await toggleScheduledTask(id, enabled); }
+    finally { await refreshScheduler(); }
   };
   const update = async (
     id: string,
@@ -137,23 +148,19 @@ export function useScheduler() {
     prompt: string,
     scheduleType: ScheduleKind,
     scheduleValue: string,
-    notifyChannel: TaskNotifyChannel = 'none',
-    notifyTarget: string | null = null,
+    notifyChannel: TaskNotifyChannel,
+    notifyTarget: string | null,
+    expectedRevision: number,
   ) => {
-    await updateScheduledTask(
-      id,
-      name,
-      prompt,
-      scheduleType,
-      scheduleValue,
-      notifyChannel,
-      notifyTarget,
-    );
-    await refreshScheduler();
+    try {
+      await updateScheduledTask(
+        id, name, prompt, scheduleType, scheduleValue, notifyChannel, notifyTarget, expectedRevision,
+      );
+    } finally { await refreshScheduler(); }
   };
-  const markRead = async (id: string) => {
-    await markTaskRead(id);
-    await refreshScheduler();
+  const markRead = async (id: string, displayedRuns: TaskReadRun[]) => {
+    try { await markTaskRead(id, displayedRuns); }
+    finally { await refreshScheduler(); }
   };
 
   return { ...s, create, remove, toggle, update, markRead };

@@ -157,6 +157,8 @@ export function HeartStatusCard() {
         {overall && <Badge variant={overall.variant}>{overall.label}</Badge>}
       </header>
 
+      {snapshot && error && <p role="alert" className={styles.empty}>心跳更新不完整：{error}</p>}
+
       {!snapshot ? (
         <p className={styles.empty}>
           {error ? `心跳不可用：${error}` : '正在读取心跳…'}

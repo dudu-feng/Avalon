@@ -28,6 +28,50 @@ use crate::{
     soul::SoulRegistry, vector,
 };
 
+#[tokio::test]
+async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() {
+    for cancel in [false, true] {
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f = Fixture::new(&provider);
+        let engine = review7_b::engine(&f);
+        let before = f.on_disk();
+        let mut run = RunContext::desktop(format!("review8-queued-{cancel}"));
+        run.expected_session_id = Some(before.id.clone());
+        let permit = engine.queue.acquire(0).await;
+        let mut waiting = std::pin::pin!(engine.run_with_input(
+            UserInput::plain("synthetic desktop input"), run.clone(), |_| {},
+        ));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        if cancel {
+            engine.stop_chat(&run.run_id);
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        }
+        let changed = f.session.create_session().await.unwrap();
+        assert_ne!(before.id, changed.id);
+        drop(permit);
+        let error = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("当前会话已变化"));
+        assert!(f.on_disk().messages.is_empty(), "不向新会话补记旧输入");
+        assert_eq!(f.on_disk().id, changed.id);
+        assert!(tokio::time::timeout(Duration::from_millis(25), provider.accept()).await.is_err(), "身份冲突必须零模型请求");
+        assert!(engine.active_runs().is_empty());
+        assert_eq!(engine.pending_count(), 0);
+
+        let mut next = RunContext::desktop("review8-after-recovery");
+        next.expected_session_id = Some(changed.id);
+        let work = engine.run_with_input(UserInput::plain("synthetic retry"), next, |_| {});
+        let serve = async {
+            let (stream, _) = read_request(&provider).await;
+            respond_sse(stream, json!({"content":"synthetic reply"}), "stop").await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(work, serve)
+        }).await.unwrap();
+        assert_eq!(result.unwrap(), RunOutcome::Completed);
+        assert_eq!(f.on_disk().messages.len(), 2);
+    }
+}
+
 struct Fixture {
     config: ConfigStore,
     llm: LlmState,

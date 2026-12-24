@@ -47,7 +47,7 @@ pub fn run() {
         Err(e) => {
             boot_log.push((log::Level::Error, format!("加载配置失败: {e}")));
             boot_log.push((log::Level::Warn, "已使用内存默认配置兜底".to_string()));
-            ConfigStore::from_config(config::default_config())
+            ConfigStore::recovery(e.to_string())
         }
     };
 
@@ -209,7 +209,9 @@ pub fn run() {
         ("qq", cfg.qq.owner_open_id.as_str()),
     ] {
         let raw = raw.trim();
-        if raw.is_empty() || contact_store.owner(channel).is_some() {
+        if raw.is_empty() { continue; }
+        if contact_store.owner(channel).is_some() {
+            store.retire_legacy_owner(channel);
             continue;
         }
         let canonical = if raw.starts_with("feishu:") || raw.starts_with("qq:") {
@@ -222,12 +224,14 @@ pub fn run() {
             .get(&canonical)
             .map(|c| c.name)
             .unwrap_or_default();
-        match contact_store.record_owner(channel, raw, &name) {
-            Ok(true) => boot_log.push((
-                log::Level::Info,
-                format!("已将旧配置里的 {channel} 主人迁入通讯录"),
-            )),
-            Ok(false) => {}
+        match contact_store.migrate_legacy_owner(channel, raw, &name) {
+            Ok(changed) => {
+                store.retire_legacy_owner(channel);
+                if changed { boot_log.push((
+                    log::Level::Info,
+                    format!("已将旧配置里的 {channel} 主人迁入通讯录"),
+                )); }
+            }
             Err(e) => boot_log.push((
                 log::Level::Warn,
                 format!("迁移 {channel} 主人到通讯录失败: {e}"),
@@ -314,6 +318,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         // 日志尽量早注册，这样后续插件与 setup 的输出都能落盘
         .plugin(logging::plugin(cfg.runtime_log_dir()))
+        .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .plugin(tauri_plugin_opener::init())
         // 设置页的目录选择器。只用来挑路径 —— 读写文件仍然走沙箱约束的工具层，
         // 这个插件不给模型任何能力，它面向的是坐在电脑前的人
@@ -347,6 +352,8 @@ pub fn run() {
             dream::dream_undo,
             commands::heart::get_heart_state,
             commands::config::get_config,
+            commands::config::reload_config,
+            commands::config::confirm_inbound_storage,
             commands::config::save_config,
             commands::config::set_active_model,
             commands::config::validate_config,

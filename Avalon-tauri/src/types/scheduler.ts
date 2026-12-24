@@ -24,6 +24,7 @@ export type NotifyStatus = 'not_requested' | 'confirmed' | 'event_emitted' | 'fa
 
 /** 每次执行的轻量元数据（完整对话在统一主会话时间线里） */
 export interface TaskRunMeta {
+  id?: string;
   triggered_at: string;
   status: RunStatus;
   read: boolean;
@@ -33,9 +34,19 @@ export interface TaskRunMeta {
   notify_status?: NotifyStatus;
 }
 
+/** 展示过的执行边界；旧记录以索引、时间和终态共同识别。 */
+export interface TaskReadRun {
+  index: number;
+  id: string;
+  triggered_at: string;
+  status: RunStatus;
+}
+
 /** 定时任务定义 */
 export interface ScheduledTask {
   id: string;
+  /** 旧数据缺失时按 0；仅定义变化递增。 */
+  definition_revision?: number;
   source: TaskSource;
   name: string;
   prompt: string;

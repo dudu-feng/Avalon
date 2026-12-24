@@ -5,8 +5,26 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::scheduler::{
-    parse_schedule, ScheduledTask, Scheduler, TaskNotifyChannel, TaskSource, TaskStore,
+    parse_schedule, ScheduledTask, Scheduler, TaskNotifyChannel, TaskReadRun, TaskSource, TaskStore,
 };
+
+#[derive(serde::Serialize)]
+pub struct TaskUpdateError {
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest: Option<Box<ScheduledTask>>,
+}
+impl From<anyhow::Error> for TaskUpdateError {
+    fn from(error: anyhow::Error) -> Self {
+        let latest = error
+            .downcast_ref::<crate::scheduler::store::DefinitionConflict>()
+            .map(|conflict| Box::new(conflict.latest.clone()));
+        Self {
+            message: error.to_string(),
+            latest,
+        }
+    }
+}
 
 /// 创建定时任务（用户 UI 入口，source=User）。参数扁平化，返回完整任务。
 #[tauri::command]
@@ -70,29 +88,36 @@ pub fn update_scheduled_task(
     prompt: String,
     schedule_type: String,
     schedule_value: String,
-    notify_channel: Option<String>,
+    notify_channel: String,
     notify_target: Option<String>,
+    expected_revision: u64,
     store: State<'_, Arc<TaskStore>>,
-) -> Result<ScheduledTask, String> {
-    let schedule = parse_schedule(&schedule_type, &schedule_value).map_err(|e| e.to_string())?;
-    let notify_channel = TaskNotifyChannel::parse(notify_channel.as_deref().unwrap_or("none"))
-        .map_err(|e| e.to_string())?;
+) -> Result<ScheduledTask, TaskUpdateError> {
+    let schedule = parse_schedule(&schedule_type, &schedule_value)?;
+    let notify_channel = TaskNotifyChannel::parse(&notify_channel)?;
     store
-        .update(
+        .update_definition(
             &task_id,
+            Some(expected_revision),
             &name,
             &prompt,
             schedule,
-            notify_channel,
-            notify_target.as_deref(),
+            Some(notify_channel),
+            Some(notify_target.as_deref()),
         )
-        .map_err(|e| e.to_string())
+        .map_err(Into::into)
 }
 
 /// 清除某任务的未读标记（前端查看执行历史后调用）
 #[tauri::command]
-pub fn mark_task_read(task_id: String, store: State<'_, Arc<TaskStore>>) -> Result<(), String> {
-    store.mark_read(&task_id).map_err(|e| e.to_string())
+pub fn mark_task_read(
+    task_id: String,
+    displayed_runs: Vec<TaskReadRun>,
+    store: State<'_, Arc<TaskStore>>,
+) -> Result<(), String> {
+    store
+        .mark_read_displayed(&task_id, &displayed_runs)
+        .map_err(|e| e.to_string())
 }
 
 /// 全部任务的未读执行总数（驱动侧边栏角标）

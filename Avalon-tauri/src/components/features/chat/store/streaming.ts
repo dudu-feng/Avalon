@@ -19,7 +19,7 @@ import type { ChatStore } from './types';
 const STREAM_FLUSH_MS = 60;
 
 let desktopStream: { epoch: number; runId: string; events: EngineEvent[] } | null = null;
-let bgStream: { runId: string; source: MessageSource; events: EngineEvent[] } | null = null;
+let bgStream: { epoch: number; runId: string; source: MessageSource; events: EngineEvent[] } | null = null;
 let streamTimer: number | undefined;
 
 /** 合并相邻同类增量：一次 setState 只做一次字符串拼接，减少中间态分配 */
@@ -60,7 +60,7 @@ export function flushStreams() {
       streamPerf.noteFlush(performance.now() - started, events.length);
     }
   }
-  if (background) {
+  if (background && background.epoch === store.epoch && store.state.activeSource === background.source) {
     const events = coalesceStreamEvents(background.events);
     const started = streamPerf.streamPerfEnabled ? performance.now() : 0;
     for (const ev of events) {
@@ -97,7 +97,7 @@ export function enqueueDesktopEvent(store: ChatStore, epoch: number, runId: stri
 export function enqueueBackgroundDelta(runId: string, source: MessageSource, ev: EngineEvent) {
   streamPerf.noteDeltaReceived();
   if (!bgStream || bgStream.runId !== runId) {
-    bgStream = { runId, source, events: [] };
+    bgStream = { epoch: store.epoch, runId, source, events: [] };
   }
   bgStream.events.push(ev);
   scheduleStreamFlush();

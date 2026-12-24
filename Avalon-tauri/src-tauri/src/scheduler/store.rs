@@ -11,6 +11,29 @@ use std::{
 pub const AGENT_TASK_LIMIT: usize = 10;
 pub const PROMPT_MAX_CHARS: usize = 500;
 pub const NAME_MAX_CHARS: usize = 50;
+
+#[derive(Debug)]
+pub struct DefinitionConflict {
+    pub latest: ScheduledTask,
+}
+impl std::fmt::Display for DefinitionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "任务定义冲突：后台已修改，请核对最新定义后重新编辑（当前版本 {}）",
+            self.latest.definition_revision
+        )
+    }
+}
+impl std::error::Error for DefinitionConflict {}
+
+fn bump_revision(task: &mut ScheduledTask) -> Result<()> {
+    task.definition_revision = task
+        .definition_revision
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("任务定义版本已达上限"))?;
+    Ok(())
+}
 fn normalize_target(target: Option<&str>) -> Option<String> {
     target
         .map(str::trim)
@@ -228,6 +251,8 @@ impl TaskStore {
                 id: unique_id(tasks, || format!("task_{:032x}", rand::random::<u128>())),
                 deleted: false,
                 notify_version: 0,
+                definition_revision: 0,
+                extra: Default::default(),
                 source,
                 name,
                 prompt,
@@ -249,6 +274,7 @@ impl TaskStore {
             if t.deleted {
                 bail!("任务已删除");
             }
+            bump_revision(t)?;
             t.deleted = true;
             t.enabled = false;
             Ok(())
@@ -260,12 +286,17 @@ impl TaskStore {
             if task.deleted {
                 bail!("任务已删除");
             }
-            task.enabled = enabled;
+            if task.enabled != enabled {
+                bump_revision(task)?;
+                task.enabled = enabled;
+            }
             Ok(())
         })
     }
+    // 旧永久回归仍通过原测试入口验证相同的事务和通知撤销保护。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    pub(crate) fn update(
         &self,
         id: &str,
         name: &str,
@@ -274,27 +305,75 @@ impl TaskStore {
         notify_channel: TaskNotifyChannel,
         notify_target: Option<&str>,
     ) -> Result<ScheduledTask> {
+        self.update_definition(
+            id,
+            None,
+            name,
+            prompt,
+            schedule,
+            Some(notify_channel),
+            Some(notify_target),
+        )
+    }
+
+    /// 通知字段缺失保留；显式目标 None 清空。切换渠道不沿用旧目标。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_definition(
+        &self,
+        id: &str,
+        expected_revision: Option<u64>,
+        name: &str,
+        prompt: &str,
+        schedule: ScheduleType,
+        notify_channel: Option<TaskNotifyChannel>,
+        notify_target: Option<Option<&str>>,
+    ) -> Result<ScheduledTask> {
         let (name, prompt) = validate_name_prompt(name, prompt)?;
-        let notify_target = normalize_target(notify_target);
         self.transaction(|tasks| {
             let t = Self::task_mut(tasks, id)?;
+            if expected_revision.is_some_and(|revision| revision != t.definition_revision) {
+                return Err(DefinitionConflict { latest: t.clone() }.into());
+            }
             if t.deleted {
                 bail!("任务已删除");
             }
+            let channel = notify_channel.unwrap_or(t.notify_channel);
+            let target = if notify_channel.is_none() && notify_target.is_none() {
+                t.notify_target.clone()
+            } else if matches!(
+                channel,
+                TaskNotifyChannel::None | TaskNotifyChannel::Desktop
+            ) {
+                None
+            } else {
+                match notify_target {
+                    Some(target) => normalize_target(target),
+                    None if channel != t.notify_channel => None,
+                    None => t.notify_target.clone(),
+                }
+            };
             if !super::same_schedule(&t.schedule, &schedule)? {
                 t.last_run_at = None;
             }
-            if t.notify_channel != notify_channel || t.notify_target != notify_target {
+            let notification_changed = t.notify_channel != channel || t.notify_target != target;
+            if notification_changed {
                 t.notify_version = t
                     .notify_version
                     .checked_add(1)
                     .ok_or_else(|| anyhow!("通知配置版本已达上限"))?;
             }
+            if t.name != name
+                || t.prompt != prompt
+                || t.schedule != schedule
+                || notification_changed
+            {
+                bump_revision(t)?;
+            }
             t.name = name;
             t.prompt = prompt;
             t.schedule = schedule;
-            t.notify_channel = notify_channel;
-            t.notify_target = notify_target;
+            t.notify_channel = channel;
+            t.notify_target = target;
             Ok(t.clone())
         })
     }
@@ -356,6 +435,7 @@ impl TaskStore {
                 notify_status: Some(super::NotifyStatus::NotRequested),
                 notify_channel: Some(task.notify_channel),
                 notify_destination: task.notify_target.clone(),
+                extra: Default::default(),
             });
             Ok(Some((task.clone(), index)))
         })
@@ -481,10 +561,40 @@ impl TaskStore {
             .find(|t| t.id == id)
             .ok_or_else(|| anyhow!("任务 '{id}' 不存在"))
     }
-    pub fn mark_read(&self, id: &str) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn mark_read(&self, id: &str) -> Result<()> {
+        let displayed = self
+            .checked_list()?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| anyhow!("任务不存在"))?
+            .runs
+            .into_iter()
+            .enumerate()
+            .map(|(index, r)| super::TaskReadRun {
+                index,
+                id: r.id,
+                triggered_at: r.triggered_at,
+                status: r.status,
+            })
+            .collect::<Vec<_>>();
+        self.mark_read_displayed(id, &displayed)
+    }
+    pub fn mark_read_displayed(&self, id: &str, displayed: &[super::TaskReadRun]) -> Result<()> {
         self.transaction(|tasks| {
-            for r in &mut Self::task_mut(tasks, id)?.runs {
-                r.read = true;
+            let task = Self::task_mut(tasks, id)?;
+            for shown in displayed {
+                let Some(run) = task.runs.get_mut(shown.index) else {
+                    continue;
+                };
+                // 旧记录没有 id，仍必须与展示时的索引、时间和终态同时匹配。
+                if shown.status != RunStatus::Running
+                    && run.id == shown.id
+                    && run.triggered_at == shown.triggered_at
+                    && run.status == shown.status
+                {
+                    run.read = true;
+                }
             }
             Ok(())
         })
@@ -548,5 +658,7 @@ impl TaskStore {
 }
 #[cfg(test)]
 mod review7_a;
+#[cfg(test)]
+mod review8;
 #[cfg(test)]
 mod tests;

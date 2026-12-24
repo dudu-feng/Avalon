@@ -30,7 +30,9 @@ export async function loadCurrentTimeline(store: ChatStore, s: CurrentSession, e
   if (epoch !== store.epoch) return;
   if (!s.id || s.status !== 'active') throw new Error('当前没有可确认的活跃会话');
   store.sessionFingerprint = JSON.stringify(s);
-  const base = mapHistoryMessages(s.messages, s.id, 'cur');
+  const pendingCompression = store.state.historySessionId === s.id
+    ? store.state.messages.filter((message) => message.role === 'compress' && message.status === 'running') : [];
+  const base = [...mapHistoryMessages(s.messages, s.id, 'cur'), ...pendingCompression];
   setState(store, {
     messages: base, streaming: null, historySessionId: s.id, activeId: s.id,
     earliestChunk: null, hasEarlier: false, sessionError: null, sessionUncertain: false,
@@ -117,6 +119,7 @@ export async function restoreWithSessionRefresh<T>(store: ChatStore, operation: 
       });
     } finally {
       setState(store, { resetting: false, initialLoading: false });
+      await flushStaleRefresh();
     }
   }
 }
@@ -152,32 +155,62 @@ let syncing = false;
 /** 桌面轮次执行期间有后台轮次结束：收尾后补一次回填，避免时间线缺消息 */
 let staleWhileBusy = false;
 
+function refreshBlocked() {
+  return store.state.isBusy || store.state.switching || store.state.resetting || !!bgRunId;
+}
+
 async function refreshFromServer() {
-  if (syncing || store.state.isBusy) return;
+  staleWhileBusy = true;
+  if (syncing || refreshBlocked()) return;
   syncing = true;
   try {
-    await runInit(store);
-    await refreshSessions(store);
-    void refreshUsage(store);
+    do {
+      staleWhileBusy = false;
+      await runInit(store);
+      await refreshSessions(store);
+      void refreshUsage(store);
+    } while (staleWhileBusy && !refreshBlocked());
   } finally {
     syncing = false;
-    if (store.state.activeSource) setState(store, { activeSource: null });
   }
 }
 
 /** 当前正在实时渲染的后台 run（飞书 / QQ / 任务） */
 let bgRunId = '';
 let bgPerfToken = 0;
+const backgroundRuns = new Map<string, { sessionId: string; finished: boolean }>();
+function rememberBackgroundRun(runId: string, finished: boolean) {
+  backgroundRuns.set(runId, { sessionId: backgroundRuns.get(runId)?.sessionId ?? store.state.historySessionId, finished });
+  if (backgroundRuns.size > 128) backgroundRuns.delete(backgroundRuns.keys().next().value!);
+}
 
 /** 后台来源的流式事件：以 run_id 归组追加到同一时间线；结束时从后端回填权威历史 */
 function applyBackgroundEvent(payload: SessionEventPayload) {
   const { run_id: runId, event } = payload;
-  // 工具结果只能回填当前 run，晚到的结果不能重新占用流式槽位。
-  if (event.type === 'tool_result' && runId !== bgRunId) return;
+  // 压缩属于独立过程提示，不能占用正文槽或作废正在回填的历史。
+  if (event.type === 'compress_start' || event.type === 'compress_done') {
+    const run = backgroundRuns.get(runId);
+    if (run && run.sessionId !== store.state.historySessionId) return;
+    if (!run) rememberBackgroundRun(runId, false);
+    flushStreams();
+    applyEvent(store, event, payload.origin.source, runId);
+    return;
+  }
+  if (backgroundRuns.get(runId)?.finished) return;
+  if (runId !== bgRunId) {
+    // 排队中的别轮停止不拥有当前正文；迟到终态/工具结果也不能重新占槽。
+    if (event.type === 'tool_result') return;
+    if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
+      void refreshFromServer();
+      return;
+    }
+  }
   // 新 run 先占一个流式槽位，避免事件串进桌面轮次的气泡
   if (runId !== bgRunId) {
     flushStreams(); // 上一轮（若有）残余增量先落进时间线
     ++store.epoch; // 作废在飞的 runInit：它拿到的是上一轮结束时的历史，不能冲掉本轮流式内容
+    if (bgRunId) rememberBackgroundRun(bgRunId, true);
+    rememberBackgroundRun(runId, false);
     bgRunId = runId;
     bgPerfToken = streamPerf.beginStreamRun(payload.origin.source);
     const stale = store.state.streaming;
@@ -199,6 +232,7 @@ function applyBackgroundEvent(payload: SessionEventPayload) {
   applyEvent(store, event, payload.origin.source, runId);
 
   if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
+    rememberBackgroundRun(runId, true);
     bgRunId = '';
     setState(store, { activeSource: null });
     if (streamPerf.streamPerfEnabled) {
@@ -221,13 +255,19 @@ export function initSessionEvents() {
     // 自己的命令流已在渲染：桌面 run 收尾后 currentRunId 会被清空，
     // 必须用 desktopRunIds 再兜一层，避免晚到的收尾广播被当成后台轮次重复落库。
     if (payload.run_id === store.currentRunId || desktopRunIds.has(payload.run_id)) return;
-    if (store.state.isBusy) return;
+    if (store.state.isBusy || store.state.switching || store.state.resetting) {
+      staleWhileBusy = true;
+      return;
+    }
     applyBackgroundEvent(payload);
   }).catch((e) => console.error('订阅 session-event 失败:', e));
   listen<{ run_id?: string; maintenance_restore?: boolean }>('session-updated', (event) => {
     if (event.payload?.maintenance_restore) {
       // 发起窗口由恢复入口同步；其它窗口作废旧查询并立即暂停发送。
-      if (store.state.resetting) return;
+      if (store.state.resetting || store.state.switching) {
+        staleWhileBusy = true;
+        return;
+      }
       ++store.epoch;
       setState(store, { activeId: '', sessionUncertain: true, sessionError: '正在重新读取恢复后的会话。' });
       if (store.state.isBusy) {
@@ -253,8 +293,7 @@ export function initSessionEvents() {
 }
 
 /** send 收尾时调用：执行期间错过的后台轮次补一次回填 */
-export function flushStaleRefresh() {
+export async function flushStaleRefresh() {
   if (!staleWhileBusy) return;
-  staleWhileBusy = false;
-  void refreshFromServer();
+  await refreshFromServer();
 }

@@ -26,10 +26,18 @@ export function useModelOperations(
 
   function updateModel(index: number, next: ModelConfig) {
     if (!config) return;
-    update(
-      'models',
-      config.models.map((m, i) => (i === index ? next : m)),
-    );
+    mutate((c) => {
+      const previous = c.models[index];
+      if (!previous) return c;
+      return {
+        ...c,
+        models: c.models.map((m, i) => (i === index ? next : m)),
+        active_model: c.active_model === previous.name ? next.name : c.active_model,
+        vision: c.vision.model === previous.name
+          ? { ...c.vision, model: next.name }
+          : c.vision,
+      };
+    });
   }
 
   function removeModel(index: number) {
@@ -37,7 +45,7 @@ export function useModelOperations(
     const target = config.models[index];
     requestConfirm({
       title: `删除模型「${target.name || '未命名'}」？`,
-      description: '删除后将移除该模型的调用配置，若为当前使用模型会自动切换到下一项。',
+      description: '删除后将移除该模型。若为当前模型，将切换到下一项；若为指定视觉模型，将改为使用当前模型，请核对新的接收服务。',
       confirmText: '删除',
       danger: true,
       action: () => {
@@ -46,7 +54,10 @@ export function useModelOperations(
           const models = c.models.filter((_, i) => i !== index);
           const activeModel =
             targetName === c.active_model ? (models[0]?.name ?? '') : c.active_model;
-          return { ...c, models, active_model: activeModel };
+          return {
+            ...c, models, active_model: activeModel,
+            vision: c.vision.model === targetName ? { ...c.vision, model: '' } : c.vision,
+          };
         });
       },
     });

@@ -1,7 +1,7 @@
 // 心脏快照订阅。
 //
-// heart-state 只在状态变化时推送，因此首帧必须主动 get_heart_state；
-// 之后用两个 listen 覆盖快照与低频事件。卡片卸载后立即取消订阅，
+// heart-state 只在状态变化时推送；先完成两个 listen，再主动补读首帧，
+// 覆盖注册间隙内的变化。卡片卸载后立即取消订阅，
 // StrictMode 双挂载不会残留监听（与 useDashboard 的 cancelled 写法一致）。
 
 import { useEffect, useState } from 'react';
@@ -17,7 +17,7 @@ export interface UseHeartStateResult {
   recentEvents: HeartEvent[];
   /** 最近一次快照落地的本地时间（epoch ms），用于在空闲期推算运行时长 */
   receivedAt: number;
-  /** 首帧拉取失败的原因；事件订阅失败只打日志，不置这里 */
+  /** 首帧读取或事件订阅失败的原因 */
   error: string | null;
 }
 
@@ -33,30 +33,35 @@ export function useHeartState(): UseHeartStateResult {
     let unlistenEvent: (() => void) | undefined;
     // 首帧拉取与事件推送可能交错到达，只接受序号更新的快照
     let lastSeq = -1;
+    const subscriptionErrors: string[] = [];
+    let readError: string | null = null;
+    const showErrors = () => {
+      if (active) setError([...subscriptionErrors, readError].filter(Boolean).join('；') || null);
+    };
+    const subscriptionFailed = (event: string, e: unknown) => {
+      if (!active) return;
+      subscriptionErrors.push(`订阅 ${event} 失败: ${e instanceof Error ? e.message : String(e)}`);
+      showErrors();
+    };
 
     const applySnapshot = (next: HeartSnapshot) => {
       if (!active || next.seq < lastSeq) return;
       lastSeq = next.seq;
       setSnapshot(next);
       setReceivedAt(Date.now());
-      setError(null);
+      readError = null;
+      showErrors();
     };
 
-    getHeartState()
-      .then(applySnapshot)
-      .catch((e) => {
-        if (active) setError(e instanceof Error ? e.message : String(e));
-      });
-
-    onHeartState(applySnapshot)
+    const stateReady = onHeartState(applySnapshot)
       .then((fn) => {
         // 订阅是异步的，返回前可能已卸载
         if (active) unlistenState = fn;
         else fn();
       })
-      .catch((e) => console.error('订阅 heart-state 失败:', e));
+      .catch((e) => subscriptionFailed('heart-state', e));
 
-    onHeartEvent((event) => {
+    const eventReady = onHeartEvent((event) => {
       if (!active) return;
       setRecentEvents((prev) => [event, ...prev].slice(0, MAX_RECENT_EVENTS));
     })
@@ -64,7 +69,17 @@ export function useHeartState(): UseHeartStateResult {
         if (active) unlistenEvent = fn;
         else fn();
       })
-      .catch((e) => console.error('订阅 heart-event 失败:', e));
+      .catch((e) => subscriptionFailed('heart-event', e));
+
+    void Promise.all([stateReady, eventReady]).then(async () => {
+      if (!active) return;
+      try {
+        applySnapshot(await getHeartState());
+      } catch (e) {
+        readError = e instanceof Error ? e.message : String(e);
+        showErrors();
+      }
+    });
 
     return () => {
       active = false;

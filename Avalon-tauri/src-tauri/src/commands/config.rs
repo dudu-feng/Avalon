@@ -10,7 +10,24 @@ use crate::vision::VisionService;
 /// 获取当前配置快照
 #[tauri::command]
 pub fn get_config(store: State<'_, ConfigStore>) -> Result<AppConfig, String> {
-    Ok(store.get())
+    Ok(store.editable())
+}
+
+/// 显式重读修复后的主配置，不自动选择备份或重启服务。
+#[tauri::command]
+pub fn reload_config(store: State<'_, ConfigStore>) -> Result<AppConfig, String> {
+    store.reload().map_err(|e| e.to_string())?;
+    Ok(store.editable())
+}
+
+/// 用户确认已核对全部旧启动位置；只登记查询位置，不合并旧记录。
+#[tauri::command]
+pub fn confirm_inbound_storage(
+    legacy_launch_roots: Vec<std::path::PathBuf>,
+    store: State<'_, ConfigStore>,
+) -> Result<AppConfig, String> {
+    store.confirm_inbound_layout(&legacy_launch_roots).map_err(|e| e.to_string())?;
+    Ok(store.editable())
 }
 
 /// 切换活跃模型（校验存在后写回配置），返回校验警告列表
@@ -34,11 +51,11 @@ pub fn save_config(
     new_config.config_path = current.config_path;
 
     // 关闭 OCR、换引擎或换模型目录后，旧会话不再复用；释放已加载的 ONNX 会话
-    let ocr_changed = current.vision.ocr.enabled != new_config.vision.ocr.enabled
-        || current.vision.ocr.engine != new_config.vision.ocr.engine
-        || current.vision.ocr.model_dir != new_config.vision.ocr.model_dir;
-
     let warnings = store.save(new_config).map_err(|e| e.to_string())?;
+    let effective = store.get();
+    let ocr_changed = current.vision.ocr.enabled != effective.vision.ocr.enabled
+        || current.vision.ocr.engine != effective.vision.ocr.engine
+        || current.vision.ocr.model_dir != effective.vision.ocr.model_dir;
     if ocr_changed {
         vision.unload_ocr();
         log::info!(target: "vision", "OCR 配置已变更，已卸载已加载的引擎");

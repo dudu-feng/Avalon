@@ -197,7 +197,9 @@ export function ContactsSettings() {
                   </>
                 ) : (
                   <span className={styles.ownerEmpty}>
-                    {recoveryRequired ? '待恢复 · 暂停主人绑定' : '未绑定 · 请先用自己的账号私聊机器人'}
+                    {recoveryRequired || status?.pending_owner_channels?.includes(key)
+                      ? '待恢复 · 暂停其他身份首次绑定，请核对旧主人后重启或手动补填'
+                      : '未绑定 · 请先用自己的账号私聊机器人'}
                   </span>
                 )}
               </div>
