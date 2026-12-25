@@ -25,6 +25,13 @@ export function ensureInit(store: ChatStore) {
   void runInit(store);
 }
 
+/** 仅识别后端明确标记的会话格式错误，避免显示内部异常或误导网络故障。 */
+export function sessionReadError(error: unknown, fallback: string) {
+  const message = error instanceof Error ? error.message : error;
+  return typeof message === 'string' && message.startsWith('会话结构异常')
+    ? '会话结构异常，请在设置 → 数据维护中检查会话结构。' : fallback;
+}
+
 /** 已确认当前身份时先显示尾部，历史页读取失败不回退到旧会话。 */
 export async function loadCurrentTimeline(store: ChatStore, s: CurrentSession, epoch: number) {
   if (epoch !== store.epoch) return;
@@ -48,22 +55,22 @@ export async function loadCurrentTimeline(store: ChatStore, s: CurrentSession, e
   } catch (error) {
     console.error('load_session_history 失败:', error);
     if (epoch === store.epoch && store.state.historySessionId === s.id) {
-      setState(store, { sessionError: '较早的历史记录暂时无法读取，已保留当前消息。请重试。' });
+      setState(store, { sessionError: sessionReadError(error, '较早的历史记录暂时无法读取，已保留当前消息。请重试。') });
     }
   }
 }
 
 /** 命令可能在部分提交后报错，重新核对身份，不能盲目回滚旧界面。 */
-export async function recoverSessionOperation(store: ChatStore, epoch: number) {
+export async function recoverSessionOperation(store: ChatStore, epoch: number, cause?: unknown) {
   try {
     const session = await getCurrentSession();
     if (epoch !== store.epoch) return;
     if (session.id && session.status === 'active' && JSON.stringify(session) === store.sessionFingerprint) {
-      setState(store, { activeId: session.id, sessionUncertain: false, sessionError: '操作未完成，当前会话已保留。请重试。' });
+      setState(store, { activeId: session.id, sessionUncertain: false, sessionError: sessionReadError(cause, '操作未完成，当前会话已保留。请重试。') });
     } else {
       await loadCurrentTimeline(store, session, epoch);
       if (epoch === store.epoch && !store.state.sessionError) {
-        setState(store, { sessionError: '操作未完成，已恢复实际会话。请核对后继续。' });
+        setState(store, { sessionError: sessionReadError(cause, '操作未完成，已恢复实际会话。请核对后继续。') });
       }
     }
     await refreshSessions(store);
@@ -72,7 +79,7 @@ export async function recoverSessionOperation(store: ChatStore, epoch: number) {
     console.error('恢复当前会话失败:', error);
     if (epoch === store.epoch) setState(store, {
       sessionUncertain: true, activeId: '', streaming: null,
-      sessionError: '无法确认当前会话，已暂停发送。请重试恢复。',
+      sessionError: sessionReadError(error, '无法确认当前会话，已暂停发送。请重试恢复。'),
     });
   }
 }
@@ -87,7 +94,7 @@ export async function runInit(store: ChatStore) {
     console.error('get_current_session 失败:', error);
     if (epoch === store.epoch) setState(store, {
       streaming: null, activeId: '', sessionUncertain: true,
-      sessionError: '无法确认当前会话，已暂停发送。请重试恢复。',
+      sessionError: sessionReadError(error, '无法确认当前会话，已暂停发送。请重试恢复。'),
     });
   } finally {
     store.initDone = true;
@@ -97,7 +104,7 @@ export async function runInit(store: ChatStore) {
 
 /** 恢复期间禁止会话写操作；包括部分失败在内，结束后以磁盘身份重载。 */
 export async function restoreWithSessionRefresh<T>(store: ChatStore, operation: () => Promise<T>): Promise<T> {
-  if (store.state.isBusy || store.state.activeSource || store.state.resetting || store.state.switching) {
+  if (store.state.isBusy || store.state.activeSource || store.state.compressing || store.state.resetting || store.state.switching) {
     throw new Error('请等待当前对话或会话操作结束后再恢复');
   }
   ++store.epoch;
@@ -115,7 +122,7 @@ export async function restoreWithSessionRefresh<T>(store: ChatStore, operation: 
       console.error('恢复后读取当前会话失败:', error);
       if (epoch === store.epoch) setState(store, {
         activeId: '', sessionUncertain: true, streaming: null,
-        sessionError: '无法确认恢复后的会话，已暂停发送。请重试恢复。',
+        sessionError: sessionReadError(error, '无法确认恢复后的会话，已暂停发送。请重试恢复。'),
       });
     } finally {
       setState(store, { resetting: false, initialLoading: false });

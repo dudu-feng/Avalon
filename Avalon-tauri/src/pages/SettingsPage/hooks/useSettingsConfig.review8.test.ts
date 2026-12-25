@@ -72,3 +72,19 @@ it('mutate也推进编辑版本，失败回执保留错误且允许重试', asyn
   expect(render().warnings.join(' ')).toContain('合成保存失败');
   expect(render()).toMatchObject({ dirty: true, saved: false, saving: false });
 });
+
+it('保存冲突同步恢复状态，重新读取期间的编辑保留为草稿', async () => {
+  render(); await flushHooks();
+  render().update('llm', { timeout_secs: 140 } as never);
+  vi.mocked(saveConfig).mockRejectedValueOnce('冲突');
+  vi.mocked(getConfig).mockResolvedValueOnce({ runtime_status: { recovery_required: true } } as never);
+  await render().handleSave();
+  expect(render().config?.runtime_status?.recovery_required).toBe(true);
+  expect(render().config?.llm.timeout_secs).toBe(140);
+  const pending = deferred<never>();
+  const reload = render().reload(() => pending.promise);
+  render().update('llm', { timeout_secs: 150 } as never);
+  pending.resolve({ llm: { timeout_secs: 130 }, runtime_status: { isolated_boot: true } } as never);
+  await reload;
+  expect(render()).toMatchObject({ dirty: true, config: { llm: { timeout_secs: 150 }, runtime_status: { isolated_boot: true } } });
+});

@@ -27,6 +27,7 @@ import {
   refreshSessions,
   refreshUsage,
   runInit,
+  sessionReadError,
 } from './lifecycle';
 import { applyEvent, displaySource, mapHistoryMessages, newStream, prependHistoryMessages, streamToMessage } from './reducer';
 import { newRunId, rememberDesktopRun } from './runs';
@@ -46,7 +47,7 @@ export async function newSession(store: ChatStore) {
     void refreshUsage(store);
   } catch (error) {
     console.error('new_session 失败:', error);
-    await recoverSessionOperation(store, epoch);
+    await recoverSessionOperation(store, epoch, error);
   } finally {
     setState(store, { resetting: false });
     await flushStaleRefresh();
@@ -70,7 +71,7 @@ export async function switchSession(store: ChatStore, id: string) {
     void refreshUsage(store);
   } catch (error) {
     console.error('switch_session 失败:', error);
-    await recoverSessionOperation(store, epoch);
+    await recoverSessionOperation(store, epoch, error);
   } finally {
     setState(store, { switching: false });
     await flushStaleRefresh();
@@ -109,7 +110,7 @@ export async function loadEarlier(store: ChatStore) {
     });
   } catch (e) {
     console.error('load_session_history 失败:', e);
-    if (store.state.historySessionId === sessionId) setState(store, { sessionError: '较早的历史记录暂时无法读取，请重试。' });
+    if (store.state.historySessionId === sessionId) setState(store, { sessionError: sessionReadError(e, '较早的历史记录暂时无法读取，请重试。') });
   } finally {
     setState(store, { loadingEarlier: false });
   }
@@ -167,6 +168,10 @@ export async function compressNow(store: ChatStore) {
   setState(store, { compressing: true });
   try {
     if (await compressSession()) await refreshUsage(store);
+  } catch (error) {
+    const hint = sessionReadError(error, '');
+    if (hint) setState(store, { sessionError: hint });
+    throw error;
   } finally {
     setState(store, { compressing: false });
   }
@@ -264,23 +269,35 @@ export async function send(
       try {
         const session = await getCurrentSession();
         if (store.epoch === runEpoch) await loadCurrentTimeline(store, session, runEpoch);
-      } catch {
+      } catch (error) {
         // 命令已经保存成功，回读失败不能诱导重发已执行的工具。
-        setState(store, { sessionUncertain: true, sessionError: '本轮已执行，但历史暂时无法读取。请重试恢复后继续。' });
+        setState(store, { sessionUncertain: true, sessionError: '本轮已执行，' + sessionReadError(error, '但历史暂时无法读取。请重试恢复后继续。') });
       }
     }
   } catch (cause) {
     finalized = true;
     flushStreams();
     const publicCause = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
-    if (publicCause.startsWith('当前会话已变化')) {
+    const configHint = publicCause.startsWith('当前处于配置恢复模式')
+      ? '当前处于配置恢复模式，输入尚未执行。请重启应用后再发送。'
+      : publicCause.startsWith('配置待恢复') ? '主配置待恢复，输入尚未执行。请在设置中修复并重新读取主配置。' : '';
+    if (configHint && !receivedTerminal && !store.stopRequested && store.state.messages.length === st.messages.length + 1) {
+      // 配置保护在模型调用前拒绝了输入，移除乐观气泡并让输入框保留草稿和附件。
+      setState(store, { messages: st.messages, streaming: null, sessionError: configHint });
+      return false;
+    }
+    const structureHint = sessionReadError(cause, '');
+    if (structureHint) {
+      setState(store, { sessionUncertain: true, sessionError: structureHint });
+    } else if (publicCause.startsWith('当前会话已变化')) {
       setState(store, { activeId: '', sessionUncertain: true, sessionError: '当前会话已变化，输入尚未执行。请重试恢复后再发送。' });
     }
     const error = store.stopRequested
       ? '本轮已停止，但停止记录未能保存。请核对后再操作。'
       : store.state.messages.some((message) => message.role === 'tool' && message.tool.runId === runId && (message.tool.status === 'success' || message.tool.status === 'failed' || message.tool.status === 'uncertain'))
         ? '本轮工具已执行，但结果未能保存。请核对后再操作。'
-        : '本轮未能完成或保存，请核对会话后重试。';
+        : '本轮未能完成或保存，请点击“重试恢复”查看已保存的消息，再决定是否重发。';
+    if (!store.state.sessionError) setState(store, { sessionError: '请先重试恢复，核对已保存的消息和工具执行结果。' });
     const terminal = store.state.messages.find((message) => message.id === terminalId);
     if (terminal?.role === 'assistant') {
       setState(store, {

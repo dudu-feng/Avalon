@@ -24,6 +24,7 @@ export function useSettingsConfig() {
   const replaceLoaded = useCallback((next: AppConfig) => {
     editVersion.current++;
     setConfig(next);
+    setWarnings([]);
     setDirty(false);
     setSaved(false);
   }, []);
@@ -43,6 +44,26 @@ export function useSettingsConfig() {
     [mutate],
   );
 
+  async function reload(action: () => Promise<AppConfig>) {
+    if (savingRef.current) return;
+    const version = editVersion.current;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const next = await action();
+      if (version === editVersion.current) replaceLoaded(next);
+      else {
+        setConfig(c => c && ({ ...c, runtime_status: next.runtime_status }));
+        setWarnings(['读取期间新增的修改已保留，请核对草稿后再保存。']);
+      }
+    } catch (e) {
+      setWarnings([`配置操作失败。${String(e)}`]);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
   async function handleSave() {
     if (!config || savingRef.current) return;
     const submittedVersion = editVersion.current;
@@ -59,10 +80,17 @@ export function useSettingsConfig() {
     } catch (e) {
       setWarnings([`保存失败: ${e}`]);
     } finally {
+      // 保存或外部冲突都会改变运行状态。只同步该字段，保留正在编辑的草稿。
+      try {
+        const { runtime_status } = await getConfig();
+        setConfig(c => c && ({ ...c, runtime_status }));
+      } catch {
+        setWarnings(old => [...old, '暂时无法读取配置运行状态，请重新进入设置。']);
+      }
       savingRef.current = false;
       setSaving(false);
     }
   }
 
-  return { config, dirty, warnings, saving, saved, update, mutate, replaceLoaded, handleSave };
+  return { config, dirty, warnings, saving, saved, update, mutate, replaceLoaded, reload, handleSave };
 }

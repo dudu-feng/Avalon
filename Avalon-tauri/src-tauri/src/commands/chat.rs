@@ -55,7 +55,7 @@ pub async fn chat(
             let _ = on_event.send(ev);
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::session::public_session_error)?;
     Ok(committed)
 }
 

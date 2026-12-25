@@ -1,11 +1,11 @@
-// 数据运维控制台命令封装。
+// 数据维护命令封装。
 //
 // 体检/计划/执行/历史都走语义化函数；执行进度经 Channel 推送。
 
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type {
   MaintenanceBackup,
-  MaintenanceOverview,
+  MaintenanceAction,
   MaintenancePlan,
   MaintenanceProgress,
   MaintenanceReport,
@@ -13,29 +13,22 @@ import type {
   MaintenanceRunRecord,
 } from '../types/maintenance';
 
-/** 扫描配置、会话、向量与文件域，返回体检结果 */
-export async function getMaintenanceOverview(): Promise<MaintenanceOverview> {
-  return invoke<MaintenanceOverview>('maintenance_overview');
-}
-
 /** 预览将要处理的数据量、备份与空闲要求 */
 export async function planMaintenance(
-  actionIds: string[],
-  backup?: boolean,
+  action: MaintenanceAction,
 ): Promise<MaintenancePlan> {
-  return invoke<MaintenancePlan>('maintenance_plan', { actionIds, backup });
+  return invoke<MaintenancePlan>('maintenance_plan', { actionIds: [action] });
 }
 
 /** 独占执行维护操作；onEvent 接收逐步骤进度 */
 export async function runMaintenance(
-  actionIds: string[],
-  backup: boolean | null,
+  action: MaintenanceAction,
   onEvent: (p: MaintenanceProgress) => void,
 ): Promise<MaintenanceReport> {
   const channel = new Channel<MaintenanceProgress>();
   channel.onmessage = onEvent;
   return invoke<MaintenanceReport>('run_maintenance', {
-    request: { action_ids: actionIds, backup },
+    request: { action_ids: [action] },
     onEvent: channel,
   });
 }

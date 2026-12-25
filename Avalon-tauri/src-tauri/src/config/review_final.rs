@@ -285,3 +285,23 @@ fn final_config_environment_never_persists_and_switch_recomputes() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn review_console_reload_unchanged_should_remain_ready() {
+    let f = Fixture::new();
+    let mut cfg = f.cfg.clone();
+    cfg.paths.data_root = "relative-data".into();
+    loader::save(&cfg).unwrap();
+    let store = ConfigStore::load_at_for_test(&cfg.config_path).unwrap();
+    let status = store.editable().runtime_status.unwrap();
+    assert!(status.inbound_confirmation_required && !status.message.is_empty());
+    assert!(!status.recovery_required && !status.restart_required);
+    store.ensure_ready().unwrap();
+    let original = fs::read(&cfg.config_path).unwrap();
+    store.reload().unwrap();
+    assert_eq!(original, fs::read(&cfg.config_path).unwrap());
+    let status = store.editable().runtime_status.unwrap();
+    store.ensure_ready().unwrap();
+    assert!(!status.restart_required && status.inbound_confirmation_required);
+    assert!(!status.isolated_boot);
+}

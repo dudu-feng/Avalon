@@ -3,14 +3,7 @@ use crate::maintenance::types::ItemState;
 const VECTOR: &str = "vector.rebuild";
 const INDEX_STATE: &str = "maintenance/index-source-state.json";
 fn status(svc: &MaintenanceService, id: &str) -> ItemState {
-    svc.overview()
-        .unwrap()
-        .domains
-        .into_iter()
-        .flat_map(|d| d.items)
-        .find(|i| i.id == id)
-        .unwrap()
-        .state
+    svc.plan(&[id.into()], None).unwrap().state
 }
 fn rejected(result: Result<crate::maintenance::types::RestoreReport>) -> bool {
     result.map_or(true, |r| !r.errors.is_empty())
@@ -164,10 +157,11 @@ async fn restore_rejects_missing_committed_dependency_before_writing() {
     assert_eq!(fs::read(s.current_file()).unwrap(), before);
 }
 #[tokio::test]
-async fn memory_bundle_clears_staleness_only_after_complete_rebuild() {
+async fn independent_actions_clear_staleness_only_after_complete_rebuild() {
     let (_f, s, svc) = setup();
     old(&s);
-    let result = svc
+    let before = fs::read(s.current_file()).unwrap();
+    let combined = svc
         .run(
             RunMaintenanceRequest {
                 action_ids: vec![BACK.into(), VECTOR.into()],
@@ -175,8 +169,15 @@ async fn memory_bundle_clears_staleness_only_after_complete_rebuild() {
             },
             |_| {},
         )
-        .await
-        .unwrap();
+        .await;
+    assert!(combined.is_err());
+    assert_eq!(fs::read(s.current_file()).unwrap(), before);
+    assert!(svc.backups().is_empty());
+    let report = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Ok);
+    assert!(s.vector.document_ids().is_empty());
+    assert_eq!(status(&svc, VECTOR), ItemState::Pending);
+    let result = svc.run(req(VECTOR), |_| {}).await.unwrap();
     assert_eq!(result.status, RunStatus::Ok);
     assert_eq!(status(&svc, VECTOR), ItemState::Ok);
     assert_eq!(
@@ -264,7 +265,7 @@ async fn compact_partial_write_keeps_dirty_state_after_zero_change_retry() {
     svc.run(req(VECTOR), |_| {}).await.unwrap();
     let control = svc.clone();
     let result = svc
-        .run(req("session.chunks_v2_compact"), move |p| {
+        .run_step(&LEGACY_COMPACT, move |p| {
             if p.phase == crate::maintenance::types::ProgressPhase::Apply && p.processed == 1 {
                 control.cancel_current();
             }
@@ -274,15 +275,9 @@ async fn compact_partial_write_keeps_dirty_state_after_zero_change_retry() {
     assert_eq!(result.status, RunStatus::Cancelled);
     assert_eq!(result.steps[0].changed, 1);
     assert_eq!(status(&service(&f, &s), VECTOR), ItemState::Pending);
-    svc.run(req("session.chunks_v2_compact"), |_| {})
-        .await
-        .unwrap();
+    svc.run_step(&LEGACY_COMPACT, |_| {}).await.unwrap();
     assert_eq!(
-        svc.run(req("session.chunks_v2_compact"), |_| {})
-            .await
-            .unwrap()
-            .steps[0]
-            .changed,
+        svc.run_step(&LEGACY_COMPACT, |_| {}).await.unwrap().steps[0].changed,
         0
     );
     assert_eq!(status(&service(&f, &s), VECTOR), ItemState::Pending);
@@ -297,6 +292,7 @@ async fn source_errors_stay_unknown_while_dirty() {
     let before = fs::read(s.current_file()).unwrap();
     fs::write(s.current_file(), "{").unwrap();
     assert_eq!(status(&svc, VECTOR), ItemState::Unknown);
+    assert!(!svc.plan(&[VECTOR.into()], None).unwrap().can_run);
     let failed = svc.run(req(VECTOR), |_| {}).await.unwrap();
     assert_ne!(failed.status, RunStatus::Ok);
     fs::write(s.current_file(), before).unwrap();
@@ -313,6 +309,7 @@ async fn legacy_state_remains_readable_and_bad_source_state_is_unknown() {
     svc.run(req(VECTOR), |_| {}).await.unwrap();
     fs::write(s.config.get().data_root().join(INDEX_STATE), "{").unwrap();
     assert_eq!(status(&svc, VECTOR), ItemState::Unknown);
+    assert!(svc.plan(&[VECTOR.into()], None).unwrap().can_run);
     svc.run(req(VECTOR), |_| {}).await.unwrap();
     assert_eq!(status(&svc, VECTOR), ItemState::Ok);
 }
@@ -451,4 +448,112 @@ async fn cancelled_restore_keeps_written_file_and_stale_state() {
     assert_eq!(status(&service(&f, &s), VECTOR), ItemState::Pending);
     svc.run(req(VECTOR), |_| {}).await.unwrap();
     assert_eq!(status(&svc, VECTOR), ItemState::Ok);
+}
+
+#[test]
+fn review_console_legacy_summary_is_not_a_message() {
+    let (_f, s, _svc) = setup();
+    let d = s.read_current().unwrap();
+    let raw = s.history_dir().join(&d.id).join("raw");
+    fs::create_dir_all(&raw).unwrap();
+    for n in 1..=3 {
+        write(&raw.join(format!("{n}.json")), json!([message("example")]));
+    }
+    let p = raw.join("merged_1_3.json");
+    write(
+        &p,
+        json!({"type":"merged_summary","created_at":"2025-01-01T00:00:00Z",
+        "merged_from_chunks":["1","2","3"],"summary":["example"],"keywords":[],"facts":[],
+        "decisions":[],"open_tasks":[],"tool_outcomes":[],"time_range":""}),
+    );
+    let before = fs::read(&p).unwrap();
+    let result = s.cleanup_legacy_tool_chains();
+    assert_eq!(fs::read(&p).unwrap(), before);
+    assert_eq!(result.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn missing_stage_sources_block_both_manual_actions() {
+    let (_f, s, svc) = setup();
+    let mut d = s.read_current().unwrap();
+    d.compress_round = 4;
+    d.compressed = vec![chunk(4, "recent")];
+    d.super_compressed = serde_json::from_value(
+        json!({"chunk":"merged_1_3","overview":["stage"],"merged_from_chunks":["1","2","3"]}),
+    )
+    .unwrap();
+    for n in 1..=4 {
+        s.write_raw_chunk(&d.id, n, &[message("example")]).unwrap();
+    }
+    s.write_current(&d).unwrap();
+    let before = fs::read(s.current_file()).unwrap();
+    for action in [BACK, VECTOR] {
+        let plan = svc.plan(&[action.into()], None).unwrap();
+        assert!(!plan.can_run && !plan.will_backup);
+        assert!(plan.notes.join(" ").contains("缺少阶段来源普通块"));
+        let result = svc.run(req(action), |_| {}).await.unwrap();
+        assert_eq!(result.status, RunStatus::Failed);
+        assert!(result.backup_path.is_none());
+    }
+    assert_eq!(fs::read(s.current_file()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn manual_legacy_archive_is_independent_and_restorable() {
+    let (f, s, svc) = setup();
+    let main = fs::read(s.current_file()).unwrap();
+    let mut a = SessionData::new_active(A.into());
+    a.messages.push(message("legacy-marker"));
+    let path = legacy(&s);
+    let mut original = json!(a);
+    original["extension"] = json!({"keep": true});
+    original.as_object_mut().unwrap().remove("compress_round");
+    write(&path, original.clone());
+    let before = fs::read(&path).unwrap();
+    let index = s.history_dir().join(A).join("index.json");
+    let plan = svc.plan(&[BACK.into()], None).unwrap();
+    assert!(plan.can_run && plan.will_backup);
+    assert!(svc.history(10).is_empty() && !index.exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let report = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Ok, "{:?}", report.steps[0].errors);
+    assert_eq!(fs::read(s.current_file()).unwrap(), main);
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read(
+            Path::new(report.backup_path.as_ref().unwrap())
+                .join(path.strip_prefix(&f.root).unwrap())
+        )
+        .unwrap(),
+        before
+    );
+    assert_eq!(
+        s.read_session_file(&index).unwrap().status,
+        SessionStatus::Archived
+    );
+    assert!(s.list_sessions().unwrap().iter().any(|item| item.id == A));
+    assert!(!svc.plan(&[BACK.into()], None).unwrap().can_run);
+    assert!(svc.restore(&report.run_id).await.unwrap().errors.is_empty());
+    original["status"] = json!(SessionStatus::Archived);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(index).unwrap()).unwrap(),
+        original
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn missing_committed_raw_is_visible_without_writing() {
+    let (_f, s, svc) = setup();
+    old(&s);
+    let data = s.read_current().unwrap();
+    fs::remove_file(s.history_dir().join(&data.id).join("raw/1.json")).unwrap();
+    let error = s.load_session_history(&data.id, None).unwrap_err();
+    assert!(crate::session::public_session_error(error).contains("数据维护"));
+    let before = fs::read(s.current_file()).unwrap();
+    let plan = svc.plan(&[BACK.into()], None).unwrap();
+    assert!(!plan.can_run && !plan.will_backup);
+    assert_eq!(plan.state, ItemState::Blocked);
+    assert_eq!(fs::read(s.current_file()).unwrap(), before);
+    assert!(svc.history(10).is_empty());
 }

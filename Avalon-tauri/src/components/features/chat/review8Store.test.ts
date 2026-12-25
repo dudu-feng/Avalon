@@ -351,3 +351,41 @@ it('来源筛选可连续跨空页，读取失败保留游标并可重试', asyn
   expect(filterBySource(store.state.messages,'task').map(m=>m.role)).toEqual(['user','assistant']);
   expect(store.state.hasEarlier).toBe(false);
 });
+
+it.each([
+  ['当前处于配置恢复模式，请保存有效配置并重启应用', '重启应用'],
+  ['配置待恢复，请保全原件，修复后在设置中重新读取', '重新读取主配置'],
+])('配置拒绝时保留草稿且不留下未执行的消息 %s', async (error, hint) => {
+  const { backend, store, api } = await setup();
+  const before = store.state.messages;
+  backend.chat.mockRejectedValueOnce(error);
+  expect(await api.send(store, '尚未执行')).toBe(false);
+  expect(store.state.sessionError).toContain(hint);
+  expect(store.state.messages).toEqual(before);
+  expect(store.state.streaming).toBeNull();
+  expect(store.state.isBusy).toBe(false);
+});
+
+it('历史结构错误提示手动检查，并保留当前消息和发送能力', async () => {
+  const { backend, store, runInit } = await setup();
+  backend.disk.compress_round = 1;
+  backend.history.mockRejectedValueOnce('会话结构异常，PRIVATE_DETAIL');
+  await runInit(store);
+  expect(store.state.sessionError).toContain('设置 → 数据维护');
+  expect(store.state.sessionError).not.toContain('PRIVATE_DETAIL');
+  expect(store.state.messages.length).toBe(2);
+  expect(store.state.sessionUncertain).toBe(false);
+});
+
+it('只有实际的结构错误引导维护，普通失败提供重试恢复入口', async () => {
+  const { backend, store, api } = await setup();
+  backend.chat.mockRejectedValueOnce('网络故障 PRIVATE_DETAIL');
+  await api.send(store, '普通失败');
+  expect(store.state.sessionError).toContain('重试恢复');
+  expect(store.state.sessionError).not.toMatch(/数据维护|PRIVATE_DETAIL/);
+  await api.retrySession(store);
+  backend.chat.mockRejectedValueOnce('会话结构异常，请在设置 → 数据维护中检查会话结构。');
+  await api.send(store, '结构错误');
+  expect(store.state.sessionError).toContain('设置 → 数据维护');
+  expect(store.state.sessionUncertain).toBe(true);
+});

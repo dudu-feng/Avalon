@@ -1,236 +1,144 @@
-// 数据运维控制台：体检加载、计划预览、确认与执行进度。
-
-import { useCallback, useEffect, useState } from 'react';
+// 仅响应用户操作。切换设置标签时保留正在执行的任务和结果。
+import { useCallback, useRef, useState } from 'react';
 import {
-  cancelMaintenance,
-  getMaintenanceBackups,
-  getMaintenanceOverview,
-  planMaintenance,
-  restoreMaintenanceBackup,
-  runMaintenance,
+  cancelMaintenance, getMaintenanceBackups, getMaintenanceHistory,
+  planMaintenance, restoreMaintenanceBackup, runMaintenance,
 } from '../../../lib/maintenanceApi';
-import type {
-  MaintenanceBackup,
-  MaintenanceOverview,
-  MaintenancePlan,
-  MaintenanceProgress,
-  MaintenanceReport,
+import {
+  STRUCTURE, VECTOR, type MaintenanceAction, type MaintenanceBackup,
+  type MaintenancePlan, type MaintenanceProgress, type MaintenanceRunRecord,
 } from '../../../types/maintenance';
-import type { ConfirmState } from '../types';
 import { getChatStore } from '../../../components/features/chat/useChatStore';
 import { restoreWithSessionRefresh } from '../../../components/features/chat/store/lifecycle';
+import type { ConfirmState } from '../types';
 
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+interface Result {
+  action: MaintenanceAction;
+  message: string;
+  errors?: string[];
 }
 
 export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
-  const [overview, setOverview] = useState<MaintenanceOverview | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [planning, setPlanning] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [restoring, setRestoring] = useState(false);
+  const [check, setCheck] = useState<MaintenancePlan | null>(null);
+  const [result, setResult] = useState<Result | null>(null);
+  const [busy, setBusy] = useState<MaintenanceAction | null>(null);
   const [progress, setProgress] = useState<MaintenanceProgress | null>(null);
-  const [report, setReport] = useState<MaintenanceReport | null>(null);
+  const [executing, setExecuting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [backups, setBackups] = useState<MaintenanceBackup[]>([]);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [runs, setRuns] = useState<MaintenanceRunRecord[]>([]);
+  const [historyError, setHistoryError] = useState('');
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const historyOpen = useRef(false);
+  const historyVersion = useRef(0);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const loadHistory = useCallback(async (open: boolean) => {
+    historyOpen.current = open;
+    const version = ++historyVersion.current;
+    setLoadingHistory(open);
+    if (!open) return;
+    setHistoryError('');
     try {
-      const next = await getMaintenanceOverview();
-      setOverview(next);
-      setError(null);
+      const [files, records] = await Promise.all([getMaintenanceBackups(), getMaintenanceHistory()]);
+      if (version !== historyVersion.current) return;
+      setBackups(files);
+      setRuns(records);
     } catch (e) {
-      setError(`体检失败: ${errorText(e)}`);
+      if (version === historyVersion.current) setHistoryError(`读取备份和记录失败。${String(e)}`);
     } finally {
-      setLoading(false);
+      if (version === historyVersion.current) setLoadingHistory(false);
     }
   }, []);
 
-  const refreshBackups = useCallback(async () => {
+  async function execute(action: MaintenanceAction, restoreId?: string) {
+    setBusy(action);
+    setExecuting(true);
+    setResult(null);
+    if (action === STRUCTURE) setCheck(null);
     try {
-      setBackups(await getMaintenanceBackups());
+      if (restoreId) {
+        const restored = await restoreWithSessionRefresh(getChatStore(), () => restoreMaintenanceBackup(restoreId));
+        setResult({ action, errors: restored.errors, message: restored.errors.length
+          ? `恢复未完成。已恢复 ${restored.files} 个文件。`
+          : `已恢复 ${restored.files} 个文件。可按需重建向量记忆库。` });
+        return;
+      }
+      const run = () => runMaintenance(action, setProgress);
+      const report = action === STRUCTURE ? await restoreWithSessionRefresh(getChatStore(), run) : await run();
+      const step = report.steps[0];
+      const count = step.changed;
+      const message = {
+        ok: action === VECTOR ? `已将 ${count} 条会话记忆重新向量化并入库。`
+          : count ? `已转换 ${count} 项。原件已备份，可按需重建向量记忆库。` : '会话结构没有变化，无需重构。',
+        cancelled: `已取消，已完成的 ${count} 项变更保留。`,
+        failed: action === VECTOR ? '向量重建失败，请查看原因。' : '会话结构重构失败，请查看原因。',
+        partial: `已完成 ${count} 项变更，其余项目未能完成。`,
+      }[report.status];
+      setResult({ action, message, errors: step.errors });
     } catch (e) {
-      setError(`读取备份目录失败: ${errorText(e)}`);
+      setResult({ action, message: '操作未完成。', errors: [String(e)] });
+    } finally {
+      setBusy(null);
+      setExecuting(false);
+      setProgress(null);
+      setCancelling(false);
+      if (historyOpen.current) void loadHistory(true);
     }
-  }, []);
+  }
 
-  useEffect(() => {
-    void refresh();
-    void refreshBackups();
-  }, [refresh, refreshBackups]);
-
-  /** 先取计划，再把数据量、空闲要求放进确认框 */
-  async function previewAndRun(
-    actionIds: string[],
-    title: string,
-    backup?: boolean,
-  ) {
-    if (running || planning) return;
-    setError(null);
-    setReport(null);
-    setPlanning(true);
+  async function prepare(action: MaintenanceAction, checkOnly = false) {
+    if (busy) return;
+    setBusy(action);
+    setResult(null);
+    if (action === STRUCTURE) setCheck(null);
     try {
-      const plan = await planMaintenance(actionIds, backup);
+      const plan = await planMaintenance(action);
+      if (action === STRUCTURE) {
+        setCheck(plan);
+        if (checkOnly || !plan.can_run || !plan.will_backup) return;
+      } else if (!plan.can_run) {
+        setResult({ action, message: '暂时无法重建向量记忆库。', errors: plan.notes });
+        return;
+      }
+      const structure = action === STRUCTURE;
       requestConfirm({
-        title,
-        description: describePlan(plan, overview, actionIds),
-        confirmText: plan.will_backup ? '备份并执行' : '执行',
-        danger: hasRewrite(actionIds, overview),
-        action: () => {
-          void execute(actionIds, backup ?? null);
-        },
+        title: structure ? '重构会话结构' : '重建向量记忆库',
+        description: (structure
+          ? `${plan.notes.join(' ')}。将先备份需要改写的文件，保留原始消息和无法无损转换的内容。`
+          : `${plan.items ? '将从当前及归档会话重新生成向量，成功后替换原索引。' : '没有可向量化的记忆，继续将用空索引替换原索引。'}聊天记录保持不变。${plan.notes.join(' ')}`)
+          + ' 请在对话和排队消息结束后执行。',
+        confirmText: structure ? '备份并重构' : '确认重建',
+        danger: structure,
+        action: () => void execute(action),
       });
     } catch (e) {
-      setError(`生成计划失败: ${errorText(e)}`);
+      setResult({ action, message: '检查未完成。', errors: [String(e)] });
     } finally {
-      setPlanning(false);
+      setBusy(null);
     }
   }
 
-  async function execute(actionIds: string[], backup: boolean | null) {
-    setRunning(true);
-    setCancelling(false);
-    setProgress(null);
-    setReport(null);
-    setError(null);
-    try {
-      const result = await runMaintenance(actionIds, backup, setProgress);
-      setReport(result);
-      await Promise.all([refresh(), refreshBackups()]);
-    } catch (e) {
-      setError(`执行失败: ${errorText(e)}`);
-    } finally {
-      setRunning(false);
-      setProgress(null);
-    }
-  }
-
-  async function cancelRun() {
-    if (!running || cancelling) return;
-    setCancelling(true);
-    try {
-      if (!(await cancelMaintenance())) {
-        setError('当前没有可取消的维护任务');
-      }
-    } catch (e) {
-      setError(`取消失败: ${errorText(e)}`);
-    } finally {
-      setCancelling(false);
-    }
-  }
-
-  function restoreBackup(runId: string) {
-    if (running || planning || restoring) return;
+  function restoreBackup(id: string) {
+    if (busy) return;
     requestConfirm({
-      title: `从备份 ${runId} 恢复`,
-      description:
-        '恢复会覆盖对应会话的备份文件，并先保存当前版本。当前会话身份、压缩轮次或原始记录不匹配时会中止；执行期间暂停会话操作，结束后重新读取会话。',
-      confirmText: '确认恢复',
-      danger: true,
-      action: () => {
-        void executeRestore(runId);
-      },
+      title: '恢复会话备份',
+      description: `将用备份 ${id} 覆盖对应文件，并先另存当前版本。旧渠道会话会恢复为独立归档。会话身份、压缩轮次或原始记录不匹配时会中止。`,
+      confirmText: '确认恢复', danger: true,
+      action: () => void execute(STRUCTURE, id),
     });
   }
 
-  async function executeRestore(runId: string) {
-    setRestoring(true);
-    setNotice(null);
-    setError(null);
+  async function cancelRun() {
+    if (!busy || cancelling) return;
+    setCancelling(true);
     try {
-      const result = await restoreWithSessionRefresh(getChatStore(), () => restoreMaintenanceBackup(runId));
-      const failed =
-        result.errors.length > 0 ? `，${result.errors.length} 个文件失败` : '';
-      const safety = result.safety_backup
-        ? `；恢复前版本已保存到 ${result.safety_backup}`
-        : '';
-      setNotice(`已从 ${runId} 恢复 ${result.files} 个文件${failed}${safety}`);
-      await Promise.all([refresh(), refreshBackups()]);
+      if (!(await cancelMaintenance())) setCancelling(false);
     } catch (e) {
-      setError(`恢复失败: ${errorText(e)}`);
-    } finally {
-      setRestoring(false);
+      setCancelling(false);
+      setResult({ action: busy, message: '未能取消任务。', errors: [String(e)] });
     }
   }
 
-  return {
-    overview,
-    loading,
-    error,
-    planning,
-    running,
-    cancelling,
-    restoring,
-    progress,
-    report,
-    backups,
-    notice,
-    refresh,
-    previewAndRun,
-    cancelRun,
-    restoreBackup,
-    clearError: () => setError(null),
-    clearNotice: () => setNotice(null),
-  };
-}
-
-function describePlan(
-  plan: MaintenancePlan,
-  overview: MaintenanceOverview | null,
-  actionIds: string[],
-): string {
-  const labels = actionIds.map((id) => findItemLabel(overview, id) ?? id);
-  const lines = [`将执行：${labels.join('、')}`];
-  if (plan.notes.length > 0) lines.push(plan.notes.join('；'));
-  if (plan.requirements.length > 0) lines.push(plan.requirements.join('；'));
-  if (plan.will_backup) {
-    if (plan.backup_bytes > 0) {
-      lines.push(`备份空间上限约 ${formatBytes(plan.backup_bytes)}`);
-    }
-    lines.push('执行前会备份将被改写的文件，失败时可按备份人工恢复');
-  }
-  if (hasDestructive(actionIds, overview)) {
-    lines.push(
-      '紧凑化会按 v2 字段上限裁剪旧块摘要，可能丢失部分细节；原始转录不受影响，可通过 read_memory_chunk 找回',
-    );
-  }
-  return `${lines.join('；')}。`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function findItemLabel(overview: MaintenanceOverview | null, id: string): string | null {
-  const item = overview?.domains
-    .flatMap((domain) => domain.items)
-    .find((entry) => entry.id === id);
-  return item?.label ?? null;
-}
-
-function hasRewrite(actionIds: string[], overview: MaintenanceOverview | null): boolean {
-  if (!overview) return false;
-  const items = overview.domains.flatMap((domain) => domain.items);
-  return actionIds.some((id) => {
-    const item = items.find((entry) => entry.id === id);
-    return item != null && item.risk !== 'safe';
-  });
-}
-
-function hasDestructive(actionIds: string[], overview: MaintenanceOverview | null): boolean {
-  if (!overview) return false;
-  const items = overview.domains.flatMap((domain) => domain.items);
-  return actionIds.some((id) => {
-    const item = items.find((entry) => entry.id === id);
-    return item?.risk === 'destructive';
-  });
+  return { check, result, busy, progress, executing, cancelling, backups, runs, historyError,
+    loadingHistory, loadHistory, prepare, restoreBackup, cancelRun };
 }

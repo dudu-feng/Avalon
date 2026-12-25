@@ -10,6 +10,12 @@ function App() {
   const { mode, setMode } = useTheme();
   const [activeId, setActiveId] = useState('dashboard');
 
+  const [settingsTab, setSettingsTab] = useState('model');
+  function openSettings(tab: string) {
+    setSettingsTab(tab);
+    setActiveId('settings');
+  }
+
   const active = pages.find((page) => page.id === activeId) ?? pages[0];
   const ActivePage = active.component;
 
@@ -24,7 +30,7 @@ function App() {
       title="Avalon"
       items={pages}
       activeId={activeId}
-      onSelect={setActiveId}
+      onSelect={id => id === 'settings' ? openSettings('model') : setActiveId(id)}
     />
   );
 
@@ -45,7 +51,7 @@ function App() {
           </PageContainer>
         }
       >
-        <ActivePage />
+        <ActivePage initialTab={settingsTab} openSettings={openSettings} />
       </Suspense>
     </MainLayout>
   );

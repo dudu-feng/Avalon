@@ -13,7 +13,12 @@ use crate::session::{artifact, CompressedChunk, Message, SessionData, SessionSta
 
 impl FileSessionStore {
     /// 在备份整批字节校验后、任何业务写入前执行；不创建或修复缺失的历史。
-    pub(crate) fn preflight_restore(&self, source: &Path, relatives: &[PathBuf]) -> Result<()> {
+    pub(crate) fn preflight_restore(
+        &self,
+        source: &Path,
+        archived: &BTreeMap<PathBuf, Vec<u8>>,
+        relatives: &[PathBuf],
+    ) -> Result<()> {
         let data_root = self.config.get().data_root();
         let session_root = self.session_path();
         let prefix = session_root
@@ -27,7 +32,10 @@ impl FileSessionStore {
                 .strip_prefix(prefix)
                 .context("恢复包含非会话文件")?;
             let parts: Vec<_> = path.iter().map(|s| s.to_string_lossy()).collect();
-            let value: Value = serde_json::from_slice(&fs::read(source.join(relative))?)?;
+            let value: Value = match archived.get(relative) {
+                Some(bytes) => serde_json::from_slice(bytes)?,
+                None => serde_json::from_slice(&fs::read(source.join(relative))?)?,
+            };
             match parts.as_slice() {
                 [current, name] if current == "current" && name == "main.json" => {
                     let saved = self.parse_session_value(&value)?;

@@ -1,47 +1,14 @@
-// 数据运维控制台的后端返回类型（字段与 Rust snake_case 一致）。
+// 数据维护的后端返回类型（字段与 Rust snake_case 一致）。
 
-export type MaintenanceDomain = 'config' | 'session' | 'vector' | 'files' | 'dream';
+export const STRUCTURE = 'session.chunks_v2_backfill';
+export const VECTOR = 'vector.rebuild';
+export type MaintenanceAction = typeof STRUCTURE | typeof VECTOR;
 
 export type MaintenanceItemState = 'ok' | 'pending' | 'warning' | 'blocked' | 'unknown';
-
-export type MaintenanceRisk = 'safe' | 'rewrite' | 'destructive';
 
 export type MaintenanceRunStatus = 'ok' | 'partial' | 'failed' | 'cancelled';
 
 export type MaintenanceProgressPhase = 'prepare' | 'backup' | 'apply' | 'verify';
-
-export interface MaintenanceItem {
-  id: string;
-  label: string;
-  description: string;
-  state: MaintenanceItemState;
-  detail: string;
-  risk: MaintenanceRisk;
-  action_label: string | null;
-  available: boolean;
-  blocked_reason: string | null;
-  auto_at_startup: boolean;
-  /** 高级/破坏性入口：折叠展示，不进入推荐组合 */
-  advanced: boolean;
-}
-
-export interface MaintenanceDomainStatus {
-  domain: MaintenanceDomain;
-  label: string;
-  state: MaintenanceItemState;
-  summary: string;
-  items: MaintenanceItem[];
-}
-
-export interface MaintenanceBundleStatus {
-  id: string;
-  label: string;
-  description: string;
-  state: MaintenanceItemState;
-  detail: string;
-  action_ids: string[];
-  available: boolean;
-}
 
 export interface MaintenanceRunRecord {
   run_id: string;
@@ -56,17 +23,9 @@ export interface MaintenanceRunRecord {
   backup: string | null;
 }
 
-export interface MaintenanceOverview {
-  app_version: string;
-  data_root: string;
-  config_path: string;
-  scanned_at: string;
-  domains: MaintenanceDomainStatus[];
-  recommended: MaintenanceBundleStatus[];
-  recent_runs: MaintenanceRunRecord[];
-}
-
 export interface MaintenancePlan {
+  state: MaintenanceItemState;
+  can_run: boolean;
   action_ids: string[];
   files: number;
   items: number;

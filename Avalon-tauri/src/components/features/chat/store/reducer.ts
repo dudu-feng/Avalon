@@ -27,6 +27,7 @@ export function publicRunError(raw?: string): string {
     '本轮已停止，但停止记录未能保存。请核对后再操作。',
     '本轮工具已执行，但结果未能保存。请核对后再操作。',
     '本轮未能完成或保存，请核对会话后重试。',
+    '本轮未能完成或保存，请点击“重试恢复”查看已保存的消息，再决定是否重发。',
   ];
   return messages.find((message) => raw?.startsWith(message)) ?? '本轮未完成';
 }

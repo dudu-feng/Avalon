@@ -1,4 +1,4 @@
-// IPC：数据运维控制台。
+// IPC：数据维护。
 //
 // 体检与计划是只读操作，放到阻塞线程执行；执行通过维护服务获得 Engine
 // 全局单写者队列的独占许可，并沿 Channel 推送逐步骤进度。
@@ -9,21 +9,10 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::maintenance::types::{
-    BackupInfo, MaintenanceOverview, MaintenancePlan, MaintenanceProgress, MaintenanceReport,
-    RestoreReport, RunMaintenanceRequest, RunRecord,
+    BackupInfo, MaintenancePlan, MaintenanceProgress, MaintenanceReport, RestoreReport,
+    RunMaintenanceRequest, RunRecord,
 };
 use crate::maintenance::MaintenanceService;
-
-#[tauri::command]
-pub async fn maintenance_overview(
-    service: State<'_, Arc<MaintenanceService>>,
-) -> Result<MaintenanceOverview, String> {
-    let service = service.inner().clone();
-    tokio::task::spawn_blocking(move || service.overview())
-        .await
-        .map_err(|e| format!("维护体检线程失败: {e}"))?
-        .map_err(|e| format!("{e:#}"))
-}
 
 #[tauri::command]
 pub async fn maintenance_plan(
@@ -40,17 +29,34 @@ pub async fn maintenance_plan(
 
 #[tauri::command]
 pub async fn run_maintenance(
+    app: tauri::AppHandle,
     service: State<'_, Arc<MaintenanceService>>,
     request: RunMaintenanceRequest,
     on_event: Channel<MaintenanceProgress>,
 ) -> Result<MaintenanceReport, String> {
     let service = service.inner().clone();
-    service
+    use tauri::Emitter;
+    let structure = request
+        .action_ids
+        .first()
+        .is_some_and(|id| id == crate::maintenance::registry::STRUCTURE);
+    let result = service
         .run(request, move |progress| {
             let _ = on_event.send(progress);
         })
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"));
+    if structure
+        && result
+            .as_ref()
+            .is_ok_and(|report| report.steps.iter().any(|s| s.changed > 0))
+    {
+        let _ = app.emit(
+            "session-updated",
+            serde_json::json!({"maintenance_restore": true}),
+        );
+    }
+    result
 }
 
 #[tauri::command]

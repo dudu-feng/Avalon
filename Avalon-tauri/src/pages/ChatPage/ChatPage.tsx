@@ -32,7 +32,7 @@ const FILTERS: [SourceFilter, string][] = [
   ['task', '定时任务'],
 ];
 
-export function ChatPage() {
+export function ChatPage({ openSettings }: { openSettings?: (tab: string) => void } = {}) {
   // 分片订阅：messages / ui 低频，流式增量不会让整页重渲染（由 MessageList 内部的
   // StreamingBubble 单独订阅）；动作引用稳定，不随状态变化。
   const messages = useChatMessages();
@@ -165,7 +165,15 @@ export function ChatPage() {
         {sessionError && (
           <div className={styles.readonlyHint} role="alert">
             {sessionError}{' '}
-            <Button variant="ghost" size="sm" onClick={retrySession} disabled={loading || sessionBusy}>重试恢复</Button>
+            {openSettings && sessionError.includes('设置 → 数据维护') && (
+              <Button variant="ghost" size="sm" onClick={() => openSettings('maintenance')}>前往数据维护</Button>
+            )}
+            {openSettings && sessionError.startsWith('主配置待恢复') && (
+              <Button variant="ghost" size="sm" onClick={() => openSettings('model')}>打开设置</Button>
+            )}
+            {!sessionError.includes('配置恢复模式') && !sessionError.startsWith('主配置待恢复') && (
+              <Button variant="ghost" size="sm" onClick={retrySession} disabled={loading || sessionBusy || compressing}>重试恢复</Button>
+            )}
           </div>
         )}
         <MessageList

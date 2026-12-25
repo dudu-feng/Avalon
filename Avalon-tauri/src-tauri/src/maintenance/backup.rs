@@ -34,6 +34,45 @@ pub struct VerifiedBackup {
     pub manifested: bool,
 }
 
+/// 旧渠道原件仍按原路径校验，恢复时只允许写回同一会话的独立归档。
+/// 仅调整状态，保留所有原始消息和扩展字段，不重新启用旧渠道槽位。
+impl VerifiedBackup {
+    pub(super) fn archive_targets(&mut self, source: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut archived = BTreeMap::new();
+        let mut targets = std::collections::BTreeSet::new();
+        for file in &mut self.files {
+            let path = &file.relative;
+            if self.manifested
+                && path.parent() == Some(Path::new("memory/session/current"))
+                && matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("app.json" | "feishu.json" | "qq.json")
+                )
+            {
+                let bytes = fs::read(source.join(path))?;
+                anyhow::ensure!(
+                    format!("{:x}", Sha256::digest(&bytes)) == file.sha256,
+                    "旧会话备份内容已变化"
+                );
+                let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let id = value["id"].as_str().context("旧会话缺少身份")?;
+                anyhow::ensure!(crate::session::artifact::is_safe_id(id), "旧会话身份非法");
+                let target = Path::new("memory/session/history")
+                    .join(id)
+                    .join("index.json");
+                value["status"] = serde_json::json!(crate::session::SessionStatus::Archived);
+                archived.insert(target.clone(), serde_json::to_vec_pretty(&value)?);
+                file.relative = target;
+            }
+            anyhow::ensure!(
+                targets.insert(file.relative.clone()),
+                "备份存在重复的归档目标"
+            );
+        }
+        Ok(archived)
+    }
+}
+
 pub struct BackupWriter {
     root: PathBuf,
     data_root: PathBuf,
@@ -312,7 +351,7 @@ fn exclusive_temp(target: &Path) -> Result<(PathBuf, fs::File)> {
     bail!("分配临时文件重试次数已耗尽")
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
     let (temp, mut file) = exclusive_temp(target)?;
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
@@ -331,6 +370,7 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// 同目录独占临时写入、sync 和内容核验后 rename；失败不预先删除目标。
+#[cfg(test)]
 pub fn copy_verified(source: &Path, target: &Path) -> Result<u64> {
     let expected = fingerprint(source, PathBuf::new())?;
     copy_verified_expected(source, target, &expected)

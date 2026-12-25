@@ -1,6 +1,6 @@
 // 会话数据的维护期改写：压缩块 v2 无损回填与紧凑化。
 //
-// 与启动迁移不同，这里的操作由「数据运维控制台」显式触发：
+// 仅由用户选择「数据维护」后执行。
 //   - Backfill：只补 schema_version/title/keywords，并对旧阶段记忆做结构转换，
 //     不调用 normalize，不裁剪任何既有摘要；
 //   - Compact：对仍为旧结构（schema_version < 2）的块执行完整 normalize，
@@ -47,6 +47,8 @@ pub struct ChunkMigrationStats {
     /// 收到取消请求而提前结束（已完成的文件已写入）
     pub cancelled: bool,
     pub errors: Vec<String>,
+    pub notes: Vec<String>,
+    pub legacy_sessions: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +62,8 @@ pub struct ChunkMigrationProgress {
 enum FileKind {
     /// current/*.json 或 history/{id}/index.json
     Session,
+    /// 旧分渠道会话独立归档，不能合并到当前对话。
+    Legacy,
     /// history/{id}/chunks/*.json
     Chunk,
 }
@@ -104,7 +108,7 @@ impl FileSessionStore {
         };
         let mut stats = ChunkMigrationStats {
             files: files.len(),
-            errors: notes,
+            notes,
             ..Default::default()
         };
         let mut targets: Vec<MemoryFile> = Vec::new();
@@ -126,6 +130,11 @@ impl FileSessionStore {
                 }
                 Err(e) => stats.errors.push(format!("{e:#}")),
             }
+        }
+
+        // 无法完整检查时不发布部分结构，也不创建空备份。
+        if !stats.errors.is_empty() || targets.is_empty() {
+            return Ok(stats);
         }
 
         // ② 备份：先全部备份，再开始写入
@@ -188,9 +197,40 @@ impl FileSessionStore {
             });
         }
         for entry in directory_entries(&root.join("current"))? {
-            if is_json(&entry.path()) && entry.file_name() != "main.json" {
-                notes.push(format!("旧渠道待迁移，保留: {}", entry.path().display()));
+            let path = entry.path();
+            if !is_json(&path) || entry.file_name() == "main.json" {
+                continue;
             }
+            if !matches!(
+                path.file_stem().and_then(|s| s.to_str()),
+                Some("app" | "qq" | "feishu")
+            ) {
+                notes.push(format!("未识别的会话文件已保留：{}", path.display()));
+                continue;
+            }
+            let data = self.read_session_file(&path)?;
+            if data.status != SessionStatus::Active || super::session_empty(&data) {
+                notes.push(format!("未启用或空的旧会话已保留：{}", path.display()));
+                continue;
+            }
+            anyhow::ensure!(
+                entry.file_type()?.is_file() && !data.id.is_empty() && ids.insert(data.id.clone()),
+                "旧会话文件或身份冲突"
+            );
+            let index = self.history_dir().join(&data.id).join("index.json");
+            crate::maintenance::backup::ensure_safe_path(&root, index.strip_prefix(&root)?)?;
+            if index.try_exists()? {
+                // 只允许原件与占位索引逐字节相同，确保备份可完整保全二者。
+                anyhow::ensure!(
+                    fs::read(&index)? == fs::read(&path)?,
+                    "旧会话 {} 与已有索引内容冲突，已保留原件",
+                    data.id
+                );
+            }
+            out.push(MemoryFile {
+                path,
+                kind: FileKind::Legacy,
+            });
         }
         for entry in directory_entries(&self.history_dir())? {
             if !entry.file_type()?.is_dir() {
@@ -206,7 +246,7 @@ impl FileSessionStore {
                 Some(data.id.as_str()) == dir.file_name().and_then(|v| v.to_str()),
                 "会话索引与目录不符"
             );
-            if data.id == main.id {
+            if ids.contains(&data.id) {
                 continue;
             }
             if data.status != SessionStatus::Archived {
@@ -246,10 +286,13 @@ impl FileSessionStore {
         };
         let mut stats = ChunkMigrationStats {
             files: files.len(),
-            errors: notes,
+            notes,
             ..Default::default()
         };
         for file in files {
+            if file.kind == FileKind::Legacy {
+                stats.legacy_sessions += 1;
+            }
             match self.inspect_memory_file(&file, mode) {
                 Ok(info) => {
                     stats.chunks += info.chunks;
@@ -278,7 +321,25 @@ impl FileSessionStore {
         let (value, info) = self.prepare_memory_file(file, mode)?;
         if info.changed > 0 {
             super::index_state::save(&self.config.get().data_root(), true)?;
-            self.write_atomic(&file.path, &serde_json::to_vec_pretty(&value)?)?;
+            if file.kind == FileKind::Legacy {
+                let data = self.parse_session_value(&value)?;
+                let index = self.history_dir().join(&data.id).join("index.json");
+                crate::maintenance::backup::ensure_safe_path(
+                    &self.session_path(),
+                    index.strip_prefix(self.session_path())?,
+                )?;
+                if index.try_exists()? {
+                    anyhow::ensure!(
+                        fs::read(&index)? == fs::read(&file.path)?,
+                        "旧会话索引已变化"
+                    );
+                }
+                // 完整备份和独立归档均发布后，才把旧槽位移出 current 的 JSON 枚举范围。
+                self.write_atomic(&index, &serde_json::to_vec_pretty(&value)?)?;
+                self.preserve_file(&file.path, "archived", true)?;
+            } else {
+                self.write_atomic(&file.path, &serde_json::to_vec_pretty(&value)?)?;
+            }
         }
         Ok(info.changed)
     }
@@ -292,11 +353,20 @@ impl FileSessionStore {
         let mut info = FileInspect::default();
         match file.kind {
             FileKind::Chunk => info = rewrite_chunk_value(&mut value, mode)?,
-            FileKind::Session => {
+            FileKind::Session | FileKind::Legacy => {
                 let data = self.parse_session_value(&value)?;
+                // 按已提交的范围核对历史，避免把缺块或串号的旧会话误报为结构正常。
+                for n in self.committed_chunk_nums(&data.id, data.compress_round)? {
+                    self.read_raw_chunk(&data.id, n)?;
+                }
+                if file.kind == FileKind::Legacy {
+                    value["status"] = serde_json::json!(crate::session::SessionStatus::Archived);
+                    info.changed += 1;
+                }
                 // 仅固化已有连续提交边界，不把有损阅读投影序列化成唯一存档。
                 if value.get("compress_round").is_none() {
                     value["compress_round"] = serde_json::json!(data.compress_round);
+                    info.changed += 1;
                 }
                 if let Some(items) = value.get_mut("compressed").and_then(Value::as_array_mut) {
                     for chunk in items {

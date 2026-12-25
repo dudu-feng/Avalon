@@ -63,6 +63,7 @@ pub struct AppConfig {
 pub struct ConfigRuntimeStatus {
     pub config_path: String,
     pub recovery_required: bool,
+    pub isolated_boot: bool,
     pub restart_required: bool,
     pub message: String,
     pub inbound_confirmation_required: bool,

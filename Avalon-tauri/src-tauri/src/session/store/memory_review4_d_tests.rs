@@ -230,13 +230,11 @@ fn scan_vs_rebuild() {
         serde_json::to_vec(&chunk(1, "fourmarker")).unwrap(),
     )
     .unwrap();
-    let files = crate::file::FileStore::new(f.root.join("files"));
     let check = || {
         crate::maintenance::steps::vector::check(&crate::maintenance::types::MaintenanceCtx::new(
             &s.config,
             &s,
             s.vector.as_ref(),
-            &files,
         ))
     };
     assert_eq!(s.rebuild_index(&|_| {}).unwrap().total_chunks, 2);

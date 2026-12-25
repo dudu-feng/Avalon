@@ -1,31 +1,29 @@
-// IPC：会话生命周期、压缩、历史加载与记忆索引重建。
+// IPC：会话生命周期、压缩与历史加载。
 
 use std::sync::Arc;
 
-use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::engine::Engine;
 use crate::session::{ContextUsage, LoadHistoryResult, SessionData, SessionMeta};
-use crate::vector::{RebuildProgress, RebuildStats};
 
 /// 初始化会话：active 复用 / 否则新建 main
 #[tauri::command]
 pub async fn init_session(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
-    engine.init_session().await.map_err(|e| e.to_string())
+    engine.init_session().await.map_err(crate::session::public_session_error)
 }
 
 /// 新建会话：归档当前（若非空），创建新的 active 会话，返回新会话完整数据
 #[tauri::command]
 pub async fn create_session(engine: State<'_, Arc<Engine>>) -> Result<SessionData, String> {
     ensure_idle(&engine, "新建会话")?;
-    engine.create_session().await.map_err(|e| e.to_string())
+    engine.create_session().await.map_err(crate::session::public_session_error)
 }
 
 /// 读取当前会话完整数据（供前端加载历史 / 判断状态）
 #[tauri::command]
 pub fn get_current_session(engine: State<'_, Arc<Engine>>) -> Result<SessionData, String> {
-    engine.get_current_session().map_err(|e| e.to_string())
+    engine.get_current_session().map_err(crate::session::public_session_error)
 }
 
 /// 读取最近有效请求的用量；缺失时返回当前上下文估算。
@@ -69,7 +67,7 @@ pub async fn switch_session(
     engine
         .switch_session(&id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(crate::session::public_session_error)
 }
 
 /// 渐进式加载历史块：before_chunk=None 读最新块，否则读更早一块（供前端渐进式回溯会话历史）
@@ -81,7 +79,7 @@ pub fn load_session_history(
 ) -> Result<LoadHistoryResult, String> {
     engine
         .load_session_history(&id, before_chunk)
-        .map_err(|e| e.to_string())
+        .map_err(crate::session::public_session_error)
 }
 
 /// 可信桌面主窗口按页查看已保存的工具原文。
@@ -138,20 +136,4 @@ fn ensure_idle(engine: &Engine, action: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// 重建会话向量库：清空 + 重扫 history/current + 重新入库（设置页维护操作）
-/// 逐 session 处理时经 Channel<RebuildProgress> 上报进度。
-/// 同步 CPU/IO 密集，用 spawn_blocking 避免阻塞主线程。
-#[tauri::command]
-pub async fn rebuild_memory_index(
-    engine: State<'_, Arc<Engine>>,
-    on_event: Channel<RebuildProgress>,
-) -> Result<RebuildStats, String> {
-    let engine = engine.inner().clone();
-    engine.rebuild_memory_index(move |p| {
-        let _ = on_event.send(p);
-    })
-    .await
-    .map_err(|e| e.to_string())
 }

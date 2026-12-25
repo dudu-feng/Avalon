@@ -118,50 +118,6 @@ pub fn run() {
         llm.clone(),
         vector_store.clone(),
     ));
-    // 启动自动迁移统一走维护注册表，行为与原直接调用一致（幂等 + marker）。
-    // 失败只提示，不阻断启动。
-    for outcome in maintenance::run_auto_steps(
-        &store,
-        &file_session_store,
-        vector_store.as_ref(),
-        file_store.as_ref(),
-    ) {
-        match (outcome.step.id, outcome.result) {
-            ("session.toolchain_cleanup", Ok(apply)) if apply.changed > 0 => boot_log.push((
-                log::Level::Info,
-                format!("已清理旧会话中的 {} 条不完整/孤立工具链消息", apply.changed),
-            )),
-            ("session.toolchain_cleanup", Ok(_)) => {}
-            ("session.toolchain_cleanup", Err(e)) => {
-                boot_log.push((log::Level::Warn, format!("清理旧会话工具链失败: {e:#}")))
-            }
-            ("session.unified_main", Ok(apply)) if !apply.errors.is_empty() => boot_log.push((
-                log::Level::Warn,
-                format!(
-                    "统一会话迁移未完成（{}），下次启动重试",
-                    apply.errors.join("；")
-                ),
-            )),
-            ("session.unified_main", Ok(apply)) if apply.processed > 0 || apply.changed > 0 => {
-                boot_log.push((
-                    log::Level::Info,
-                    format!(
-                        "统一会话迁移完成：归档 {} 个旧会话，合并 {} 条消息",
-                        apply.processed, apply.changed
-                    ),
-                ))
-            }
-            ("session.unified_main", Ok(_)) => {}
-            ("session.unified_main", Err(e)) => {
-                boot_log.push((log::Level::Warn, format!("统一会话迁移失败: {e:#}")))
-            }
-            (id, Ok(apply)) => boot_log.push((
-                log::Level::Info,
-                format!("启动维护 {id} 完成：变更 {} 项", apply.changed),
-            )),
-            (id, Err(e)) => boot_log.push((log::Level::Warn, format!("启动维护 {id} 失败: {e:#}"))),
-        }
-    }
     let session_store: Arc<dyn session::SessionStore> = file_session_store.clone();
     // 灵魂注册表：统一管理灵魂/画像条目（registry.json），首次启动时从旧分节 .md 迁移
     let soul_registry: Arc<soul::SoulRegistry> = Arc::new(
@@ -274,13 +230,12 @@ pub fn run() {
         contact_store.clone(),
     ));
 
-    // 数据运维控制台：持有具体会话存储与向量库的维护视角，
+    // 数据维护：持有具体会话存储与向量库的维护视角，
     // 执行时经 engine 的全局队列获得独占许可。
     let maintenance_service = Arc::new(maintenance::MaintenanceService::new(
         store.clone(),
         file_session_store,
         vector_store,
-        file_store.clone(),
         engine.clone(),
     ));
 
@@ -288,7 +243,6 @@ pub fn run() {
     let scheduler_engine = engine.clone();
     let scheduler_store = task_store.clone();
     let engine_handle = engine.clone();
-    let maintenance_startup = maintenance_service.clone();
 
     // 渠道对接层：与 scheduler 一样，拿 engine 句柄在后台驱动 ReAct
     // 定时任务通知复用同一组渠道句柄与通讯录（ChannelManager::new 会 move 原句柄）
@@ -389,8 +343,6 @@ pub fn run() {
             commands::session::read_tool_result_page,
             commands::session::delete_session,
             commands::session::rename_session,
-            commands::session::rebuild_memory_index,
-            commands::maintenance::maintenance_overview,
             commands::maintenance::maintenance_plan,
             commands::maintenance::run_maintenance,
             commands::maintenance::maintenance_history,
@@ -706,38 +658,6 @@ pub fn run() {
             // 托盘：关窗口后靠它承载进程的可见性与控制入口。
             // 放在渠道自启之后，这样首次 refresh 就能读到真实状态
             tray::setup(app.handle())?;
-
-            // 启动体检提醒：延后 8 秒在后台扫描，每天最多一次，不阻塞启动
-            {
-                use tauri_plugin_notification::NotificationExt;
-                let maintenance = maintenance_startup.clone();
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                    let result =
-                        tokio::task::spawn_blocking(move || maintenance.startup_reminder()).await;
-                    match result {
-                        Ok(Ok(Some(count))) => {
-                            if let Err(e) = app_handle
-                                .notification()
-                                .builder()
-                                .title("数据运维控制台")
-                                .body(format!("启动体检发现 {count} 项待处理，可在设置中查看"))
-                                .show()
-                            {
-                                log::warn!(target: "maintenance", "发送启动提醒失败: {e}");
-                            }
-                        }
-                        Ok(Ok(None)) => {}
-                        Ok(Err(e)) => {
-                            log::warn!(target: "maintenance", "启动体检失败: {e:#}")
-                        }
-                        Err(e) => {
-                            log::warn!(target: "maintenance", "启动体检线程失败: {e}")
-                        }
-                    }
-                });
-            }
 
             log::info!(target: "app", "Avalon {} 启动完成", env!("CARGO_PKG_VERSION"));
             Ok(())

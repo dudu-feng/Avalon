@@ -158,6 +158,7 @@ export interface AppConfig {
   runtime_status?: {
     config_path?: string;
     recovery_required: boolean;
+    isolated_boot?: boolean;
     restart_required: boolean;
     message: string;
     inbound_confirmation_required: boolean;

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::diary::DiaryRegistry;
+use crate::engine::Engine;
 use crate::maintenance::soul_diary::{
     BackupSummary, MigrationPreview, MigrationResult, SoulDiaryMigration,
 };
-use crate::maintenance::MaintenanceService;
 use crate::prompt::PromptAssembler;
 use crate::soul::SoulRegistry;
 
@@ -34,7 +34,7 @@ pub async fn execute_soul_diary_migration(
     soul: State<'_, Arc<SoulRegistry>>,
     diary: State<'_, Arc<DiaryRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
-    maintenance: State<'_, Arc<MaintenanceService>>,
+    engine: State<'_, Arc<Engine>>,
 ) -> Result<MigrationResult, String> {
     let (migration, soul, diary, prompt) = (
         migration.inner().clone(),
@@ -42,9 +42,9 @@ pub async fn execute_soul_diary_migration(
         diary.inner().clone(),
         prompt.inner().clone(),
     );
-    maintenance
+    engine
         .inner()
-        .run_exclusive(move || {
+        .run_maintenance(move || {
             migration.execute(
                 (&soul, &diary),
                 &snapshot,
@@ -75,7 +75,7 @@ pub async fn recover_soul_diary_migration(
     soul: State<'_, Arc<SoulRegistry>>,
     diary: State<'_, Arc<DiaryRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
-    maintenance: State<'_, Arc<MaintenanceService>>,
+    engine: State<'_, Arc<Engine>>,
 ) -> Result<MigrationResult, String> {
     let (migration, soul, diary, prompt) = (
         migration.inner().clone(),
@@ -83,9 +83,9 @@ pub async fn recover_soul_diary_migration(
         diary.inner().clone(),
         prompt.inner().clone(),
     );
-    maintenance
+    engine
         .inner()
-        .run_exclusive(move || {
+        .run_maintenance(move || {
             migration.resume((&soul, &diary), &backup_id, false, || prompt.refresh())
         })
         .await
@@ -99,7 +99,7 @@ pub async fn restore_soul_diary_migration(
     soul: State<'_, Arc<SoulRegistry>>,
     diary: State<'_, Arc<DiaryRegistry>>,
     prompt: State<'_, Arc<PromptAssembler>>,
-    maintenance: State<'_, Arc<MaintenanceService>>,
+    engine: State<'_, Arc<Engine>>,
 ) -> Result<MigrationResult, String> {
     let (migration, soul, diary, prompt) = (
         migration.inner().clone(),
@@ -107,9 +107,9 @@ pub async fn restore_soul_diary_migration(
         diary.inner().clone(),
         prompt.inner().clone(),
     );
-    maintenance
+    engine
         .inner()
-        .run_exclusive(move || {
+        .run_maintenance(move || {
             migration.resume((&soul, &diary), &backup_id, true, || prompt.refresh())
         })
         .await

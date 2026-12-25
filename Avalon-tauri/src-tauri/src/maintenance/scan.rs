@@ -16,6 +16,7 @@ pub const DEFAULT_CHUNK_SCAN_CAP: usize = 2000;
 ///
 /// 与 `migrate_legacy_llm` 的触发条件一致：只检查原始 TOML 文本，
 /// 避免受内存中已完成迁移的配置影响。
+#[cfg(test)]
 pub fn config_legacy(content: &str) -> bool {
     let Ok(value) = content.parse::<toml::Value>() else {
         return false;
@@ -38,11 +39,9 @@ pub fn config_legacy(content: &str) -> bool {
     })
 }
 
-/// 扫描会话目录（只读）。`ctx` 版本用 OnceCell 复用同一次 overview 的结果。
+/// 向量重建的预检与实际重建使用相同的完整扫描范围。
 pub fn scan_sessions(ctx: &MaintenanceCtx<'_>) -> SessionScan {
-    ctx.session_scan
-        .get_or_init(|| scan_sessions_at(&ctx.config.get().session_path(), DEFAULT_CHUNK_SCAN_CAP))
-        .clone()
+    scan_sessions_at(&ctx.config.get().session_path(), usize::MAX)
 }
 
 /// 扫描任意会话根目录，供测试与运维命令复用。

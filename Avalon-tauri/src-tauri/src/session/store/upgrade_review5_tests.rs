@@ -31,19 +31,11 @@ fn tool() -> Message {
         &MessageOrigin::desktop_owner(),
     )
 }
-fn automatic(s: &FileSessionStore) -> Vec<crate::maintenance::runner::AutoStepOutcome> {
-    crate::maintenance::run_auto_steps(
-        &s.config,
-        s,
-        s.vector.as_ref(),
-        &crate::file::FileStore::new(s.config.get().paths.file_root),
-    )
-}
-fn failed(outcome: &crate::maintenance::runner::AutoStepOutcome) -> bool {
-    outcome
-        .result
-        .as_ref()
-        .map_or(true, |r| !r.errors.is_empty())
+// 显式调用旧版迁移函数，验证原件保护。应用启动不再调度这些操作。
+fn legacy_migrations(s: &FileSessionStore) -> [bool; 2] {
+    let cleanup_failed = s.cleanup_legacy_tool_chains().is_err();
+    let migration_failed = !s.migrate_to_main_session().is_ok_and(|report| report.failures == 0);
+    [cleanup_failed, migration_failed]
 }
 
 #[cfg(windows)]
@@ -56,7 +48,7 @@ async fn retry_stale_current_preserves_new_archive() {
     let path = legacy(s);
     write(&path, json!(a));
     let lock = hold(&path);
-    assert!(failed(&automatic(s)[1]));
+    assert!(legacy_migrations(s)[1]);
     drop(lock);
     s.init_session().unwrap();
     s.switch_session(A).await.unwrap();
@@ -66,7 +58,7 @@ async fn retry_stale_current_preserves_new_archive() {
     let before = fs::read(&index).unwrap();
     for _ in 0..2 {
         let reopened = f.reopen();
-        assert!(failed(&automatic(&reopened)[1]), "冲突必须报告");
+        assert!(legacy_migrations(&reopened)[1], "冲突必须报告");
         reopened.init_session().unwrap();
         assert_eq!(fs::read(&index).unwrap(), before);
         assert!(path.is_file());
@@ -84,7 +76,7 @@ fn same_app_retry_control() {
     s.update_current_session(&[message("exact")]).unwrap();
     let d = s.read_current().unwrap();
     write(&s.session_path().join("current/app.json"), json!(d));
-    assert!(!failed(&automatic(s)[1]));
+    assert!(!legacy_migrations(s)[1]);
     let r = f.reopen();
     r.init_session().unwrap();
     assert_eq!(r.read_session_raw_messages(&d.id).unwrap().len(), 1);
@@ -109,9 +101,9 @@ fn wrong_directory_cleanup_keeps_both_originals() {
     write(&path, json!(a));
     let before = fs::read(&index).unwrap();
     let misplaced = fs::read(&path).unwrap();
-    let outcomes = automatic(s);
-    assert!(failed(&outcomes[0]));
-    assert!(failed(&outcomes[1]));
+    let outcomes = legacy_migrations(s);
+    assert!(outcomes[0]);
+    assert!(outcomes[1]);
     assert_eq!(fs::read(&index).unwrap(), before);
     assert_eq!(fs::read(path).unwrap(), misplaced);
     assert!(!s.session_path().join(TOOLCHAIN_CLEANUP_MARKER).exists());
@@ -123,7 +115,7 @@ fn bad_raw_is_visible_and_retryable() {
     archive(s, A, "x");
     let path = s.history_dir().join(A).join("raw/1.json");
     fs::write(&path, "{").unwrap();
-    assert!(failed(&automatic(s)[0]));
+    assert!(legacy_migrations(s)[0]);
     assert_eq!(fs::read(&path).unwrap(), b"{");
     assert!(!s.session_path().join(TOOLCHAIN_CLEANUP_MARKER).exists());
     write(&path, json!([tool()]));

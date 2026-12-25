@@ -1,6 +1,6 @@
 // 存储标签页：向量库后端与数据目录。
 //
-// 索引重建已迁入“数据运维控制台”，与新加的会话块回填等维护操作放在一起。
+// 索引重建已迁入“数据维护”，与新加的会话块回填等维护操作放在一起。
 
 import { Card, Dropdown } from '../../../components/ui';
 import { PathInput } from '../../../components/features/settings';
@@ -47,6 +47,9 @@ export function StoragePanel({ config, update }: Props) {
             onChange={(v) => update('paths', { ...config.paths, file_root: v })}
           />
         </div>
+        {config.runtime_status?.restart_required && !config.runtime_status.isolated_boot && (
+          <p role="status">路径修改将在重启后生效。当前仍使用启动时的目录。</p>
+        )}
         <p className={styles.hint}>
           改动需重启应用才生效 —— 会话记忆、向量库、日志的位置在启动时确定。
           默认工作区是 data_root/workspace；重启后使用新位置，应用不会自动搬移旧资料。相对路径以配置文件所在目录为基准。

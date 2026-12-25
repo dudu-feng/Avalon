@@ -28,8 +28,8 @@ pub fn check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
         return CheckResult::new(
             ItemState::Unknown,
             format!(
-                "{detail}；{} 个会话文件无法读取，请先修复后再重建",
-                scan.errors.len()
+                "会话记忆来源不完整，原向量库已保留。请先检查会话结构。{}",
+                scan.errors.join("；")
             ),
         )
         .with_counts(scan.session_files, scan.total_chunks, scan.bytes);

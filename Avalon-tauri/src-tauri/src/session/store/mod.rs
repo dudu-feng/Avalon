@@ -321,7 +321,7 @@ impl SessionStore for FileSessionStore {
         if current.id == id && current.status == SessionStatus::Active { return Ok(current); }
         let src = self.history_dir().join(id).join("index.json");
         let mut target = self.read_session_file(&src)?;
-        anyhow::ensure!(target.id == id, "会话索引 ID 与目录不符");
+        anyhow::ensure!(target.id == id, crate::session::SessionStructureError("会话索引 ID 与目录不符".into()));
         anyhow::ensure!(target.status == SessionStatus::Archived, "此会话待恢复，暂时无法切换，原始记录已保留");
         // 仅对可信归档预检可写性，不能把旧活动占位转换成可删除归档。
         self.write_session_index(&target)?;

@@ -68,9 +68,15 @@ impl FileSessionStore {
         let mut nums = self.raw_chunk_nums(id)?;
         nums.retain(|&n| n <= round as u64);
         for (index, &n) in nums.iter().enumerate() {
-            anyhow::ensure!(n == index as u64 + 1, "原始历史缺失块 {}", index + 1);
+            anyhow::ensure!(
+                n == index as u64 + 1,
+                crate::session::SessionStructureError(format!("原始历史缺失块 {}", index + 1))
+            );
         }
-        anyhow::ensure!(nums.len() == round, "原始历史缺失块 {}", nums.len() + 1);
+        anyhow::ensure!(
+            nums.len() == round,
+            crate::session::SessionStructureError(format!("原始历史缺失块 {}", nums.len() + 1))
+        );
         Ok(nums)
     }
 
@@ -98,11 +104,13 @@ impl FileSessionStore {
             .join("raw")
             .join(format!("{n}.json"));
         let content = Self::read_bounded_record(root, &path, budget)?;
-        let raw: RawChunkContent = serde_json::from_str(&content).context("解析原始历史块失败")?;
+        let raw: RawChunkContent = serde_json::from_str(&content).context(
+            crate::session::SessionStructureError("解析原始历史块失败".into()),
+        )?;
         if let RawChunkContent::Envelope(file) = &raw {
             anyhow::ensure!(
                 file.kind == "messages" && file.session_id == id && file.chunk == n.to_string(),
-                "原始历史块归属不符"
+                crate::session::SessionStructureError("原始历史块归属不符".into())
             );
         }
         Ok(raw.into_messages())

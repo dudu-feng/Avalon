@@ -136,7 +136,11 @@ impl FileSessionStore {
                     .file_stem()
                     .and_then(|n| n.to_str())
                     .context("原始块名非法")?;
-                if stem.starts_with("merged_") && value["type"] == "stage_memory" {
+                if stem.starts_with("merged_")
+                    && matches!(value["type"].as_str(), Some("stage_memory" | "merged_summary"))
+                    && value["merged_from_chunks"].as_array().is_some_and(|ids| !ids.is_empty() && ids.iter().all(serde_json::Value::is_string))
+                    && value.get("messages").is_none()
+                {
                     continue;
                 }
                 if !value.is_array() {

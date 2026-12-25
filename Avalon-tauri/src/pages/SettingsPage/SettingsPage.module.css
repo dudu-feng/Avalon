@@ -64,6 +64,11 @@
   color: var(--secondary-foreground);
 }
 
+.maintenanceActions {
+  margin-top: 14px;
+}
+
+.maintenanceActions,
 .maintain {
   display: flex;
   align-items: center;
@@ -71,159 +76,60 @@
   flex-wrap: wrap;
 }
 
-.rebuildProgress {
-  display: grid;
-  gap: 6px;
-  flex-basis: 100%;
-}
-
-.rebuildResult {
+.maintenanceFeedback,
+.maintenanceHistory {
+  margin-top: 16px;
   font-size: 13px;
+  line-height: 1.65;
   color: var(--secondary-foreground);
+  overflow-wrap: anywhere;
 }
 
-/* —— 数据运维控制台 —— */
-
-.maintenanceStack {
-  display: grid;
-  gap: 16px;
-}
-
-.maintenanceMeta {
-  font-size: 12px;
-  color: var(--secondary-foreground);
-  white-space: nowrap;
-}
-
-.maintenancePaths {
-  display: grid;
-  gap: 4px;
-  margin-top: 12px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--secondary-foreground);
-  word-break: break-all;
-}
-
-.maintenanceHint {
-  margin: 12px 0 0;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--secondary-foreground);
-}
-
-.maintenanceError {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--destructive);
-  border-radius: 8px;
-  color: var(--destructive);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.maintenanceProgress {
+.maintenanceFeedback {
   display: grid;
   gap: 8px;
 }
 
-.maintenanceResultHeader {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 8px;
+.maintenanceHistory {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
 }
 
-.maintenanceErrors {
-  margin: 4px 0 0;
-  padding-left: 18px;
-  display: grid;
-  gap: 4px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--destructive);
+.maintenanceHistory summary {
+  cursor: pointer;
+  color: var(--foreground);
+  font-weight: 600;
 }
 
-.itemList {
-  display: grid;
-  margin-top: 4px;
+.maintenanceHistory summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+
+.maintenanceHistory h3 {
+  margin: 20px 0 6px;
 }
 
 .itemRow {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 12px 0;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.itemRow + .itemRow {
   border-top: 1px solid var(--border);
 }
 
-.itemRow:first-child {
-  border-top: none;
-}
-
-.itemMain {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.itemTitle {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font: 600 13px/1.4 var(--font-sans);
-  color: var(--foreground);
-}
-
-.itemDetail {
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--secondary-foreground);
-  word-break: break-word;
-}
-
-.itemBlocked {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--secondary-foreground);
-  opacity: 0.8;
-}
-
-.itemActions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.itemRow time,
+.itemRow button {
   flex-shrink: 0;
-  padding-top: 2px;
-}
-
-.advancedBox {
-  padding: 14px 16px;
-  border: 1px dashed var(--border);
-  border-radius: 10px;
-  background: var(--muted);
-}
-
-.advancedSummary {
-  cursor: pointer;
-  font: 600 13px/1.4 var(--font-sans);
-  color: var(--foreground);
-  user-select: none;
-}
-
-.advancedBox .maintenanceHint {
-  margin-top: 8px;
 }
 
 @media (max-width: 640px) {
-  .itemRow {
+  .itemRow, .toolbar {
+    align-items: flex-start;
     flex-direction: column;
     gap: 8px;
   }

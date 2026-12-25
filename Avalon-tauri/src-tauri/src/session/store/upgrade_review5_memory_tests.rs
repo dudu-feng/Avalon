@@ -1,15 +1,7 @@
 use super::*;
 use crate::maintenance::types::ItemState;
-const COMPACT: &str = "session.chunks_v2_compact";
 fn status(svc: &MaintenanceService, id: &str) -> ItemState {
-    svc.overview()
-        .unwrap()
-        .domains
-        .into_iter()
-        .flat_map(|d| d.items)
-        .find(|i| i.id == id)
-        .unwrap()
-        .state
+    svc.plan(&[id.into()], None).unwrap().state
 }
 #[tokio::test]
 async fn next_append_keeps_preserved_stage_and_unknown_fields() {
@@ -24,7 +16,7 @@ async fn next_append_keeps_preserved_stage_and_unknown_fields() {
 }
 #[tokio::test]
 async fn missing_round_is_preserved_by_both_maintenance_modes() {
-    for action in [BACK, COMPACT] {
+    for step in [crate::maintenance::registry::resolve(&[BACK.into()]).unwrap(), &LEGACY_COMPACT] {
         let (f, s, svc) = setup();
         old(&s);
         let id = s.read_current().unwrap().id;
@@ -35,7 +27,7 @@ async fn missing_round_is_preserved_by_both_maintenance_modes() {
         write(&s.current_file(), value);
         assert_eq!(s.read_session_raw_messages(&id).unwrap().len(), 1);
         assert_eq!(
-            svc.run(req(action), |_| {}).await.unwrap().status,
+            svc.run_step(step, |_| {}).await.unwrap().status,
             RunStatus::Ok
         );
         let r = f.reopen();

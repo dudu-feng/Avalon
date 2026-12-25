@@ -1,0 +1,73 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createHookHarness, deferred, flushHooks } from '../../../test/hookHarness';
+import { STRUCTURE, VECTOR, type MaintenanceBackup, type MaintenancePlan } from '../../../types/maintenance';
+import type { ConfirmState } from '../types';
+
+const hooks = vi.hoisted(() => ({ current: null as unknown as ReturnType<typeof createHookHarness> }));
+vi.mock('react', () => ({
+  useState: (...args: unknown[]) => (hooks.current.react.useState as Function)(...args),
+  useRef: (...args: unknown[]) => (hooks.current.react.useRef as Function)(...args),
+  useCallback: (...args: unknown[]) => (hooks.current.react.useCallback as Function)(...args),
+}));
+vi.mock('../../../lib/maintenanceApi', () => ({
+  getMaintenanceHistory: vi.fn(), getMaintenanceBackups: vi.fn(), planMaintenance: vi.fn(),
+  runMaintenance: vi.fn(), cancelMaintenance: vi.fn(), restoreMaintenanceBackup: vi.fn(),
+}));
+vi.mock('../../../components/features/chat/useChatStore', () => ({ getChatStore: () => ({}) }));
+vi.mock('../../../components/features/chat/store/lifecycle', () => ({
+  restoreWithSessionRefresh: vi.fn((_store, operation) => operation()),
+}));
+import * as api from '../../../lib/maintenanceApi';
+import { restoreWithSessionRefresh } from '../../../components/features/chat/store/lifecycle';
+import { useMaintenance } from './useMaintenance';
+
+const confirm = vi.fn<(state: ConfirmState) => void>();
+const render = () => hooks.current.render(() => useMaintenance(confirm));
+beforeEach(() => {
+  vi.clearAllMocks();
+  hooks.current = createHookHarness();
+  vi.mocked(api.planMaintenance).mockResolvedValue({ can_run: true, will_backup: true, items: 2, notes: [] } as unknown as MaintenancePlan);
+  vi.mocked(api.runMaintenance).mockResolvedValue({ status: 'ok', steps: [{ changed: 2, errors: [] }] } as never);
+  vi.mocked(api.getMaintenanceHistory).mockResolvedValue([]);
+});
+afterEach(() => hooks.current.dispose());
+
+it('进入设置不检查也不读取备份，手动检查不弹窗、不执行', async () => {
+  render(); await flushHooks();
+  expect(api.planMaintenance).not.toHaveBeenCalled();
+  await render().prepare(STRUCTURE, true);
+  expect(api.planMaintenance).toHaveBeenCalledExactlyOnceWith(STRUCTURE);
+  expect(render().check?.items).toBe(2);
+  expect(api.getMaintenanceHistory).not.toHaveBeenCalled();
+  expect(api.getMaintenanceBackups).not.toHaveBeenCalled();
+  expect(api.runMaintenance).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it.each([STRUCTURE, VECTOR] as const)('确认后只执行一次所选操作 %s', async action => {
+  await render().prepare(action);
+  expect(api.runMaintenance).not.toHaveBeenCalled();
+  confirm.mock.calls[0][0].action(); await flushHooks();
+  expect(api.runMaintenance).toHaveBeenCalledExactlyOnceWith(action, expect.any(Function));
+  expect(restoreWithSessionRefresh).toHaveBeenCalledTimes(action === STRUCTURE ? 1 : 0);
+  expect(api.getMaintenanceBackups).not.toHaveBeenCalled();
+  expect(render().busy).toBeNull();
+});
+
+it('结构无变化或向量来源缺失时不进入执行确认', async () => {
+  vi.mocked(api.planMaintenance).mockResolvedValue({ can_run: false, will_backup: false, items: 0, notes: ['缺少来源'] } as never);
+  await render().prepare(STRUCTURE);
+  await render().prepare(VECTOR);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(render().result?.errors).toEqual(['缺少来源']);
+});
+
+it('展开记录才读取，收起后丢弃旧请求', async () => {
+  const pending = deferred<MaintenanceBackup[]>();
+  vi.mocked(api.getMaintenanceBackups).mockReturnValueOnce(pending.promise);
+  const loading = render().loadHistory(true);
+  await render().loadHistory(false);
+  pending.resolve([{ run_id: 'old' } as MaintenanceBackup]); await loading;
+  expect(api.getMaintenanceHistory).toHaveBeenCalledTimes(1);
+  expect(render().backups).toEqual([]);
+});

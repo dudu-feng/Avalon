@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 
 use super::{FileSessionStore, ACTIVE_SESSION_KEY};
-use crate::session::{artifact, now_id_ts, SessionData, SessionStatus};
+use crate::session::{artifact, now_id_ts, SessionData, SessionStatus, SessionStructureError};
 
 /// 同一目标的每次写入使用自己的临时文件。
 pub(super) fn temp_path(path: &Path) -> PathBuf {
@@ -218,13 +218,15 @@ impl FileSessionStore {
     pub(super) fn read_session_file(&self, path: &Path) -> Result<SessionData> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("读取会话文件失败: {}", path.display()))?;
-        let value: serde_json::Value = serde_json::from_str(&content)
-            .with_context(|| format!("解析会话文件失败: {}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&content).with_context(|| {
+            SessionStructureError(format!("解析会话文件失败: {}", path.display()))
+        })?;
         self.parse_session_value(&value)
     }
 
     pub(super) fn parse_session_value(&self, value: &serde_json::Value) -> Result<SessionData> {
-        let mut data: SessionData = serde_json::from_value(value.clone())?;
+        let mut data: SessionData = serde_json::from_value(value.clone())
+            .context(SessionStructureError("会话字段格式无效".into()))?;
         if !data.id.is_empty() {
             ensure_safe_session_id(&data.id)?;
         }
@@ -232,7 +234,10 @@ impl FileSessionStore {
         if value.get("compress_round").is_none() && !data.id.is_empty() {
             let nums = self.raw_chunk_nums(&data.id)?;
             for (index, &n) in nums.iter().enumerate() {
-                anyhow::ensure!(n == index as u64 + 1, "旧会话原始历史缺失块 {}", index + 1);
+                anyhow::ensure!(
+                    n == index as u64 + 1,
+                    SessionStructureError(format!("旧会话原始历史缺失块 {}", index + 1))
+                );
                 self.read_raw_chunk(&data.id, n)?;
             }
             data.compress_round = nums.len();

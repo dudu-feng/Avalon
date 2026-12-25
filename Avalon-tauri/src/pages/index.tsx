@@ -26,7 +26,7 @@ const SettingsPage = lazy(() =>
 const AboutPage = lazy(() => import('./AboutPage').then((m) => ({ default: m.AboutPage })));
 
 export interface PageConfig extends MenuItemData {
-  component: ComponentType;
+  component: ComponentType<{ initialTab?: string; openSettings?: (tab: string) => void }>;
 }
 
 export const pages: PageConfig[] = [

@@ -158,9 +158,30 @@ pub trait SessionStore: Send + Sync {
     fn set_current_title(&self, title: &str) -> Result<()>;
 }
 
+/// 由会话读取点标识格式错误，调用方无需额外扫描会话或分析底层错误文本。
+#[derive(Debug)]
+pub(crate) struct SessionStructureError(pub String);
+
+impl std::fmt::Display for SessionStructureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(crate) fn public_session_error(error: anyhow::Error) -> String {
+    if error.is::<SessionStructureError>() {
+        "会话结构异常，请在设置 → 数据维护中检查会话结构。".into()
+    } else {
+        error.to_string()
+    }
+}
+
 /// 压缩公开边界只返回固定说明；完整原因保留在内部诊断。
 pub fn public_compress_error(error: &anyhow::Error) -> String {
     log::warn!(target: "session", "上下文压缩失败: {error:#}");
+    if error.is::<SessionStructureError>() {
+        return "会话结构异常，请在设置 → 数据维护中检查会话结构。".into();
+    }
     "上下文压缩失败，原始记录已保留，请稍后重试。".into()
 }
 

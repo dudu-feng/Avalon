@@ -1,52 +1,20 @@
-// 数据运维控制台的共享类型。
+// 数据维护的共享类型。
 //
 // 这些类型直接作为 Tauri 命令的返回值序列化给前端；字段保持 snake_case，
 // 与项目现有配置类型一致。内部扫描结果（CheckResult / SessionScan）不落盘。
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use super::backup::BackupWriter;
 use crate::config::ConfigStore;
-use crate::file::FileStore;
 use crate::session::FileSessionStore;
 use crate::vector::VectorStore;
 
-/// 数据域：设置页按域分组展示。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Domain {
-    Config,
-    Session,
-    Vector,
-    Files,
-    Dream,
-}
-
-impl Domain {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Config => "配置",
-            Self::Session => "会话",
-            Self::Vector => "向量索引",
-            Self::Files => "文件",
-            Self::Dream => "梦境",
-        }
-    }
-
-    /// 展示顺序
-    pub const ALL: [Domain; 5] = [
-        Domain::Config,
-        Domain::Session,
-        Domain::Vector,
-        Domain::Files,
-        Domain::Dream,
-    ];
-}
-
-/// 单项状态。域状态取组内最严重的一项。
+/// 单项状态。仅在手动请求时返回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemState {
@@ -75,15 +43,6 @@ impl ItemState {
             self
         }
     }
-}
-
-/// 操作风险级别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Risk {
-    Safe,
-    Rewrite,
-    Destructive,
 }
 
 /// 一次运行的总体结果。
@@ -155,18 +114,15 @@ pub struct SessionScan {
     pub errors: Vec<String>,
 }
 
-/// 扫描上下文。`session_scan` 用 OnceCell 保证一次 overview 只扫一遍会话文件。
+/// 单项维护所需的依赖。
 pub struct MaintenanceCtx<'a> {
     pub config: &'a ConfigStore,
     pub sessions: &'a FileSessionStore,
     pub vector: &'a dyn VectorStore,
-    /// 文件域的维护操作（旧目录复制、缓存清理）直接复用 FileStore
-    pub files: &'a FileStore,
     /// 本次运行启用了备份时，步骤通过它把待改写文件写入备份目录
     pub backup: Option<&'a RefCell<BackupWriter>>,
     /// 运行期取消标志；步骤在批量循环中定期检查
     pub cancel: Option<&'a AtomicBool>,
-    pub session_scan: OnceCell<SessionScan>,
 }
 
 impl<'a> MaintenanceCtx<'a> {
@@ -174,16 +130,13 @@ impl<'a> MaintenanceCtx<'a> {
         config: &'a ConfigStore,
         sessions: &'a FileSessionStore,
         vector: &'a dyn VectorStore,
-        files: &'a FileStore,
     ) -> Self {
         Self {
             config,
             sessions,
             vector,
-            files,
             backup: None,
             cancel: None,
-            session_scan: OnceCell::new(),
         }
     }
 
@@ -200,7 +153,8 @@ impl<'a> MaintenanceCtx<'a> {
 
 /// 进度回调包装：把各步骤的局部进度补全为统一事件。
 pub struct ProgressSink<'a> {
-    pub run_id: &'a str,
+    initial_id: &'a str,
+    pub backup_id: OnceLock<String>,
     pub action_id: &'a str,
     on_progress: &'a (dyn Fn(MaintenanceProgress) + Send + Sync),
 }
@@ -212,10 +166,15 @@ impl<'a> ProgressSink<'a> {
         on_progress: &'a (dyn Fn(MaintenanceProgress) + Send + Sync),
     ) -> Self {
         Self {
-            run_id,
+            initial_id: run_id,
+            backup_id: OnceLock::new(),
             action_id,
             on_progress,
         }
+    }
+
+    pub fn run_id(&self) -> &str {
+        self.backup_id.get().map_or(self.initial_id, String::as_str)
     }
 
     pub fn emit(
@@ -226,7 +185,7 @@ impl<'a> ProgressSink<'a> {
         current: impl Into<String>,
     ) {
         (self.on_progress)(MaintenanceProgress {
-            run_id: self.run_id.to_string(),
+            run_id: self.run_id().to_string(),
             action_id: self.action_id.to_string(),
             phase,
             processed,
@@ -240,55 +199,10 @@ impl<'a> ProgressSink<'a> {
 // ============ 前端返回类型 ============
 
 #[derive(Debug, Clone, Serialize)]
-pub struct MaintenanceOverview {
-    pub app_version: String,
-    pub data_root: String,
-    pub config_path: String,
-    pub scanned_at: String,
-    pub domains: Vec<DomainStatus>,
-    pub recommended: Vec<BundleStatus>,
-    pub recent_runs: Vec<RunRecord>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DomainStatus {
-    pub domain: Domain,
-    pub label: String,
-    pub state: ItemState,
-    pub summary: String,
-    pub items: Vec<ItemStatus>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ItemStatus {
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    pub state: ItemState,
-    pub detail: String,
-    pub risk: Risk,
-    pub action_label: Option<String>,
-    pub available: bool,
-    pub blocked_reason: Option<String>,
-    pub auto_at_startup: bool,
-    /// 高级/破坏性入口：前端折叠展示，不进入推荐组合
-    pub advanced: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BundleStatus {
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    pub state: ItemState,
-    pub detail: String,
-    pub action_ids: Vec<String>,
-    pub available: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
 pub struct MaintenancePlan {
+    pub can_run: bool,
     pub action_ids: Vec<String>,
+    pub state: ItemState,
     pub files: usize,
     pub items: usize,
     pub bytes: u64,

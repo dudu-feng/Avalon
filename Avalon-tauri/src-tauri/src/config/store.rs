@@ -178,12 +178,8 @@ impl ConfigStore {
         state.persisted = next;
         let mut effective = effective(state);
         loader::apply_env_overrides(&mut effective);
-        let mut warnings = loader::validate(&effective);
-        let status = status(state);
-        if !status.message.is_empty() {
-            warnings.push(status.message);
-        }
-        Ok(warnings)
+        // 路径和渠道状态由设置中的对应区域单独展示。
+        Ok(loader::validate(&effective))
     }
 
     pub fn set_active_model(&self, name: &str) -> Result<Vec<String>> {
@@ -199,6 +195,10 @@ impl ConfigStore {
     /// 显式读回修复后的原件；本次恢复启动仍需重启以统一依赖路径。
     pub fn reload(&self) -> Result<()> {
         let mut state = self.inner.lock().unwrap();
+        // 仅恢复已被保护的主配置。旧客户端的普通重读不能隔离正在使用的运行实例。
+        if state.recovery.is_none() {
+            return Ok(());
+        }
         let loaded = (|| -> Result<_> {
             let bytes =
                 fs::read(&state.persisted.config_path).context("重新读取配置失败，原件未改动")?;
@@ -340,6 +340,7 @@ fn status(state: &ConfigState) -> ConfigRuntimeStatus {
     ConfigRuntimeStatus {
         config_path: state.persisted.config_path.to_string_lossy().into_owned(),
         recovery_required: state.recovery.is_some(),
+        isolated_boot: state.isolated_boot,
         restart_required,
         message: messages.join("；"),
         inbound_confirmation_required,
