@@ -1,5 +1,5 @@
-//! 重建和只读体检共享可信摘要来源；不读取原始消息块。
-use super::files::ensure_safe_session_id;
+//! 重建和只读检查共享摘要来源。仅核验旧版滚动摘要时读取对应的原始消息。
+use super::{files::ensure_safe_session_id, FileSessionStore};
 use crate::session::{types::super_value_is_legacy, CompressedChunk, SessionData, SessionStatus};
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -21,6 +21,7 @@ pub(crate) struct SourceScan {
     pub bytes: u64,
     pub truncated: bool,
     pub errors: Vec<String>,
+    pub legacy_summaries: usize,
 }
 
 fn entries(path: &Path) -> Result<Vec<PathBuf>> {
@@ -65,6 +66,96 @@ fn add(chunks: &mut BTreeMap<String, CompressedChunk>, chunk: CompressedChunk) -
         chunks.insert(chunk.chunk.clone(), chunk);
     }
     Ok(())
+}
+
+/// 旧版曾用一条 merged_summary 替代最早的普通摘要，之后才开始逐块归档。
+/// 只接受完全缺失的连续前缀；新版 stage_memory、局部重叠和后续丢块不能替代普通摘要。
+/// 返回的是旧索引原有的一条文档，不写回会话，也不把当前阶段记忆向量化。
+pub(super) fn legacy_prefix<T>(
+    root: &Path,
+    data: &SessionData,
+    chunks: &BTreeMap<String, T>,
+) -> Result<Option<CompressedChunk>> {
+    let Some(stage) = &data.super_compressed else {
+        return Ok(None);
+    };
+    let refs = &stage.merged_from_chunks;
+    let missing: Vec<_> = refs
+        .iter()
+        .filter(|n| {
+            n.parse::<usize>()
+                .is_ok_and(|v| v > 0 && v.to_string() == **n)
+                && !chunks.contains_key(*n)
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let end = missing.len();
+    let verify = || -> Result<CompressedChunk> {
+        ensure!(
+            refs.len() <= data.compress_round
+                && stage.chunk == format!("merged_1_{}", refs.len())
+                && refs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, n)| *n == (i + 1).to_string())
+                && missing
+                    .iter()
+                    .enumerate()
+                    .all(|(i, n)| **n == (i + 1).to_string()),
+            "缺口不是旧版连续合并范围"
+        );
+        ensure!(
+            chunks.len() == data.compress_round - end
+                && chunks.keys().all(|n| n
+                    .parse::<usize>()
+                    .is_ok_and(|v| v > end && v <= data.compress_round && v.to_string() == *n)),
+            "普通摘要与已提交轮次不一致"
+        );
+        let name = format!("merged_1_{end}");
+        let path = Path::new("history")
+            .join(&data.id)
+            .join("raw")
+            .join(format!("{name}.json"));
+        let mut budget = super::recall::MAX_SCAN_BYTES;
+        let text = FileSessionStore::read_bounded_record(root, &path, &mut budget)
+            .context("没有可核验的旧版合并摘要")?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            value["type"] == "merged_summary"
+                && value.get("messages").is_none()
+                && value.get("kind").is_none()
+                && value.get("session_id").is_none_or(|id| id == &data.id)
+                && value.get("chunk").is_none_or(|n| n == &name)
+                && value["created_at"]
+                    .as_str()
+                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()),
+            "旧版合并摘要类型或归属不符"
+        );
+        let mut merged: CompressedChunk = serde_json::from_value(value)?;
+        ensure!(
+            merged.merged_from_chunks == refs[..end] && !merged.index_text().is_empty(),
+            "旧版合并摘要范围不符或内容为空"
+        );
+        for n in 1..=end {
+            let messages = FileSessionStore::read_owned_raw(root, &data.id, n as u64, &mut budget)?;
+            ensure!(!messages.is_empty(), "原始消息块 {n} 为空");
+        }
+        merged.chunk = name;
+        Ok(merged)
+    };
+    verify().map(Some).with_context(|| {
+        format!(
+            "会话 {} 缺少阶段来源普通块 {}，无法核实旧版合并摘要",
+            data.id,
+            missing
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    })
 }
 
 pub(crate) fn scan(root: &Path, cap: usize) -> SourceScan {
@@ -176,15 +267,13 @@ fn collect(root: &Path, cap: usize, scan: &mut SourceScan) -> Result<()> {
             }
         }
         if complete {
-            if let Some(stage) = &data.super_compressed {
-                for n in &stage.merged_from_chunks {
-                    if n.parse::<u64>().is_ok_and(|v| v > 0 && v.to_string() == *n)
-                        && !chunks.contains_key(n)
-                    {
-                        scan.errors
-                            .push(format!("会话 {} 缺少阶段来源普通块 {n}", data.id));
-                    }
+            match legacy_prefix(root, &data, &chunks) {
+                Ok(Some(merged)) => {
+                    scan.legacy_summaries += 1;
+                    chunks.insert(merged.chunk.clone(), merged);
                 }
+                Ok(None) => {}
+                Err(error) => scan.errors.push(format!("{error:#}")),
             }
         }
         for chunk in chunks.into_values() {

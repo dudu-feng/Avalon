@@ -42,8 +42,14 @@ fn chunks_check(ctx: &MaintenanceCtx<'_>, mode: ChunkMigrationMode) -> CheckResu
     if state == ItemState::Blocked {
         return CheckResult::new(state, notes.join("；")).with_counts(stats.files, 0, 0);
     }
+    if stats.legacy_summaries > 0 {
+        notes.push(format!(
+            "已核验 {} 条旧版合并摘要，重建向量库时每条计为一条记忆",
+            stats.legacy_summaries
+        ));
+    }
     let detail = format!(
-        "已检查 {} 个文件、{} 个记忆块，可无损转换 {} 项{}",
+        "已检查 {} 个文件、{} 个普通记忆块，可无损转换 {} 项{}",
         stats.files,
         stats.chunks,
         stats.changed,

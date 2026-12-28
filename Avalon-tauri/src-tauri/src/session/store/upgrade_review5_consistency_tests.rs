@@ -498,6 +498,189 @@ async fn missing_stage_sources_block_both_manual_actions() {
     assert_eq!(fs::read(s.current_file()).unwrap(), before);
 }
 
+// 旧版只保留 1～3 的滚动摘要，升级后 4～7 正常滚出，8～11 留在当前会话。
+fn rolling_history(s: &FileSessionStore) -> PathBuf {
+    let mut data = s.read_current().unwrap();
+    let history = s.history_dir().join(&data.id);
+    for n in 1..=11 {
+        write(
+            &history.join(format!("raw/{n}.json")),
+            json!([message("original")]),
+        );
+    }
+    let merged = history.join("raw/merged_1_3.json");
+    write(
+        &merged,
+        json!({
+            "type":"merged_summary", "created_at":"2026-12-11T17:45:41+08:00",
+            "merged_from_chunks":["1","2","3"], "summary":["legacy marker"], "keywords":["legacy"],
+            "facts":[], "decisions":[], "open_tasks":[], "tool_outcomes":[], "time_range":"2026-09-05"
+        }),
+    );
+    data.compress_round = 11;
+    data.super_compressed = serde_json::from_value(json!({
+        "schema_version":2, "chunk":"merged_1_7", "overview":["stage"],
+        "merged_from_chunks":["1","2","3","4","5","6","7"]
+    }))
+    .unwrap();
+    for n in 4..=7 {
+        write(
+            &history.join(format!("chunks/{n}.json")),
+            json!(chunk(n, "archived")),
+        );
+    }
+    data.compressed = (8..=11).map(|n| chunk(n, "recent")).collect();
+    data.compressed[0].schema_version = 1;
+    s.write_current(&data).unwrap();
+    merged
+}
+
+#[tokio::test]
+async fn verified_rolling_prefix_survives_backfill_restore_and_reindex() {
+    let (_f, s, svc) = setup();
+    let merged = rolling_history(&s);
+    let before = fs::read(&merged).unwrap();
+    let current = fs::read(s.current_file()).unwrap();
+    let plan = svc.plan(&[BACK.into()], None).unwrap();
+    assert!(plan.can_run && plan.will_backup, "{:?}", plan.notes);
+    assert!(plan.notes.join(" ").contains("旧版合并摘要"));
+    assert_eq!(fs::read(s.current_file()).unwrap(), current);
+    assert!(svc.backups().is_empty());
+    let report = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Ok);
+    assert_eq!(report.steps[0].skipped, 0);
+    let checked = svc.plan(&[BACK.into()], None).unwrap();
+    assert_eq!(checked.state, ItemState::Ok);
+    assert_eq!(checked.items, 0);
+    assert!(!checked.can_run && !checked.will_backup);
+    assert!(checked.notes.join(" ").contains("1 条旧版合并摘要"));
+    let plan = svc.plan(&[VECTOR.into()], None).unwrap();
+    assert!(plan.can_run);
+    assert_eq!(plan.items, 9);
+    assert_eq!(
+        svc.run(req(VECTOR), |_| {}).await.unwrap().status,
+        RunStatus::Ok
+    );
+    let id = s.read_current().unwrap().id;
+    let key = format!("{id}_chunk_merged_1_3");
+    assert_eq!(s.vector.len(), 9);
+    assert!(s
+        .vector
+        .get(&key)
+        .unwrap()
+        .unwrap()
+        .description
+        .contains("legacy marker"));
+    assert!(s
+        .vector
+        .get(&format!("{id}_chunk_merged_1_7"))
+        .unwrap()
+        .is_none());
+    assert!(s.vector.get(&format!("{id}_chunk_1")).unwrap().is_none());
+    assert!(svc.restore(&report.run_id).await.unwrap().errors.is_empty());
+    assert_eq!(fs::read(s.current_file()).unwrap(), current);
+    assert_eq!(fs::read(&merged).unwrap(), before);
+    assert!(!s.history_dir().join(&id).join("chunks/1.json").exists());
+}
+
+#[tokio::test]
+async fn rolling_prefix_restore_requires_evidence_and_full_archive_takes_precedence() {
+    let (_f, s, svc) = setup();
+    let merged = rolling_history(&s);
+    let report = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Ok);
+    let current = fs::read(s.current_file()).unwrap();
+    let before = fs::read(&merged).unwrap();
+    fs::remove_file(&merged).unwrap();
+    assert!(rejected(svc.restore(&report.run_id).await));
+    assert_eq!(fs::read(s.current_file()).unwrap(), current);
+    fs::write(&merged, before).unwrap();
+    let mut data = s.read_current().unwrap();
+    data.status = crate::session::SessionStatus::Archived;
+    s.write_session_index(&data).unwrap();
+    s.write_current(&SessionData::empty()).unwrap();
+    assert_eq!(svc.plan(&[VECTOR.into()], None).unwrap().items, 9);
+    for n in 1..=3 {
+        let path = s
+            .history_dir()
+            .join(&data.id)
+            .join(format!("chunks/{n}.json"));
+        write(&path, json!(chunk(n, "original")));
+    }
+    assert_eq!(
+        svc.run(req(VECTOR), |_| {}).await.unwrap().status,
+        RunStatus::Ok
+    );
+    assert_eq!(s.vector.len(), 11);
+    assert!(s
+        .vector
+        .get(&format!("{}_chunk_merged_1_3", data.id))
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn unverified_rolling_prefix_never_replaces_index_or_session() {
+    for damage in [
+        "new_stage",
+        "wrong_refs",
+        "foreign",
+        "empty",
+        "raw",
+        "owner",
+        "overlap",
+        "later_gap",
+        "round",
+    ] {
+        let (_f, s, svc) = setup();
+        let merged = rolling_history(&s);
+        let raw = merged.parent().unwrap();
+        let chunks = raw.parent().unwrap().join("chunks");
+        assert_eq!(
+            svc.run(req(VECTOR), |_| {}).await.unwrap().status,
+            RunStatus::Ok
+        );
+        let before = s.vector.index_revision();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&merged).unwrap()).unwrap();
+        match damage {
+            "new_stage" => value["type"] = json!("stage_memory"),
+            "wrong_refs" => value["merged_from_chunks"] = json!(["1", "3", "2"]),
+            "foreign" => value["session_id"] = json!("another"),
+            "empty" => value["summary"] = json!([]),
+            "raw" => fs::remove_file(raw.join("2.json")).unwrap(),
+            "owner" => write(
+                &raw.join("2.json"),
+                json!({"kind":"messages", "session_id":"another", "chunk":"2", "messages":[message("other")]}),
+            ),
+            "overlap" => write(&chunks.join("2.json"), json!(chunk(2, "partial"))),
+            "later_gap" => fs::remove_file(chunks.join("6.json")).unwrap(),
+            "round" => {
+                let mut d = s.read_current().unwrap();
+                d.compress_round = 2;
+                s.write_current(&d).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        write(&merged, value);
+        let current = fs::read(s.current_file()).unwrap();
+        for action in [BACK, VECTOR] {
+            assert!(
+                !svc.plan(&[action.into()], None).unwrap().can_run,
+                "{damage}"
+            );
+            assert_eq!(
+                svc.run(req(action), |_| {}).await.unwrap().status,
+                RunStatus::Failed,
+                "{damage}"
+            );
+        }
+        assert_eq!(fs::read(s.current_file()).unwrap(), current);
+        assert_eq!(s.vector.index_revision(), before);
+        assert!(svc.backups().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn manual_legacy_archive_is_independent_and_restorable() {
     let (f, s, svc) = setup();

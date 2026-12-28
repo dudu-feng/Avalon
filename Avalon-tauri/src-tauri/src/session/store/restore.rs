@@ -202,13 +202,17 @@ impl FileSessionStore {
             );
             add_chunk(&mut chunks, &chunk, data.compress_round)?;
         }
+        // 旧滚动摘要只覆盖经原始消息核实的前缀，不能放宽其它块的完整性要求。
+        let legacy = super::index_source::legacy_prefix(root, data, &chunks)?;
+        let covered = legacy.as_ref().map_or(0, |c| c.merged_from_chunks.len());
         ensure!(
-            chunks.len() == data.compress_round,
+            chunks.len() + covered == data.compress_round,
             "会话 {} 缺少已提交的普通摘要或滚出块，请找回原始 chunks 后重试",
             data.id
         );
         if let Some(stage) = &data.super_compressed {
-            for n in &stage.merged_from_chunks {
+            // legacy_prefix 已逐项核实前 covered 个引用从 1 开始且连续。
+            for n in stage.merged_from_chunks.iter().skip(covered) {
                 if n.parse::<usize>().is_ok() {
                     ensure!(chunks.contains_key(n), "恢复缺少阶段来源块 {n}");
                 }

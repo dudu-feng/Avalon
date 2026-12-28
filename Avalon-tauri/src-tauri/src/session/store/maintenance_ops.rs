@@ -49,6 +49,8 @@ pub struct ChunkMigrationStats {
     pub errors: Vec<String>,
     pub notes: Vec<String>,
     pub legacy_sessions: usize,
+    /// 已核验且可直接使用的旧版合并摘要，不计入跳过或改写数量。
+    pub legacy_summaries: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +99,7 @@ impl FileSessionStore {
         publish_backup: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ChunkMigrationStats> {
         let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-        let (files, notes) = match self.memory_files() {
+        let (files, mut stats) = match self.memory_files() {
             Ok(value) => value,
             Err(e) => {
                 return Ok(ChunkMigrationStats {
@@ -105,11 +107,6 @@ impl FileSessionStore {
                     ..Default::default()
                 })
             }
-        };
-        let mut stats = ChunkMigrationStats {
-            files: files.len(),
-            notes,
-            ..Default::default()
         };
         let mut targets: Vec<MemoryFile> = Vec::new();
 
@@ -174,7 +171,7 @@ impl FileSessionStore {
     }
 
     /// 维护目标独立于可向量化文本数量，仍共用可信来源冲突与扫描上限保护。
-    fn memory_files(&self) -> Result<(Vec<MemoryFile>, Vec<String>)> {
+    fn memory_files(&self) -> Result<(Vec<MemoryFile>, ChunkMigrationStats)> {
         use crate::session::SessionStatus;
         let root = self.session_path();
         let source =
@@ -271,11 +268,17 @@ impl FileSessionStore {
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok((out, notes))
+        let stats = ChunkMigrationStats {
+            files: out.len(),
+            notes,
+            legacy_summaries: source.legacy_summaries,
+            ..Default::default()
+        };
+        Ok((out, stats))
     }
 
     pub(crate) fn inspect_chunk_migration(&self, mode: ChunkMigrationMode) -> ChunkMigrationStats {
-        let (files, notes) = match self.memory_files() {
+        let (files, mut stats) = match self.memory_files() {
             Ok(v) => v,
             Err(e) => {
                 return ChunkMigrationStats {
@@ -283,11 +286,6 @@ impl FileSessionStore {
                     ..Default::default()
                 }
             }
-        };
-        let mut stats = ChunkMigrationStats {
-            files: files.len(),
-            notes,
-            ..Default::default()
         };
         for file in files {
             if file.kind == FileKind::Legacy {
