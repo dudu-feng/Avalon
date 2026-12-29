@@ -307,7 +307,6 @@ pub fn run() {
             commands::heart::get_heart_state,
             commands::config::get_config,
             commands::config::reload_config,
-            commands::config::confirm_inbound_storage,
             commands::config::save_config,
             commands::config::set_active_model,
             commands::config::validate_config,

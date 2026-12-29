@@ -166,13 +166,21 @@ struct RecallSession {
     id: String,
     status: SessionStatus,
     compress_round: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias="turns", deserialize_with="super::turns::deserialize_messages")]
     messages: Vec<RecallMessage>,
 }
 
 struct RecallMessage {
     has_identifiable_source: bool,
     message: Message,
+}
+
+// 仅用于已验证轮次的展开视图；旧 JSON 仍从原始字段核实来源。
+impl From<Message> for RecallMessage {
+    fn from(message: Message) -> Self {
+        let has_identifiable_source = matches!(&message, Message::Tool { origin: Some(o), .. } if o.trust != TrustLevel::Unknown);
+        Self { message, has_identifiable_source }
+    }
 }
 
 impl<'de> Deserialize<'de> for RecallMessage {

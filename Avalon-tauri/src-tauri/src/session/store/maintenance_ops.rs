@@ -1,50 +1,33 @@
-// 会话数据的维护期改写：压缩块 v2 无损回填与紧凑化。
-//
-// 仅由用户选择「数据维护」后执行。
-//   - Backfill：只补 schema_version/title/keywords，并对旧阶段记忆做结构转换，
-//     不调用 normalize，不裁剪任何既有摘要；
-//   - Compact：对仍为旧结构（schema_version < 2）的块执行完整 normalize，
-//     按 v2 字段上限压缩，属于破坏性操作。
-//
-// 写入策略：先完整检查出将要改写的文件并全部备份，备份失败直接中止；
-// 任一步骤不写半套数据。单个文件解析/写入失败会记录到 errors 并继续，
-// 由上层把本次执行标记为 Partial。
-
+//! 手动会话维护。只读检查与独占执行共用同一份转换逻辑；所有变更先备份再逐文件发布。
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use super::FileSessionStore;
-use crate::session::types::{super_value_is_legacy, CompressedChunk};
-#[cfg(test)]
-use crate::session::SessionData;
+use super::{turns, FileSessionStore};
+use crate::maintenance::backup::ensure_safe_path;
+use crate::session::{CompressedChunk, SessionStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkMigrationMode {
-    /// 无损回填：不裁剪既有内容
     Backfill,
-    /// 紧凑化：对旧结构执行完整 normalize
+    /// 仅用于原紧凑化路径的回归测试，未注册为用户操作。
+    #[cfg(test)]
     Compact,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ChunkMigrationStats {
-    /// 扫描到的会话文件数
     pub files: usize,
     /// 预计需要保护的目标文件字节数。
     pub bytes: u64,
-    /// 扫描到的普通块数（含 non-archived 与归档块文件）
     pub chunks: usize,
-    /// 其中 schema_version < 2 的普通块数
-    pub old_chunks: usize,
-    /// 旧形状阶段记忆数量
-    pub old_stage: usize,
-    /// 实际发生变化的块 + 阶段记忆数量
+    /// 检查时为待改写文件数，执行后为实际改写文件数。
     pub changed: usize,
-    /// 收到取消请求而提前结束（已完成的文件已写入）
     pub cancelled: bool,
     pub errors: Vec<String>,
     pub notes: Vec<String>,
@@ -60,36 +43,114 @@ pub struct ChunkMigrationProgress {
     pub current: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FileKind {
-    /// current/*.json 或 history/{id}/index.json
+    // 先按块号核对原文，再检查引用它的摘要和尾部；merged_* 不在此列。
+    Raw(usize),
+    Chunk(usize),
     Session,
-    /// 旧分渠道会话独立归档，不能合并到当前对话。
     Legacy,
-    /// history/{id}/chunks/*.json
-    Chunk,
 }
 
-#[derive(Debug, Clone)]
 struct MemoryFile {
     path: PathBuf,
+    id: String,
     kind: FileKind,
 }
 
-/// 单文件检查结果。检查阶段不落盘，只得出统计与是否需要改写。
-#[derive(Debug, Clone, Copy, Default)]
-struct FileInspect {
+/// 只保留当前会话的跨文件校验信息，不在内存累积整批历史正文。
+#[derive(Default)]
+struct RawEvidence {
+    messages: HashMap<usize, usize>,
+    turns: HashMap<String, usize>,
+}
+
+impl RawEvidence {
+    fn record(&mut self, n: usize, value: &Value) -> Result<()> {
+        let turns = value.as_array().context("原始块不是轮次数组")?;
+        // 用正式回读结果计数：停止/失败的空终态在轮次内只存状态，展开后仍占一条消息。
+        let raw: super::RawChunkContent = serde_json::from_value(value.clone())?;
+        let count = raw.into_messages().len();
+        ensure!(count > 0, "原始块为空");
+        for turn in turns {
+            let id = turn["turn_id"].as_str().context("原始块缺少轮次标识")?;
+            ensure!(
+                self.turns.insert(id.into(), n).is_none(),
+                "重复轮次标识 {id}"
+            );
+        }
+        self.messages.insert(n, count);
+        Ok(())
+    }
+
+    fn check_chunk(&self, chunk: &CompressedChunk) -> Result<()> {
+        let n = chunk.chunk.parse::<usize>()?;
+        let count = self
+            .messages
+            .get(&n)
+            .with_context(|| format!("普通块 {n} 缺少已提交原文"))?;
+        for range in &chunk.source_message_ids {
+            ensure!(
+                *range == format!("#1..#{count}"),
+                "普通块 {n} 的来源 {range} 与原文 {count} 条消息不符"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_session(&self, original: &Value, next: &Value) -> Result<()> {
+        let round = next["compress_round"].as_u64().context("缺少已提交边界")? as usize;
+        let recent = next["compressed"].as_array().context("缺少普通块数组")?;
+        let prefix = next["super_compressed"]["merged_from_chunks"]
+            .as_array()
+            .map_or(0, Vec::len);
+        ensure!(
+            prefix + recent.len() == round
+                && recent
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| c["chunk"].as_str().and_then(|v| v.parse::<usize>().ok()) == Some(prefix + i + 1)),
+            "普通块和阶段来源未连续覆盖已提交范围 1..{round}"
+        );
+        for turn in next["turns"].as_array().context("缺少轮次数组")? {
+            let id = turn["turn_id"].as_str().context("缺少轮次标识")?;
+            // 同 ID 的旧快照可以仍含已被当前会话移入更晚原始块的轮次。
+            ensure!(
+                self.turns.get(id).is_none_or(|&n| n > round),
+                "轮次 {id} 与已归档原文重复"
+            );
+        }
+        if let Some(chunks) = original["compressed"].as_array() {
+            for chunk in chunks {
+                self.check_chunk(&serde_json::from_value(chunk.clone())?)?;
+            }
+        }
+        if let Some(ranges) = original["super_compressed"]["source_message_ids"].as_array() {
+            let refs = next["super_compressed"]["merged_from_chunks"]
+                .as_array()
+                .context("阶段缺少来源")?;
+            for range in ranges {
+                ensure!(
+                    refs.iter()
+                        .filter_map(|r| r.as_str()?.parse::<usize>().ok())
+                        .filter_map(|n| self.messages.get(&n))
+                        .any(|count| *range == format!("#1..#{count}")),
+                    "阶段来源 {range} 与覆盖的原始消息数量不符"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Prepared {
+    digest: [u8; 32],
+    bytes: usize,
     chunks: usize,
-    old_chunks: usize,
-    old_stage: usize,
-    changed: usize,
+    output: Option<Value>,
 }
 
 impl FileSessionStore {
-    /// 扫描并改写会话文件。所有目标文件先备份，备份失败即中止（不写入任何文件）。
-    ///
-    /// `backup_file` 由维护台提供，负责把源文件复制到本次运行的备份目录；
-    /// 传空闭包时等价于「不备份」。
     pub(crate) fn migrate_chunks(
         &self,
         mode: ChunkMigrationMode,
@@ -99,99 +160,91 @@ impl FileSessionStore {
         publish_backup: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ChunkMigrationStats> {
         let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-        let (files, mut stats) = match self.memory_files() {
-            Ok(value) => value,
-            Err(e) => {
-                return Ok(ChunkMigrationStats {
-                    errors: vec![format!("{e:#}")],
-                    ..Default::default()
-                })
-            }
-        };
-        let mut targets: Vec<MemoryFile> = Vec::new();
-
-        // ① 检查：统计旧块数量，收集真正需要改写的文件
-        for file in &files {
-            if cancelled() {
-                stats.cancelled = true;
-                return Ok(stats);
-            }
-            match self.inspect_memory_file(file, mode) {
-                Ok(info) => {
-                    stats.chunks += info.chunks;
-                    stats.old_chunks += info.old_chunks;
-                    stats.old_stage += info.old_stage;
-                    if info.changed > 0 {
-                        targets.push(file.clone());
-                    }
-                }
-                Err(e) => stats.errors.push(format!("{e:#}")),
-            }
-        }
-
-        // 无法完整检查时不发布部分结构，也不创建空备份。
-        if !stats.errors.is_empty() || targets.is_empty() {
+        let (targets, mut stats) = self.migration_plan(mode, &cancelled);
+        stats.changed = 0;
+        if stats.cancelled || !stats.errors.is_empty() || targets.is_empty() {
             return Ok(stats);
         }
-
-        // ② 备份：先全部备份，再开始写入
-        for file in &targets {
+        for (file, _) in &targets {
             if cancelled() {
                 stats.cancelled = true;
                 return Ok(stats);
             }
             backup_file(&file.path)?;
         }
-        // 整批原件完整发布后才允许第一笔改写；不改变维护读取/改写语义。
         publish_backup()?;
+        if cancelled() {
+            stats.cancelled = true;
+            return Ok(stats);
+        }
 
-        // ③ 改写
-        let total = targets.len();
-        for (index, file) in targets.iter().enumerate() {
+        // 先持久标记索引来源变化；只转换原文时不影响向量内容。
+        if targets
+            .iter()
+            .any(|(file, _)| !matches!(file.kind, FileKind::Raw(_)))
+        {
+            super::index_state::save(&self.config.get().data_root(), true)?;
+        }
+        for (index, (file, digest)) in targets.iter().enumerate() {
             if cancelled() {
                 stats.cancelled = true;
                 break;
             }
             on_progress(ChunkMigrationProgress {
                 processed: index + 1,
-                total,
+                total: targets.len(),
                 current: file
                     .path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| file.path.display().to_string()),
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
             });
-            match self.rewrite_memory_file(file, mode) {
-                Ok(changed) => stats.changed += changed,
-                Err(e) => stats.errors.push(format!("{e:#}")),
+            match self.rewrite_memory_file(file, mode, digest) {
+                Ok(()) => stats.changed += 1,
+                Err(e) => {
+                    // 原文未能按预检结果发布时，不能继续删除引用它的旧摘要来源字段。
+                    stats.errors.push(format!("{}: {e:#}", file.path.display()));
+                    break;
+                }
             }
         }
-
         Ok(stats)
     }
 
-    /// 维护目标独立于可向量化文本数量，仍共用可信来源冲突与扫描上限保护。
+    /// 维护目标独立于可向量化文本数量，仍共用可信来源、旧合并前缀与扫描上限保护。
     fn memory_files(&self) -> Result<(Vec<MemoryFile>, ChunkMigrationStats)> {
-        use crate::session::SessionStatus;
         let root = self.session_path();
         let source =
             super::index_source::scan(&root, crate::maintenance::scan::DEFAULT_CHUNK_SCAN_CAP);
-        anyhow::ensure!(
+        ensure!(
             source.errors.is_empty(),
             "维护来源校验失败: {}",
             source.errors.join("；")
         );
-        anyhow::ensure!(!source.truncated, "维护来源超过扫描上限，本次不改写");
+        ensure!(!source.truncated, "维护来源超过扫描上限，本次不改写");
         let mut out = Vec::new();
         let mut notes = Vec::new();
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = BTreeMap::new();
         let main = self.read_current()?;
-        if !main.id.is_empty() && main.status == SessionStatus::Active {
-            ids.insert(main.id.clone());
-            out.push(MemoryFile {
-                path: self.current_file(),
-                kind: FileKind::Session,
-            });
+        if self.current_file().try_exists()? {
+            if main.id.is_empty() {
+                ensure!(
+                    main.status == SessionStatus::Inactive && super::session_empty(&main),
+                    "当前会话缺少有效身份"
+                );
+            } else if main.status == SessionStatus::Active {
+                ids.insert(main.id.clone(), main.compress_round);
+            }
+            if main.status == SessionStatus::Active || main.id.is_empty() {
+                out.push(MemoryFile {
+                    path: self.current_file(),
+                    id: main.id.clone(),
+                    kind: FileKind::Session,
+                });
+            } else {
+                notes.push(format!("非活跃主会话已保留：{}", main.id));
+            }
         }
         for entry in directory_entries(&root.join("current"))? {
             let path = entry.path();
@@ -210,15 +263,17 @@ impl FileSessionStore {
                 notes.push(format!("未启用或空的旧会话已保留：{}", path.display()));
                 continue;
             }
-            anyhow::ensure!(
-                entry.file_type()?.is_file() && !data.id.is_empty() && ids.insert(data.id.clone()),
+            ensure!(
+                entry.file_type()?.is_file()
+                    && !data.id.is_empty()
+                    && ids.insert(data.id.clone(), data.compress_round).is_none(),
                 "旧会话文件或身份冲突"
             );
             let index = self.history_dir().join(&data.id).join("index.json");
-            crate::maintenance::backup::ensure_safe_path(&root, index.strip_prefix(&root)?)?;
+            ensure_safe_path(&root, index.strip_prefix(&root)?)?;
             if index.try_exists()? {
                 // 只允许原件与占位索引逐字节相同，确保备份可完整保全二者。
-                anyhow::ensure!(
+                ensure!(
                     fs::read(&index)? == fs::read(&path)?,
                     "旧会话 {} 与已有索引内容冲突，已保留原件",
                     data.id
@@ -226,6 +281,7 @@ impl FileSessionStore {
             }
             out.push(MemoryFile {
                 path,
+                id: data.id,
                 kind: FileKind::Legacy,
             });
         }
@@ -239,35 +295,67 @@ impl FileSessionStore {
                 continue;
             }
             let data = self.read_session_file(&path)?;
-            anyhow::ensure!(
+            ensure!(
                 Some(data.id.as_str()) == dir.file_name().and_then(|v| v.to_str()),
                 "会话索引与目录不符"
             );
-            if ids.contains(&data.id) {
-                continue;
-            }
-            if data.status != SessionStatus::Archived {
+            if let Some(&round) = ids.get(&data.id) {
+                // 旧渠道的同内容占位索引随独立归档替换。同 ID 快照独立转换，不合并尾部。
+                if data.id != main.id {
+                    continue;
+                }
+                ensure!(
+                    data.compress_round <= round,
+                    "快照超出活跃会话的提交边界: {}",
+                    path.display()
+                );
+            } else if data.status != SessionStatus::Archived {
                 notes.push(format!("待恢复快照保留，不执行维护: {}", data.id));
                 continue;
             }
-            ids.insert(data.id);
+            ids.entry(data.id.clone()).or_insert(data.compress_round);
             out.push(MemoryFile {
                 path,
+                id: data.id,
                 kind: FileKind::Session,
             });
         }
-        for id in ids {
-            for entry in directory_entries(&self.history_dir().join(id).join("chunks"))? {
-                if is_json(&entry.path()) {
-                    anyhow::ensure!(entry.file_type()?.is_file(), "普通块不是文件");
-                    out.push(MemoryFile {
-                        path: entry.path(),
-                        kind: FileKind::Chunk,
-                    });
+        for (id, round) in ids {
+            let dir = self.history_dir().join(&id);
+            ensure_safe_path(&root, dir.join("raw").strip_prefix(&root)?)?;
+            for n in self
+                .committed_chunk_nums(&id, round)
+                .with_context(|| format!("会话 {id} 原始历史"))?
+            {
+                out.push(MemoryFile {
+                    path: dir.join(format!("raw/{n}.json")),
+                    id: id.clone(),
+                    kind: FileKind::Raw(n as usize),
+                });
+            }
+            for entry in directory_entries(&dir.join("chunks"))? {
+                let path = entry.path();
+                if !is_json(&path) {
+                    continue;
                 }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .context("普通块文件名无效")?;
+                let n = stem.parse::<usize>()?;
+                ensure!(
+                    entry.file_type()?.is_file() && n > 0 && n <= round && n.to_string() == stem,
+                    "普通块编号或文件类型异常: {}",
+                    path.display()
+                );
+                out.push(MemoryFile {
+                    path,
+                    id: id.clone(),
+                    kind: FileKind::Chunk(n),
+                });
             }
         }
-        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.sort_by(|a, b| (&a.id, a.kind, &a.path).cmp(&(&b.id, b.kind, &b.path)));
         let stats = ChunkMigrationStats {
             files: out.len(),
             notes,
@@ -278,123 +366,186 @@ impl FileSessionStore {
     }
 
     pub(crate) fn inspect_chunk_migration(&self, mode: ChunkMigrationMode) -> ChunkMigrationStats {
+        self.migration_plan(mode, &|| false).1
+    }
+
+    fn migration_plan(
+        &self,
+        mode: ChunkMigrationMode,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<(MemoryFile, [u8; 32])>, ChunkMigrationStats) {
         let (files, mut stats) = match self.memory_files() {
             Ok(v) => v,
             Err(e) => {
-                return ChunkMigrationStats {
-                    errors: vec![format!("{e:#}")],
-                    ..Default::default()
-                }
+                return (
+                    Vec::new(),
+                    ChunkMigrationStats {
+                        errors: vec![format!("{e:#}")],
+                        ..Default::default()
+                    },
+                )
             }
         };
+        let mut targets = Vec::new();
+        let mut evidence = RawEvidence::default();
+        let mut id = String::new();
         for file in files {
-            if file.kind == FileKind::Legacy {
-                stats.legacy_sessions += 1;
+            if cancelled() {
+                stats.cancelled = true;
+                break;
             }
-            match self.inspect_memory_file(&file, mode) {
-                Ok(info) => {
-                    stats.chunks += info.chunks;
-                    stats.old_chunks += info.old_chunks;
-                    stats.old_stage += info.old_stage;
-                    stats.changed += info.changed;
-                    if info.changed > 0 {
-                        stats.bytes += fs::metadata(&file.path).map(|m| m.len()).unwrap_or(0);
+            if file.id != id {
+                id.clone_from(&file.id);
+                evidence = RawEvidence::default();
+            }
+            match self.prepare_memory_file(&file, mode, Some(&mut evidence)) {
+                Ok(prepared) => {
+                    stats.legacy_sessions += usize::from(file.kind == FileKind::Legacy);
+                    stats.chunks += prepared.chunks;
+                    if prepared.output.is_some() {
+                        stats.bytes += prepared.bytes as u64;
+                        targets.push((file, prepared.digest));
                     }
                 }
-                Err(e) => stats.errors.push(format!("{}: {e:#}", file.path.display())),
+                Err(e) => {
+                    stats
+                        .errors
+                        .push(format!("会话 {}，{}: {e:#}", file.id, file.path.display()))
+                }
             }
         }
-        stats
+        stats.changed = targets.len();
+        (targets, stats)
     }
 
-    fn inspect_memory_file(
+    fn rewrite_memory_file(
         &self,
         file: &MemoryFile,
         mode: ChunkMigrationMode,
-    ) -> Result<FileInspect> {
-        self.prepare_memory_file(file, mode).map(|(_, info)| info)
-    }
-
-    fn rewrite_memory_file(&self, file: &MemoryFile, mode: ChunkMigrationMode) -> Result<usize> {
-        let (value, info) = self.prepare_memory_file(file, mode)?;
-        if info.changed > 0 {
-            super::index_state::save(&self.config.get().data_root(), true)?;
-            if file.kind == FileKind::Legacy {
-                let data = self.parse_session_value(&value)?;
-                let index = self.history_dir().join(&data.id).join("index.json");
-                crate::maintenance::backup::ensure_safe_path(
-                    &self.session_path(),
-                    index.strip_prefix(self.session_path())?,
-                )?;
-                if index.try_exists()? {
-                    anyhow::ensure!(
-                        fs::read(&index)? == fs::read(&file.path)?,
-                        "旧会话索引已变化"
-                    );
-                }
-                // 完整备份和独立归档均发布后，才把旧槽位移出 current 的 JSON 枚举范围。
-                self.write_atomic(&index, &serde_json::to_vec_pretty(&value)?)?;
-                self.preserve_file(&file.path, "archived", true)?;
-            } else {
-                self.write_atomic(&file.path, &serde_json::to_vec_pretty(&value)?)?;
+        digest: &[u8; 32],
+    ) -> Result<()> {
+        let prepared = self.prepare_memory_file(file, mode, None)?;
+        ensure!(&prepared.digest == digest, "预检后文件已变化，停止覆盖");
+        let value = prepared.output.context("预检后转换结果已变化")?;
+        let target = if file.kind == FileKind::Legacy {
+            let index = self.history_dir().join(&file.id).join("index.json");
+            ensure_safe_path(
+                &self.session_path(),
+                index.strip_prefix(self.session_path())?,
+            )?;
+            if index.try_exists()? {
+                ensure!(
+                    fs::read(&index)? == fs::read(&file.path)?,
+                    "旧会话索引已变化"
+                );
             }
+            index
+        } else {
+            file.path.clone()
+        };
+        let bytes = if matches!(file.kind, FileKind::Raw(_)) {
+            serde_json::to_vec(&value)?
+        } else {
+            serde_json::to_vec_pretty(&value)?
+        };
+        self.write_atomic(&target, &bytes)?;
+        ensure!(fs::read(&target)? == bytes, "转换后复核失败");
+        if file.kind == FileKind::Legacy {
+            self.preserve_file(&file.path, "archived", true)?;
         }
-        Ok(info.changed)
+        Ok(())
     }
 
     fn prepare_memory_file(
         &self,
         file: &MemoryFile,
         mode: ChunkMigrationMode,
-    ) -> Result<(Value, FileInspect)> {
-        let mut value: Value = read_json(&file.path, "维护来源")?;
-        let mut info = FileInspect::default();
-        match file.kind {
-            FileKind::Chunk => info = rewrite_chunk_value(&mut value, mode)?,
+        evidence: Option<&mut RawEvidence>,
+    ) -> Result<Prepared> {
+        let root = self.session_path();
+        let relative = file.path.strip_prefix(&root)?;
+        ensure_safe_path(&root, relative)?;
+        let content = if matches!(file.kind, FileKind::Raw(_)) {
+            let mut budget = super::recall::MAX_RECORD_FILE;
+            Self::read_bounded_record(&root, relative, &mut budget)?
+        } else {
+            fs::read_to_string(&file.path)?
+        };
+        let original: Value = serde_json::from_str(&content)?;
+        let next = match file.kind {
+            FileKind::Raw(n) => {
+                let turns = turns::upgrade_raw(&original, &file.id, n)?;
+                ensure!(
+                    serde_json::to_vec(&turns)?.len() <= super::recall::MAX_RECORD_FILE,
+                    "转换后原始块超出读取限额"
+                );
+                if let Some(evidence) = evidence {
+                    evidence.record(n, &turns)?;
+                }
+                turns
+            }
+            FileKind::Chunk(n) => {
+                turns::check_chunk_fields(&original)?;
+                let chunk: CompressedChunk = serde_json::from_value(original.clone())?;
+                ensure!(chunk.chunk == n.to_string(), "普通块文件名与内部块号不符");
+                if let Some(evidence) = evidence {
+                    evidence.check_chunk(&chunk)?;
+                }
+                chunk.to_v3_value()?
+            }
             FileKind::Session | FileKind::Legacy => {
-                let data = self.parse_session_value(&value)?;
-                // 按已提交的范围核对历史，避免把缺块或串号的旧会话误报为结构正常。
-                for n in self.committed_chunk_nums(&data.id, data.compress_round)? {
-                    self.read_raw_chunk(&data.id, n)?;
+                let mut source = original.clone();
+                ensure!(source["id"] == file.id, "会话身份已变化");
+                if source.get("compress_round").is_none() {
+                    let data = self.parse_session_value(&source)?;
+                    source["compress_round"] = serde_json::json!(data.compress_round);
                 }
                 if file.kind == FileKind::Legacy {
-                    value["status"] = serde_json::json!(crate::session::SessionStatus::Archived);
-                    info.changed += 1;
+                    source["status"] = serde_json::json!(crate::session::SessionStatus::Archived);
                 }
-                // 仅固化已有连续提交边界，不把有损阅读投影序列化成唯一存档。
-                if value.get("compress_round").is_none() {
-                    value["compress_round"] = serde_json::json!(data.compress_round);
-                    info.changed += 1;
+                let next = turns::upgrade_session(&source)?;
+                if let Some(evidence) = evidence {
+                    evidence.check_session(&original, &next)?;
                 }
-                if let Some(items) = value.get_mut("compressed").and_then(Value::as_array_mut) {
-                    for chunk in items {
-                        let changed = rewrite_chunk_value(chunk, mode)?;
-                        info.chunks += changed.chunks;
-                        info.old_chunks += changed.old_chunks;
-                        info.changed += changed.changed;
-                    }
-                }
-                if super_value_is_legacy(&value) {
-                    // 数组、未知字段及长阶段正文无法经阅读模型无损映射，保留原形并提示。
-                    info.old_stage = 1;
-                } else if mode == ChunkMigrationMode::Backfill {
-                    if let Some(stage) = value.get_mut("super_compressed").filter(|s| s.is_object())
-                    {
-                        let mut parsed: crate::session::SuperChunk =
-                            serde_json::from_value(stage.clone())?;
-                        if parsed.backfill_v2() {
-                            let next = serde_json::to_value(parsed)?;
-                            for key in ["schema_version", "title", "keywords"] {
-                                stage[key] = next[key].clone();
-                            }
-                            info.changed += 1;
-                        }
-                    }
-                }
+                next
             }
-        }
-        Ok((value, info))
+        };
+        let next = match mode {
+            ChunkMigrationMode::Backfill => next,
+            #[cfg(test)]
+            ChunkMigrationMode::Compact => compact_for_test(&original, next)?,
+        };
+        Ok(Prepared {
+            digest: Sha256::digest(content.as_bytes()).into(),
+            bytes: content.len(),
+            chunks: match file.kind {
+                FileKind::Chunk(_) => 1,
+                FileKind::Raw(_) => 0,
+                _ => next["compressed"].as_array().map_or(0, Vec::len),
+            },
+            output: (next != original).then_some(next),
+        })
     }
+}
+
+#[cfg(test)]
+fn compact_for_test(original: &Value, mut next: Value) -> Result<Value> {
+    fn compact(original: &Value, next: &mut Value) -> Result<()> {
+        let mut chunk: CompressedChunk = serde_json::from_value(original.clone())?;
+        if chunk.schema_version < 2 {
+            chunk.normalize();
+            *next = chunk.to_v3_value()?;
+        }
+        Ok(())
+    }
+    if let Some(chunks) = original["compressed"].as_array() {
+        for (index, chunk) in chunks.iter().enumerate() {
+            compact(chunk, &mut next["compressed"][index])?;
+        }
+    } else if original.get("chunk").is_some() && original.get("summary").is_some() {
+        compact(original, &mut next)?;
+    }
+    Ok(next)
 }
 
 fn directory_entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
@@ -405,325 +556,319 @@ fn directory_entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
     }
 }
 
-fn rewrite_chunk_value(value: &mut Value, mode: ChunkMigrationMode) -> Result<FileInspect> {
-    let mut chunk: CompressedChunk = serde_json::from_value(value.clone())?;
-    let info = rewrite_chunk(&mut chunk, mode);
-    if info.changed > 0 {
-        let next = serde_json::to_value(chunk)?;
-        let object = value.as_object_mut().context("普通块形状非法")?;
-        if mode == ChunkMigrationMode::Backfill {
-            for key in ["schema_version", "title", "keywords"] {
-                object.insert(key.into(), next[key].clone());
-            }
-        } else {
-            for (key, item) in next.as_object().context("普通块形状非法")? {
-                object.insert(key.clone(), item.clone());
-            }
-        }
-    }
-    Ok(info)
-}
-
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T> {
-    let content =
-        fs::read_to_string(path).with_context(|| format!("读取{what}失败: {}", path.display()))?;
-    serde_json::from_str(&content).with_context(|| format!("解析{what}失败: {}", path.display()))
-}
-
-/// 改写单个普通块，返回该块是否变化。
-fn rewrite_chunk(chunk: &mut CompressedChunk, mode: ChunkMigrationMode) -> FileInspect {
-    let old = chunk.schema_version < 2;
-    let changed = match mode {
-        ChunkMigrationMode::Backfill => chunk.backfill_v2(),
-        ChunkMigrationMode::Compact => {
-            if old {
-                chunk.normalize();
-            }
-            old
-        }
-    };
-    FileInspect {
-        chunks: 1,
-        old_chunks: usize::from(old),
-        old_stage: 0,
-        changed: usize::from(changed),
-    }
-}
-
-/// 改写一个会话文件（不落盘）。`stage_legacy` 必须来自磁盘原始 JSON，
-/// 因为反序列化会把旧阶段记忆转换成新结构，之后无法再判断。
-#[cfg(test)]
-fn rewrite_session_data(
-    data: &mut SessionData,
-    mode: ChunkMigrationMode,
-    stage_legacy: bool,
-) -> FileInspect {
-    let mut info = FileInspect {
-        chunks: data.compressed.len(),
-        old_stage: usize::from(stage_legacy),
-        ..Default::default()
-    };
-
-    for chunk in &mut data.compressed {
-        let old = chunk.schema_version < 2;
-        info.old_chunks += usize::from(old);
-        let changed = match mode {
-            ChunkMigrationMode::Backfill => chunk.backfill_v2(),
-            ChunkMigrationMode::Compact => {
-                if old {
-                    chunk.normalize();
-                }
-                old
-            }
-        };
-        info.changed += usize::from(changed);
-    }
-
-    match mode {
-        ChunkMigrationMode::Backfill => {
-            if let Some(stage) = data.super_compressed.as_mut() {
-                if stage.backfill_v2() {
-                    info.changed += 1;
-                }
-            }
-            // 旧形状落盘后结构会变化（数组/旧对象 → 新对象或 null），必须写回
-            if stage_legacy {
-                info.changed += 1;
-            }
-        }
-        ChunkMigrationMode::Compact => {
-            if stage_legacy {
-                // 旧阶段在读取时已经过 from_legacy + normalize；这里再保证一次并写回新形状
-                if let Some(stage) = data.super_compressed.as_mut() {
-                    stage.normalize();
-                }
-                info.changed += 1;
-            }
-        }
-    }
-
-    info
-}
-
 fn is_json(path: &Path) -> bool {
     path.extension().and_then(|s| s.to_str()) == Some("json")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::config::{default_config, ConfigStore};
-    use crate::embedding::{Embedder, EmbedderHandle};
+    use crate::embedding::EmbedderHandle;
     use crate::llm::LlmState;
-    use crate::session::types::{MemoryThread, SessionStatus, SuperChunk};
-    use crate::session::FileSessionStore;
-    use crate::vector::{InMemoryStore, VectorStore};
+    use crate::maintenance::backup::{self, BackupWriter};
+    use serde_json::json;
+    use std::cell::RefCell;
 
-    struct ZeroEmbedder;
+    const MODE: ChunkMigrationMode = ChunkMigrationMode::Backfill;
 
-    impl Embedder for ZeroEmbedder {
-        fn dim(&self) -> usize {
-            4
+    struct Fixture {
+        root: PathBuf,
+        store: FileSessionStore,
+        history: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "avalon-v3-maintenance-{:032x}",
+                rand::random::<u128>()
+            ));
+            fs::create_dir(&root).unwrap();
+            let mut cfg = default_config();
+            cfg.config_path = root.join("synthetic.toml");
+            cfg.paths.data_root = root.clone();
+            cfg.paths.file_root = root.join("files");
+            let (vector, _) = crate::vector::build(&cfg, EmbedderHandle::new(cfg.clone())).unwrap();
+            let store =
+                FileSessionStore::new(ConfigStore::from_config(cfg), LlmState::new(1), vector);
+            let history = store.history_dir().join("app_1");
+            let chunk = |n| {
+                json!({"schema_version":2,"chunk":n,"title":"主题","summary":["摘要".repeat(1200)],
+                "decisions":["决定"],"tool_outcomes":["验证结果"],"source_message_ids":["#1..#1"]})
+            };
+            write(
+                &store.current_file(),
+                json!({
+                    "id":"app_1", "status":"active", "title":"我的标题", "compress_round":2,
+                    "messages":[user("tail")], "compressed":[chunk(2)],
+                    "super_compressed":{"schema_version":2,"chunk":"merged_1_1","merged_from_chunks":["1"],"overview":["阶段"],"source_message_ids":["#1..#1"]}
+                }),
+            );
+            // 同 ID 旧快照落后，不能和主文件拼接，也不应造成假重复。
+            write(
+                &history.join("index.json"),
+                json!({"id":"app_1","status":"active","compress_round":0,"messages":[user("first")]}),
+            );
+            write(
+                &store.history_dir().join("archived_1/index.json"),
+                json!({"id":"archived_1","status":"archived","messages":[user("archived")]}),
+            );
+            write(&history.join("chunks/1.json"), chunk(1));
+            write(&history.join("raw/1.json"), json!([user("first")]));
+            write(
+                &history.join("raw/2.json"),
+                json!({"kind":"messages","session_id":"app_1","chunk":"2","messages":[user("second")]}),
+            );
+            write(&history.join("raw/3.json"), json!([user("uncommitted")]));
+            write(
+                &history.join("raw/merged_1_1.json"),
+                json!({"type":"stage_memory"}),
+            );
+            Self {
+                root,
+                store,
+                history,
+            }
         }
-        fn doc_embedding(&self, _text: &str) -> Result<Vec<f32>> {
-            Ok(vec![0.0; 4])
-        }
-        fn query_embedding(&self, _text: &str) -> Result<Vec<f32>> {
-            Ok(vec![0.0; 4])
-        }
-        fn batch_doc_embedding(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            Ok(texts.iter().map(|_| vec![0.0; 4]).collect())
+
+        fn no_write(&self) -> ChunkMigrationStats {
+            self.store
+                .migrate_chunks(
+                    MODE,
+                    None,
+                    &|_| panic!("不应有改写进度"),
+                    &mut |_| panic!("不应备份"),
+                    &mut || panic!("不应发布备份"),
+                )
+                .unwrap()
         }
     }
 
-    fn make_store(root: &Path) -> FileSessionStore {
-        let mut config = default_config();
-        config.paths.data_root = root.to_path_buf();
-        let vector: Arc<dyn VectorStore> = Arc::new(
-            InMemoryStore::open(
-                &root.join("vector.bin"),
-                EmbedderHandle::from_embedder(Arc::new(ZeroEmbedder)),
-            )
-            .unwrap(),
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn user(id: &str) -> Value {
+        json!({"role":"user","time":"2026-12-28-11:00:00","content":id,"meta":{"source":"desktop","trust":"owner","run_id":id}})
+    }
+
+    fn write(path: &Path, value: Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn checks_then_publishes_only_changed_originals_and_repeats_without_writes() {
+        let f = Fixture::new();
+        let main = f.store.current_file();
+        let originals = [
+            main.clone(),
+            f.history.join("index.json"),
+            f.store.history_dir().join("archived_1/index.json"),
+            f.history.join("raw/1.json"),
+            f.history.join("raw/2.json"),
+            f.history.join("chunks/1.json"),
+        ]
+        .map(|p| (p.clone(), fs::read(p).unwrap()));
+        let plan = f.store.inspect_chunk_migration(MODE);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.changed, originals.len());
+        assert_eq!(
+            plan.bytes,
+            originals.iter().map(|(_, b)| b.len() as u64).sum::<u64>()
         );
-        FileSessionStore::new(ConfigStore::from_config(config), LlmState::new(120), vector)
-    }
-
-    fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "avalon_chunk_migration_{}_{}",
-            std::process::id(),
-            name
-        ));
-        let _ = fs::remove_dir_all(&root);
-        root
-    }
-
-    #[test]
-    fn backfill_is_lossless_and_idempotent() {
-        let long_summary = "很长的摘要".repeat(120);
-        let mut chunk = CompressedChunk {
-            chunk: "2".into(),
-            summary: vec![long_summary.clone()],
-            facts: vec!["长期事实".repeat(50)],
-            ..Default::default()
-        };
-
-        assert!(chunk.backfill_v2());
-        assert_eq!(chunk.schema_version, 2);
-        assert_eq!(chunk.summary, vec![long_summary]);
-        assert!(!chunk.title.is_empty());
-        assert!(!chunk.keywords.is_empty());
-        assert_eq!(chunk.facts[0].chars().count(), 200);
-
-        // 第二次执行不应再报告变更
-        assert!(!chunk.backfill_v2());
-    }
-
-    #[test]
-    fn compact_trims_old_chunk() {
-        let long_summary = "很长的摘要".repeat(120);
-        let mut data = SessionData::new_active("main_2026-01-01-10_00_00".into());
-        data.compressed.push(CompressedChunk {
-            chunk: "2".into(),
-            summary: vec![long_summary],
-            ..Default::default()
-        });
-
-        let info = rewrite_session_data(&mut data, ChunkMigrationMode::Compact, false);
-        assert_eq!(info.old_chunks, 1);
-        assert_eq!(info.changed, 1);
-        assert_eq!(data.compressed[0].schema_version, 2);
-        assert!(data.compressed[0].summary[0].chars().count() <= 121);
-    }
-
-    #[test]
-    fn backfill_session_keeps_chunk_fields_and_converts_legacy_stage() {
-        let long_fact = "事实".repeat(100);
-        let mut data = SessionData::new_active("main_2026-01-01-10_00_00".into());
-        data.compressed.push(CompressedChunk {
-            chunk: "1".into(),
-            summary: vec!["摘要".into()],
-            facts: vec![long_fact.clone()],
-            ..Default::default()
-        });
-        data.super_compressed = Some(SuperChunk {
-            schema_version: 1,
-            chunk: "merged_1_3".into(),
-            overview: vec!["阶段主线".into()],
-            keywords: Vec::new(),
-            threads: vec![MemoryThread {
-                topic: "未完成".into(),
-                state: "等待".into(),
-            }],
-            ..Default::default()
-        });
-
-        let info = rewrite_session_data(&mut data, ChunkMigrationMode::Backfill, true);
-        assert_eq!(info.old_chunks, 1);
-        assert_eq!(info.old_stage, 1);
-        assert_eq!(info.changed, 3); // 普通块 + 阶段字段 + 旧形状写回
-        assert_eq!(data.compressed[0].facts, vec![long_fact]);
-        let stage = data.super_compressed.as_ref().unwrap();
-        assert_eq!(stage.schema_version, 2);
-        assert_eq!(stage.title, "阶段主线");
-
-        let again = rewrite_session_data(&mut data, ChunkMigrationMode::Backfill, false);
-        assert_eq!(again.changed, 0);
+        for (path, bytes) in &originals {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        let dir = f.root.join("maintenance/backups/test-run");
+        assert!(!dir.parent().unwrap().exists());
+        let backup = RefCell::new(BackupWriter::new(dir.clone(), f.root.clone()));
+        let report = f
+            .store
+            .migrate_chunks(
+                MODE,
+                None,
+                &|_| assert!(dir.join("manifest.json").is_file()),
+                &mut |path| backup.borrow_mut().backup(path),
+                &mut || backup.borrow_mut().publish(),
+            )
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.changed, plan.changed);
+        let listed = backup::list(dir.parent().unwrap());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].files, originals.len());
+        assert!(
+            backup::validate(&dir).is_err(),
+            "原始块只能查阅，不能扩大旧恢复路径"
+        );
+        for (path, bytes) in originals {
+            assert_eq!(
+                fs::read(dir.join(path.strip_prefix(&f.root).unwrap())).unwrap(),
+                bytes
+            );
+        }
+        let after = read(&main);
+        assert_eq!(after["id"], "app_1");
+        assert_eq!(after["title"], "我的标题");
+        assert_eq!(after["turns"][0]["turn_id"], "tail");
+        assert!(after.get("messages").is_none());
+        assert_eq!(after["super_compressed"]["schema_version"], 3);
+        assert_eq!(after["compressed"][0]["schema_version"], 3);
+        assert_eq!(
+            read(&f.history.join("index.json"))["turns"][0]["turn_id"],
+            "first"
+        );
+        assert_eq!(
+            read(&f.store.history_dir().join("archived_1/index.json"))["turns"][0]["turn_id"],
+            "archived"
+        );
+        let chunk = read(&f.history.join("chunks/1.json"));
+        assert_eq!(chunk["schema_version"], 3);
+        assert_eq!(chunk["summary"][0], "摘要".repeat(1200));
+        assert_eq!(chunk["summary"][1], "验证结果");
+        assert!(chunk.get("source_message_ids").is_none());
+        for (n, id) in [(1, "first"), (2, "second")] {
+            assert_eq!(
+                read(&f.history.join(format!("raw/{n}.json")))[0]["turn_id"],
+                id
+            );
+        }
+        assert_eq!(
+            read(&f.history.join("raw/3.json")),
+            json!([user("uncommitted")])
+        );
+        assert_eq!(
+            read(&f.history.join("raw/merged_1_1.json")),
+            json!({"type":"stage_memory"})
+        );
+        let repeat = f.no_write();
+        assert!(repeat.errors.is_empty(), "{:?}", repeat.errors);
+        assert_eq!(repeat.changed, 0);
+        assert_eq!(repeat.chunks, 2);
     }
 
     #[test]
-    fn migrates_session_files_and_backs_up_only_targets() {
-        let root = temp_root("pipeline");
-        let store = make_store(&root);
-        let session_root = root.join("memory/session");
-        let current = session_root.join("current/main.json");
-        let history = session_root.join("history/s_1");
-        fs::create_dir_all(current.parent().unwrap()).unwrap();
-        fs::create_dir_all(history.join("chunks")).unwrap();
+    fn only_verified_legacy_prefix_can_replace_a_missing_archived_summary() {
+        let f = Fixture::new();
+        let merged = f.history.join("raw/merged_1_1.json");
+        let chunk = f.history.join("chunks/1.json");
+        fs::remove_file(&chunk).unwrap();
+        assert!(
+            !f.no_write().errors.is_empty(),
+            "阶段快照不能代替旧合并摘要"
+        );
+        write(
+            &merged,
+            json!({"type":"merged_summary","created_at":"2026-12-28T11:00:00+08:00",
+            "merged_from_chunks":["1"],"summary":["早期唯一合并来源"]}),
+        );
+        let original = fs::read(&merged).unwrap();
+        let report = f
+            .store
+            .migrate_chunks(
+                MODE,
+                None,
+                &|_| {},
+                &mut |path| {
+                    assert_ne!(path, merged.as_path());
+                    Ok(())
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.legacy_summaries, 1);
+        assert_eq!(report.changed, 5);
+        assert_eq!(fs::read(&merged).unwrap(), original);
+        assert!(!chunk.exists());
+        let repeat = f.no_write();
+        assert!(repeat.errors.is_empty(), "{:?}", repeat.errors);
+        assert_eq!(repeat.legacy_summaries, 1);
+        assert_eq!(repeat.changed, 0);
+    }
 
-        let long_summary = "很长的摘要".repeat(120);
-        let mut current_data = SessionData::new_active("main_2026-01-01-10_00_00".into());
-        current_data.compressed.push(CompressedChunk {
-            chunk: "1".into(),
-            summary: vec![long_summary.clone()],
-            ..Default::default()
-        });
-        fs::write(
-            &current,
-            serde_json::to_string_pretty(&current_data).unwrap(),
-        )
-        .unwrap();
-
-        let mut archived = SessionData::new_active("s_1".into());
-        archived.status = SessionStatus::Archived;
-        archived.compressed.push(CompressedChunk {
-            chunk: "2".into(),
-            summary: vec!["归档摘要".into()],
-            ..Default::default()
-        });
-        fs::write(
-            history.join("index.json"),
-            serde_json::to_string_pretty(&archived).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            history.join("chunks/3.json"),
-            serde_json::to_string_pretty(&CompressedChunk {
-                chunk: "3".into(),
-                summary: vec!["块文件摘要".into()],
-                ..Default::default()
+    #[test]
+    fn changed_raw_after_publication_stops_before_overwriting_dependencies() {
+        let f = Fixture::new();
+        let raw = f.history.join("raw/1.json");
+        let before = fs::read(f.store.current_file()).unwrap();
+        let changed = json!([user("changed-after-preflight")]);
+        let report = f
+            .store
+            .migrate_chunks(MODE, None, &|_| {}, &mut |_| Ok(()), &mut || {
+                write(&raw, changed.clone());
+                Ok(())
             })
-            .unwrap(),
-        )
-        .unwrap();
-
-        let mut backups: Vec<PathBuf> = Vec::new();
-        let stats = store
-            .migrate_chunks(
-                ChunkMigrationMode::Backfill,
-                None,
-                &|_| {},
-                &mut |path: &Path| -> Result<()> {
-                    backups.push(path.to_path_buf());
-                    Ok(())
-                },
-                &mut || Ok(()),
-            )
             .unwrap();
+        assert!(report.errors.join(" ").contains("预检后文件已变化"));
+        assert_eq!(report.changed, 0);
+        assert_eq!(read(&raw), changed);
+        assert_eq!(fs::read(f.store.current_file()).unwrap(), before);
+    }
 
-        assert_eq!(stats.files, 3);
-        assert_eq!(stats.chunks, 3);
-        assert_eq!(stats.old_chunks, 3);
-        assert_eq!(stats.changed, 3);
-        assert_eq!(backups.len(), 3);
-        assert!(stats.errors.is_empty());
-
-        // 无损回填：长摘要原样保留，只补元信息
-        let after: SessionData =
-            serde_json::from_str(&fs::read_to_string(&current).unwrap()).unwrap();
-        assert_eq!(after.compressed[0].schema_version, 2);
-        assert_eq!(after.compressed[0].summary, vec![long_summary]);
-
-        // 幂等：第二次没有目标文件，也不再触发备份
-        let mut second_backups: Vec<PathBuf> = Vec::new();
-        let again = store
-            .migrate_chunks(
-                ChunkMigrationMode::Backfill,
-                None,
-                &|_| {},
-                &mut |path: &Path| -> Result<()> {
-                    second_backups.push(path.to_path_buf());
-                    Ok(())
-                },
-                &mut || Ok(()),
-            )
-            .unwrap();
-        assert_eq!(again.changed, 0);
-        assert!(second_backups.is_empty());
-
-        let _ = fs::remove_dir_all(root);
+    #[test]
+    fn invalid_raw_or_source_blocks_the_whole_batch_before_backup() {
+        for case in [
+            "empty",
+            "mixed",
+            "wrong_id",
+            "duplicate",
+            "tail_duplicate",
+            "missing",
+            "source",
+            "embedded",
+            "stage",
+            "extension",
+            "boundary",
+        ] {
+            let f = Fixture::new();
+            let raw = f.history.join("raw/1.json");
+            let chunk = f.history.join("chunks/1.json");
+            let main = f.store.current_file();
+            let mut session = read(&main);
+            match case {
+                "empty" => write(&raw, json!([])),
+                "mixed" => write(
+                    &raw,
+                    json!([user("ok"), {"turn_id":"wrong", "messages":[]}]),
+                ),
+                "wrong_id" => write(
+                    &raw,
+                    json!({"kind":"messages","session_id":"foreign","chunk":"1","messages":[user("first")]}),
+                ),
+                "duplicate" => write(&raw, json!([user("second")])),
+                "tail_duplicate" => write(&raw, json!([user("tail")])),
+                "missing" => fs::remove_file(&raw).unwrap(),
+                "source" => {
+                    let mut value = read(&chunk);
+                    value["source_message_ids"] = json!(["#1..#2"]);
+                    write(&chunk, value);
+                }
+                "extension" => {
+                    let mut value = read(&chunk);
+                    value["future"] = json!(true);
+                    write(&chunk, value);
+                }
+                "embedded" => session["compressed"][0]["source_message_ids"] = json!(["#1..#2"]),
+                "stage" => session["super_compressed"]["source_message_ids"] = json!(["#1..#2"]),
+                "boundary" => session["compress_round"] = json!(3),
+                _ => unreachable!(),
+            }
+            write(&main, session.clone());
+            let plan = f.store.inspect_chunk_migration(MODE);
+            assert!(!plan.errors.is_empty(), "{case}");
+            let report = f.no_write();
+            assert!(!report.errors.is_empty(), "{case}");
+            assert_eq!(report.changed, 0);
+            assert_eq!(read(&main), session);
+        }
     }
 }

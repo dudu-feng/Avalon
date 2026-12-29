@@ -60,6 +60,9 @@ async fn after_delete_restore_cannot_publish_incomplete_archive() {
 async fn repeat_zero_change_does_not_clear_stale_index() {
     let (f, s, svc) = setup();
     old(&s);
+    let mut data = s.read_current().unwrap();
+    data.compressed[0].decisions = vec!["preserve marker".into()];
+    s.write_current(&data).unwrap();
     svc.run(req(VECTOR), |_| {}).await.unwrap();
     let ids = s.vector.document_ids();
     assert!(s.vector.get(&ids[0]).unwrap().unwrap().keywords.is_empty());
@@ -68,15 +71,31 @@ async fn repeat_zero_change_does_not_clear_stale_index() {
         1
     );
     assert_eq!(status(&svc, VECTOR), ItemState::Pending);
-    assert_eq!(
-        svc.run(req(BACK), |_| {}).await.unwrap().steps[0].changed,
-        0
-    );
+    let runs = svc.history(10).len();
+    let backups = svc.backups().len();
+    let before = fs::read(s.current_file()).unwrap();
+    let repeated = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(repeated.status, RunStatus::Ok);
+    assert_eq!(repeated.steps[0].changed, 0);
+    assert!(repeated.backup_path.is_none());
+    assert_eq!(svc.backups().len(), backups);
+    assert_eq!(svc.history(10).len(), runs);
+    assert_eq!(fs::read(s.current_file()).unwrap(), before);
     assert_eq!(status(&svc, VECTOR), ItemState::Pending);
     assert_eq!(status(&service(&f, &s), VECTOR), ItemState::Pending);
+    let changed = "已决定：preserve marker";
+    assert!(!s
+        .vector
+        .get(&ids[0])
+        .unwrap()
+        .unwrap()
+        .description
+        .contains(changed));
     svc.run(req(VECTOR), |_| {}).await.unwrap();
     assert_eq!(status(&svc, VECTOR), ItemState::Ok);
-    assert!(!s.vector.get(&ids[0]).unwrap().unwrap().keywords.is_empty());
+    let rebuilt = s.vector.get(&ids[0]).unwrap().unwrap();
+    assert!(rebuilt.description.contains(changed));
+    assert!(rebuilt.keywords.is_empty(), "v3 不补造关键词");
 }
 #[tokio::test]
 async fn restore_marks_existing_index_stale_until_rebuild() {
@@ -326,8 +345,12 @@ async fn restore_raw_envelope_and_extra_uncommitted_block_are_rejected() {
             s.write_raw_chunk(&id, 2, &[message("uncommitted")])
                 .unwrap();
         } else {
-            let mut value: serde_json::Value =
-                serde_json::from_slice(&fs::read(&raw).unwrap()).unwrap();
+            // 新原文是根数组；这里专门构造仍可读取的旧信封，再逐一破坏归属字段。
+            let mut value = json!({
+                "kind":"messages", "session_id":id, "chunk":"1", "messages":[message("rawmarker")]
+            });
+            write(&raw, value.clone());
+            assert_eq!(s.read_raw_chunk(&id, 1).unwrap().len(), 1);
             let (key, value_new) = match damage {
                 "owner" => ("session_id", json!("other")),
                 "kind" => ("kind", json!("other")),
@@ -356,6 +379,7 @@ async fn restore_rolled_chunk_and_tool_dependencies_are_required() {
             data.super_compressed = Some(crate::session::SuperChunk {
                 schema_version: 1,
                 chunk: "merged_1_1".into(),
+                overview: vec!["保留已滚出的阶段主线".into()],
                 merged_from_chunks: vec!["1".into()],
                 ..Default::default()
             });
@@ -372,7 +396,12 @@ async fn restore_rolled_chunk_and_tool_dependencies_are_required() {
             if let Message::Tool { artifact, .. } = &mut entry {
                 *artifact = Some(reference);
             }
-            data.messages.push(entry);
+            let call = serde_json::from_value(json!({
+                "role":"assistant", "time":"t", "content":"",
+                "tool_calls":[{"id":"orphan", "name":"read_file", "arguments":{}}]
+            }))
+            .unwrap();
+            data.messages.extend([message("查阅原件"), call, entry]);
             s.session_path()
                 .join("artifacts")
                 .join(&data.id)
@@ -380,6 +409,13 @@ async fn restore_rolled_chunk_and_tool_dependencies_are_required() {
         };
         s.write_current(&data).unwrap();
         let backup = svc.run(req(BACK), |_| {}).await.unwrap();
+        assert_eq!(
+            backup.status,
+            RunStatus::Ok,
+            "{damage}: {:?}",
+            backup.steps[0].errors
+        );
+        assert!(backup.backup_path.is_some());
         let missing_before = fs::read(&missing).unwrap();
         fs::remove_file(&missing).unwrap();
         let before = fs::read(s.current_file()).unwrap();
@@ -535,6 +571,20 @@ fn rolling_history(s: &FileSessionStore) -> PathBuf {
     merged
 }
 
+// 构造旧版仅含主文件的摘要备份，确保恢复预检仍实际核对合并前缀依赖。
+// 新版维护还会备份数字原文，此类原件只供查阅，不得绕过恢复路径白名单。
+fn backup_rolling_summary(s: &FileSessionStore) -> &'static str {
+    let id = "old-rolling-summary";
+    let root = s.config.get().data_root();
+    let mut writer = crate::maintenance::backup::BackupWriter::new(
+        root.join("maintenance/backups").join(id),
+        root,
+    );
+    writer.backup(&s.current_file()).unwrap();
+    writer.publish().unwrap();
+    id
+}
+
 #[tokio::test]
 async fn verified_rolling_prefix_survives_backfill_restore_and_reindex() {
     let (_f, s, svc) = setup();
@@ -546,9 +596,19 @@ async fn verified_rolling_prefix_survives_backfill_restore_and_reindex() {
     assert!(plan.notes.join(" ").contains("旧版合并摘要"));
     assert_eq!(fs::read(s.current_file()).unwrap(), current);
     assert!(svc.backups().is_empty());
+    let summary_backup = backup_rolling_summary(&s);
     let report = svc.run(req(BACK), |_| {}).await.unwrap();
     assert_eq!(report.status, RunStatus::Ok);
     assert_eq!(report.steps[0].skipped, 0);
+    let originals = Path::new(report.backup_path.as_ref().unwrap());
+    assert_eq!(
+        fs::read(originals.join("memory/session/current/main.json")).unwrap(),
+        current
+    );
+    assert!(svc
+        .backups()
+        .iter()
+        .any(|entry| entry.run_id == report.run_id));
     let checked = svc.plan(&[BACK.into()], None).unwrap();
     assert_eq!(checked.state, ItemState::Ok);
     assert_eq!(checked.items, 0);
@@ -577,8 +637,15 @@ async fn verified_rolling_prefix_survives_backfill_restore_and_reindex() {
         .unwrap()
         .is_none());
     assert!(s.vector.get(&format!("{id}_chunk_1")).unwrap().is_none());
-    assert!(svc.restore(&report.run_id).await.unwrap().errors.is_empty());
+    let converted = fs::read(s.current_file()).unwrap();
+    let raw = s.history_dir().join(&id).join("raw/1.json");
+    let converted_raw = fs::read(&raw).unwrap();
+    assert!(rejected(svc.restore(&report.run_id).await));
+    assert_eq!(fs::read(s.current_file()).unwrap(), converted);
+    assert_eq!(fs::read(&raw).unwrap(), converted_raw);
+    assert!(svc.restore(summary_backup).await.unwrap().errors.is_empty());
     assert_eq!(fs::read(s.current_file()).unwrap(), current);
+    assert_eq!(fs::read(&raw).unwrap(), converted_raw);
     assert_eq!(fs::read(&merged).unwrap(), before);
     assert!(!s.history_dir().join(&id).join("chunks/1.json").exists());
 }
@@ -587,14 +654,16 @@ async fn verified_rolling_prefix_survives_backfill_restore_and_reindex() {
 async fn rolling_prefix_restore_requires_evidence_and_full_archive_takes_precedence() {
     let (_f, s, svc) = setup();
     let merged = rolling_history(&s);
+    let summary_backup = backup_rolling_summary(&s);
     let report = svc.run(req(BACK), |_| {}).await.unwrap();
     assert_eq!(report.status, RunStatus::Ok);
     let current = fs::read(s.current_file()).unwrap();
     let before = fs::read(&merged).unwrap();
     fs::remove_file(&merged).unwrap();
-    assert!(rejected(svc.restore(&report.run_id).await));
+    assert!(rejected(svc.restore(summary_backup).await));
     assert_eq!(fs::read(s.current_file()).unwrap(), current);
     fs::write(&merged, before).unwrap();
+    assert!(svc.restore(summary_backup).await.unwrap().errors.is_empty());
     let mut data = s.read_current().unwrap();
     data.status = crate::session::SessionStatus::Archived;
     s.write_session_index(&data).unwrap();

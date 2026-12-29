@@ -18,7 +18,7 @@ struct ConfigState {
     runtime: AppConfig,
     recovery: Option<String>,
     isolated_boot: bool,
-    default_inbound_layout: bool,
+    inbound_legacy_roots: Vec<PathBuf>,
 }
 
 impl ConfigStore {
@@ -36,22 +36,12 @@ impl ConfigStore {
 
     pub fn load() -> Result<Self> {
         let path = super::paths::locate_config()?;
-        let first =
-            matches!(fs::metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         // loader 只负责首次独占创建和格式兼容，不把环境值混进持久快照。
         let _ = loader::load()?;
         let original = fs::read(&path).context("读取配置原件失败")?;
         let mut cfg = parse(&original, absolute(&path, &std::env::current_dir()?))?;
         cfg.runtime_status = None;
-        let store = Self::build(cfg, Some(original), None);
-        if first && store.inner.lock().unwrap().default_inbound_layout {
-            let cfg = store.get();
-            if matches!(fs::metadata(cfg.data_root()), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                crate::channel::common::inbound::confirm_layout(&cfg.data_root(), &[])?;
-            }
-        }
-        Ok(store)
+        Ok(Self::build(cfg, Some(original), None))
     }
 
     /// 注入可信内存配置；不读取可能指向正式配置的内容。
@@ -72,8 +62,6 @@ impl ConfigStore {
     fn build(mut config: AppConfig, original: Option<Vec<u8>>, recovery: Option<String>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         config.config_path = absolute(&config.config_path, &cwd);
-        let default_inbound_layout =
-            config.paths.data_root.as_os_str().is_empty() || config.paths.data_root.is_relative();
         let unsupported = config.vector.backend != VectorBackend::Memory;
         let isolated_boot = recovery.is_some() || unsupported;
         let mut runtime = config.clone();
@@ -93,6 +81,17 @@ impl ConfigStore {
             runtime.search.enabled = false;
             runtime.heart.telemetry_enabled = false;
         }
+        // 固定本次启动的已知位置，切换工作目录不改变后续收信的发现范围。
+        let mut inbound_legacy_roots = vec![cwd];
+        for root in [
+            config.config_path.parent().map(PathBuf::from),
+            runtime.data_root().parent().map(PathBuf::from),
+            std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
+        ].into_iter().flatten() {
+            if !inbound_legacy_roots.contains(&root) {
+                inbound_legacy_roots.push(root);
+            }
+        }
         Self {
             inner: Arc::new(Mutex::new(ConfigState {
                 persisted: config,
@@ -100,7 +99,7 @@ impl ConfigStore {
                 runtime,
                 recovery,
                 isolated_boot,
-                default_inbound_layout,
+                inbound_legacy_roots,
             })),
         }
     }
@@ -230,16 +229,10 @@ impl ConfigStore {
 
     pub fn inbound_store(&self) -> crate::channel::common::inbound::InboundStore {
         let state = self.inner.lock().unwrap();
-        crate::channel::common::inbound::InboundStore::with_continuity(
+        crate::channel::common::inbound::InboundStore::with_auto_layout(
             &state.runtime.data_root(),
-            state.default_inbound_layout,
+            state.inbound_legacy_roots.clone(),
         )
-    }
-
-    pub fn confirm_inbound_layout(&self, roots: &[PathBuf]) -> Result<()> {
-        self.ensure_ready()?;
-        let state = self.inner.lock().unwrap();
-        crate::channel::common::inbound::confirm_layout(&state.runtime.data_root(), roots)
     }
 
     pub fn validate(&self) -> Vec<String> {
@@ -310,9 +303,14 @@ fn status(state: &ConfigState) -> ConfigRuntimeStatus {
         || pending.paths.file_root != state.runtime.paths.file_root
         || pending.tools.workspace_roots != state.runtime.tools.workspace_roots
         || pending.vision.ocr.model_dir != state.runtime.vision.ocr.model_dir;
-    let inbound_confirmation_required = state.default_inbound_layout
-        && !state.isolated_boot
-        && crate::channel::common::inbound::layout_needs_confirmation(&state.runtime.data_root());
+    let inbound_storage_error = if !state.isolated_boot
+        && (state.persisted.feishu.enabled || state.persisted.qq.enabled) {
+        crate::channel::common::inbound::storage_error(
+            &state.runtime.data_root(), &state.inbound_legacy_roots,
+        )
+    } else {
+        None
+    };
     let mut messages = Vec::new();
     if state.recovery.is_some() {
         messages.push("配置读取或完整性核对失败，已保全原件并暂停保存；请修复后重新读取");
@@ -322,9 +320,6 @@ fn status(state: &ConfigState) -> ConfigRuntimeStatus {
     }
     if restart_required {
         messages.push("配置路径或启动依赖待重启生效，当前不会自动搬移资料");
-    }
-    if inbound_confirmation_required {
-        messages.push("旧版入站领取位置待核对，渠道消息处理已暂停；请在设置确认所有旧启动目录");
     }
     let environment_credentials = [
         "AVALON_LLM_API_KEY",
@@ -343,7 +338,7 @@ fn status(state: &ConfigState) -> ConfigRuntimeStatus {
         isolated_boot: state.isolated_boot,
         restart_required,
         message: messages.join("；"),
-        inbound_confirmation_required,
+        inbound_storage_error,
         environment_credentials,
     }
 }

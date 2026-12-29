@@ -17,6 +17,7 @@ mod restore;
 pub(crate) mod maintenance_ops;
 mod migration;
 mod recall;
+pub(crate) mod turns;
 #[cfg(test)]
 mod recovery_tests;
 
@@ -236,8 +237,27 @@ impl SessionStore for FileSessionStore {
     }
 
     fn update_current_session(&self, chat_history: &[Message]) -> Result<()> {
+        self.update_current_with_usage(chat_history, None)
+    }
+
+    fn update_current_with_usage(
+        &self,
+        messages: &[Message],
+        usage: Option<(&str, &crate::llm::TokenUsage)>,
+    ) -> Result<()> {
         let mut data = self.ensure_active()?;
-        data.messages.extend_from_slice(chat_history);
+        data.messages.extend_from_slice(messages);
+        if let Some((model, usage)) = usage.filter(|(model, u)| !model.is_empty() && u.valid_anchor()) {
+            data.stats = SessionStats {
+                last_input_tokens: usage.input_tokens as usize,
+                last_output_tokens: usage.output_tokens as usize,
+                last_model: model.to_owned(),
+                last_request_at: chrono::Local::now().to_rfc3339(),
+            };
+        } else if !messages.is_empty() {
+            data.stats.last_input_tokens = 0;
+            data.stats.last_output_tokens = 0;
+        }
         self.write_current(&data)
     }
 
@@ -466,12 +486,12 @@ pub(crate) struct RawChunkFile<M = Message> {
     artifact_ids: Vec<String>,
 }
 
-/// raw 文件内容：信封（新）或裸消息数组（旧）
+/// 新原始块直接保存轮次数组，同时兼容旧消息数组和旧信封。
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, bound(deserialize = "M: serde::de::DeserializeOwned + From<Message>"))]
 pub(crate) enum RawChunkContent<M = Message> {
     Envelope(RawChunkFile<M>),
-    Legacy(Vec<M>),
+    Legacy(#[serde(deserialize_with = "turns::deserialize_messages")] Vec<M>),
 }
 
 impl<M> RawChunkContent<M> {

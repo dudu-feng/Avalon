@@ -1,6 +1,5 @@
-import { useState } from 'react';
 import { Button, Card } from '../../../components/ui';
-import { confirmInboundStorage, reloadConfig } from '../../../lib/settingsApi';
+import { reloadConfig } from '../../../lib/settingsApi';
 import type { AppConfig } from '../../../types/config';
 import type { ConfirmState } from '../types';
 import styles from '../SettingsPage.module.css';
@@ -16,8 +15,6 @@ interface Props {
 
 export function ConfigRecoveryPanel({ config, dirty, saving, tab, onReload, requestConfirm }: Props) {
   const status = config.runtime_status;
-  const [roots, setRoots] = useState('');
-  const [confirmed, setConfirmed] = useState(false);
   if (!status) return null;
   if (status.recovery_required) {
     function reload() {
@@ -48,15 +45,9 @@ export function ConfigRecoveryPanel({ config, dirty, saving, tab, onReload, requ
       {credentials.length > 0 && <p className={styles.hint}>
         当前使用环境变量 {credentials.join('、')}。表单仅修改磁盘中的值，环境凭据仍优先。
       </p>}
-      {tab === 'channel' && (config.feishu.enabled || config.qq.enabled) && status.inbound_confirmation_required && (
-        <Card variant="sunken" title="确认旧版消息领取位置" description="为避免重复处理旧消息，渠道收信已暂停。桌面对话可正常使用。">
-          <p>请列出曾启动旧版 Avalon 的全部工作目录，每行一个绝对路径。无法确认所有位置时，请保留暂停状态。</p>
-          <div className={styles.subsection}>
-            <label>旧启动目录<br /><textarea rows={4} value={roots} onChange={e => { setRoots(e.currentTarget.value); setConfirmed(false); }} /></label>
-            <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.currentTarget.checked)} />我已保全并核对全部旧启动目录。留空表示确认没有旧记录。</label>
-            {dirty && <span>请先保存配置，再确认领取位置。</span>}
-            <div><Button disabled={!confirmed || saving || dirty} onClick={() => void onReload(() => confirmInboundStorage(roots.split(/\r?\n/).map(p => p.trim()).filter(Boolean)))}>确认领取位置</Button></div>
-          </div>
+      {tab === 'channel' && (config.feishu.enabled || config.qq.enabled) && status.inbound_storage_error && (
+        <Card variant="sunken" title="渠道消息去重记录暂不可用" description="渠道收信已暂停，桌面对话可正常使用。请恢复记录目录的访问权限后重启渠道。">
+          <p>{status.inbound_storage_error}</p>
         </Card>
       )}
     </>

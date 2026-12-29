@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::api::{valid_message_id, FeishuApi};
@@ -25,7 +25,7 @@ use crate::channel::delivery::{self, Outcome, Target};
 use crate::config::{FeishuConfig, FeishuSessionMode};
 use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
 use crate::file::{DesktopDelivery, FileSource, SaveRequest};
-use crate::session::MessageOrigin;
+use crate::session::{MessageOrigin, MessageSource, TrustLevel};
 use crate::vision::ChatAttachment;
 
 /// 统一模式下所有飞书消息共用的会话名。
@@ -99,22 +99,15 @@ impl IncomingMessage {
         sanitize_channel(&format!("feishu_chat_{}", self.chat_id))
     }
 
-    /// 落盘用的结构化来源信息。
-    ///
-    /// 只存 open_id 不查通讯录 —— 姓名交给通讯录工具按需维护；
-    /// 可信级别由 engine 在构造工具上下文前结合通讯录判定。
-    /// sender_id 是带渠道前缀的规范 id（feishu:ou_xxx）；sender 保留裸 open_id
-    /// 兼容旧会话。content_type 等旧字段进 extra，不进入模型正文。
+    /// 身份只取平台 open_id，不把缺失的 chat_type 推断为私聊。
     fn origin(&self) -> MessageOrigin {
-        MessageOrigin::from_value(json!({
-            "source": "feishu",
-            "message_id": self.message_id,
-            "chat_id": self.chat_id,
-            "chat_type": self.chat_type,
-            "sender": self.sender_open_id,
-            "sender_id": format!("feishu:{}", self.sender_open_id),
-            "content_type": self.message_type,
-        }))
+        MessageOrigin {
+            message_id: (!self.message_id.is_empty()).then(|| self.message_id.clone()),
+            chat_id: Some(self.chat_id.clone()),
+            chat_type: self.chat_type.clone(),
+            sender_id: (!self.sender_open_id.is_empty()).then(|| self.sender_open_id.clone()),
+            ..MessageOrigin::new(MessageSource::Feishu, TrustLevel::Unknown)
+        }
     }
 }
 
@@ -432,22 +425,13 @@ impl MessageHandler {
             },
         );
 
-        // 图片消息没有文字：给模型和会话补一句占位，否则历史里只剩一个附件
-        let mut history_text = if msg.text.trim().is_empty() {
-            "发来一张图片".to_string()
-        } else {
-            msg.text.clone()
-        };
+        // 纯图允许空正文；下载提示只给当轮模型，不写进用户原文。
+        let mut model_text = msg.text.clone();
         let mut attachments = pending;
         if let Some(image_key) = &msg.image_key {
             match self.save_image(msg, image_key).await {
                 Ok(path) => attachments.push(ChatAttachment { path }),
-                Err(e) => {
-                    // 下载/落盘失败不丢整条消息：把原因写进正文，用户知道发生了什么
-                    let note = format!("[图片下载失败：{e:#}]");
-                    history_text.push_str("\n\n");
-                    history_text.push_str(&note);
-                }
+                Err(_) => model_text.push_str("\n\n[图片下载失败，请重新发送]"),
             }
         }
 
@@ -460,12 +444,10 @@ impl MessageHandler {
             Vec::new()
         };
         let input = UserInput {
-            for_model: &history_text,
-            for_history: &history_text,
-            meta: Some(msg.origin()),
+            for_model: &model_text,
             attachments,
             delivery_files,
-            image_acknowledgements: Vec::new(),
+            ..UserInput::plain(&msg.text)
         };
 
         // Done 有独立的单次有界通道，不能排在卡片 HTTP 或引擎后置压缩之后。
@@ -692,6 +674,7 @@ impl MessageHandler {
 mod pending_tests {
     use super::*;
     use crate::channel::common::pending::PENDING_IMAGE_TTL;
+    use serde_json::json;
 
     fn incoming(chat_id: &str, chat_type: Option<&str>, message_id: &str) -> IncomingMessage {
         let mut event = json!({"event": {
@@ -702,6 +685,20 @@ mod pending_tests {
             event["event"]["message"]["chat_type"] = json!(chat_type);
         }
         MessageHandler::parse_message(&event, "").unwrap()
+    }
+
+    #[test]
+    fn origin_keeps_only_platform_identity_and_reply_anchor() {
+        let mut msg = incoming("oc_private", Some("p2p"), "om_original");
+        msg.sender_open_id = "ou_user".into();
+        let origin = msg.origin();
+        assert_eq!(origin.source, MessageSource::Feishu);
+        assert_eq!(origin.trust, TrustLevel::Unknown);
+        assert_eq!(origin.sender_id.as_deref(), Some("ou_user"));
+        assert_eq!(origin.message_id.as_deref(), Some("om_original"));
+        assert_eq!(origin.chat_id.as_deref(), Some("oc_private"));
+        assert_eq!(origin.chat_type.as_deref(), Some("p2p"));
+        assert!(origin.extra.is_empty());
     }
 
     #[test]

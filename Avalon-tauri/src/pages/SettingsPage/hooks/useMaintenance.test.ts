@@ -11,7 +11,7 @@ vi.mock('react', () => ({
 }));
 vi.mock('../../../lib/maintenanceApi', () => ({
   getMaintenanceHistory: vi.fn(), getMaintenanceBackups: vi.fn(), planMaintenance: vi.fn(),
-  runMaintenance: vi.fn(), cancelMaintenance: vi.fn(), restoreMaintenanceBackup: vi.fn(),
+  runMaintenance: vi.fn(), cancelMaintenance: vi.fn(),
 }));
 vi.mock('../../../components/features/chat/useChatStore', () => ({ getChatStore: () => ({}) }));
 vi.mock('../../../components/features/chat/store/lifecycle', () => ({
@@ -60,6 +60,17 @@ it('结构无变化或向量来源缺失时不进入执行确认', async () => {
   await render().prepare(VECTOR);
   expect(confirm).not.toHaveBeenCalled();
   expect(render().result?.errors).toEqual(['缺少来源']);
+});
+
+it('会话原件可查阅，不显示旧结构恢复记录或提供恢复操作', async () => {
+  vi.mocked(api.getMaintenanceBackups).mockResolvedValueOnce([{ run_id: 'original' } as MaintenanceBackup]);
+  vi.mocked(api.getMaintenanceHistory).mockResolvedValueOnce([
+    { steps: ['maintenance.restore'] }, { steps: [STRUCTURE] }, { steps: [VECTOR] },
+  ] as never);
+  await render().loadHistory(true);
+  expect(render().runs.map(run => run.steps)).toEqual([[STRUCTURE], [VECTOR]]);
+  expect(render().backups[0].run_id).toBe('original');
+  expect(render()).not.toHaveProperty('restoreBackup');
 });
 
 it('展开记录才读取，收起后丢弃旧请求', async () => {

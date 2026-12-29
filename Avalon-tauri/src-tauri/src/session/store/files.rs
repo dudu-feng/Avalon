@@ -152,12 +152,16 @@ impl FileSessionStore {
     }
 
     pub(super) fn write_session_file(&self, path: &Path, data: &SessionData) -> Result<()> {
-        let mut value = serde_json::to_value(data).context("序列化会话失败")?;
-        // 同一会话的阅读投影未修改阶段时，沿用磁盘原形；追加/归档不能重新有损落盘。
+        // 同 ID 的活跃文件决定写入布局；旧文件只有手动维护才转换。
+        let mut previous = None;
+        let mut extensions = serde_json::Map::new();
         let current = self.current_file();
-        let mut sources = vec![current.as_path(), path];
-        sources.dedup();
-        for source in sources {
+        let index = self.history_dir().join(&data.id).join("index.json");
+        for source in [current.as_path(), index.as_path()] {
+            // 切换会话才需要从归档继承布局，正常写入不额外打开历史快照。
+            if source == index && path == current && previous.is_some() {
+                break;
+            }
             let bytes = match std::fs::read(source) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -167,20 +171,27 @@ impl FileSessionStore {
             if saved["id"].as_str() != Some(data.id.as_str()) {
                 continue;
             }
-            let projection: SessionData = serde_json::from_value(saved.clone())?;
-            let stage = serde_json::to_value(&projection.super_compressed)?;
-            if value["super_compressed"] == stage {
-                if let Some(raw) = saved.get("super_compressed") {
-                    value["super_compressed"] = raw.clone();
+            for (key, item) in saved.as_object().context("会话形状非法")? {
+                if !matches!(key.as_str(), "id"|"status"|"title"|"compress_round"|"compressed"|"super_compressed"|"messages"|"turns"|"stats") {
+                    extensions.entry(key.clone()).or_insert_with(|| item.clone());
                 }
             }
-            let object = value.as_object_mut().context("会话形状非法")?;
-            for (key, item) in saved.as_object().context("会话形状非法")? {
-                if !object.contains_key(key) {
-                    object.insert(key.clone(), item.clone());
-                }
+            previous.get_or_insert(saved);
+        }
+        let mut value = if previous.as_ref().is_some_and(|v| v.get("turns").is_none()) {
+            serde_json::to_value(data)?
+        } else {
+            super::turns::encode_session(data)
+                .context(SessionStructureError("无法按轮保存会话".into()))?
+        };
+        // 旧阶段的展示投影可能只取最后一项，追加消息不能以投影覆盖原件。
+        if let Some(stage) = previous.as_ref().and_then(|v| v.get("super_compressed")) {
+            let projection = crate::session::types::deserialize_super_compressed(stage)?;
+            if serde_json::to_value(projection)? == serde_json::to_value(&data.super_compressed)? {
+                value["super_compressed"] = stage.clone();
             }
         }
+        value.as_object_mut().context("会话形状非法")?.extend(extensions);
         self.write_atomic(path, &serde_json::to_vec_pretty(&value)?)
     }
 
@@ -201,7 +212,7 @@ impl FileSessionStore {
     }
 
     /// 发布新 raw 前固定旧记录的推定轮次，保留尾部、统计和未知字段。
-    pub(super) fn solidify_current_round(&self, data: &SessionData) -> Result<()> {
+    pub(super) fn solidify_current_round(&self, data: &SessionData) -> Result<bool> {
         let path = self.current_file();
         let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         anyhow::ensure!(
@@ -212,7 +223,7 @@ impl FileSessionStore {
             value["compress_round"] = serde_json::json!(data.compress_round);
             self.write_atomic(&path, &serde_json::to_vec_pretty(&value)?)?;
         }
-        Ok(())
+        Ok(value.get("turns").is_some())
     }
 
     pub(super) fn read_session_file(&self, path: &Path) -> Result<SessionData> {
@@ -221,17 +232,22 @@ impl FileSessionStore {
         let value: serde_json::Value = serde_json::from_str(&content).with_context(|| {
             SessionStructureError(format!("解析会话文件失败: {}", path.display()))
         })?;
-        self.parse_session_value(&value)
+        self.decode_session_file(value)
     }
 
     pub(super) fn parse_session_value(&self, value: &serde_json::Value) -> Result<SessionData> {
-        let mut data: SessionData = serde_json::from_value(value.clone())
-            .context(SessionStructureError("会话字段格式无效".into()))?;
+        self.decode_session_file(value.clone())
+    }
+
+    fn decode_session_file(&self, value: serde_json::Value) -> Result<SessionData> {
+        let infer_round = value.get("compress_round").is_none();
+        let mut data = super::turns::decode_session(value)
+            .map_err(|e| anyhow::anyhow!(SessionStructureError(format!("会话字段格式无效：{e:#}"))))?;
         if !data.id.is_empty() {
             ensure_safe_session_id(&data.id)?;
         }
         // 缺字段的旧记录以现有连续块推定；写回时保存推定轮次，避免默认为 0 后屏蔽历史。
-        if value.get("compress_round").is_none() && !data.id.is_empty() {
+        if infer_round && !data.id.is_empty() {
             let nums = self.raw_chunk_nums(&data.id)?;
             for (index, &n) in nums.iter().enumerate() {
                 anyhow::ensure!(

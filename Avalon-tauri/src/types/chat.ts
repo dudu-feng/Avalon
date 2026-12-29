@@ -22,12 +22,12 @@ export interface ChatAttachmentRef {
   path: string;
 }
 
-/** 落进 user 消息 meta.attachments 的附件快照（对齐后端 vision::Attachment） */
+/** 历史输入附件仅需路径和可选观察；其余字段兼容旧快照与即时上传。 */
 export interface MessageAttachment {
   path: string;
-  mime: string;
-  size: number;
-  sha256: string;
+  mime?: string;
+  size?: number;
+  sha256?: string;
   /** 原图尺寸；前端乐观渲染时可能尚未知，后端快照会补齐 */
   width?: number;
   height?: number;
@@ -279,7 +279,7 @@ export type ChatMessage =
       role: 'user';
       status: MessageStatus;
       content: string;
-      /** 本轮图片附件（历史消息从 meta.attachments 恢复） */
+      /** 本轮输入附件（历史消息从 meta.attachments 恢复） */
       attachments?: MessageAttachment[];
       deliveryFileNames?: string[];
       /** 消息来源（历史消息从 meta 恢复；统一时间线据此显示徽章） */

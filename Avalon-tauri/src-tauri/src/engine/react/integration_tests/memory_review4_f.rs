@@ -66,7 +66,7 @@ async fn manual_compression_keeps_diagnostics_private() {
         cfg.session_memory.preserve_recent_rounds = 0
     });
     f.session
-        .update_current_session(&[history::user_entry("oldmarker", None, "t")])
+        .update_current_session(&[desktop_input("oldmarker", "t")])
         .unwrap();
     let work = async {
         let error = f.session.compress_session().await.unwrap_err();
@@ -106,7 +106,7 @@ async fn false_success() {
         if preflight {
             fixture
                 .session
-                .update_current_session(&[history::user_entry("原文", None, "t")])
+                .update_current_session(&[desktop_input("原文", "t")])
                 .unwrap();
         }
         let tools = FixtureTools::default();
@@ -184,7 +184,7 @@ async fn review4_compression_error() {
     });
     fixture
         .session
-        .update_current_session(&[history::user_entry("oldmarker", None, "t")])
+        .update_current_session(&[desktop_input("oldmarker", "t")])
         .unwrap();
     let tools = FixtureTools::default();
     let (_stop, mut cancel) = watch::channel(false);

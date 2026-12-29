@@ -56,6 +56,21 @@ pub(super) fn mark_failed(message: &mut Message, error: &str) {
     }
 }
 
+/// 兼容历史视图的错误提示，轮次编码器会省略没有实际内容的占位响应。
+pub(super) fn failure_marker(origin: &MessageOrigin, error: &str) -> Message {
+    let mut message = Message::Assistant {
+        time: now_str(),
+        content: String::new(),
+        reasoning_content: None,
+        tool_calls: None,
+        token_usage: Default::default(),
+        model: String::new(),
+        origin: Some(origin.clone()),
+    };
+    mark_failed(&mut message, error);
+    message
+}
+
 /// 收尾时只保留能与真实工具结果配对的调用，避免下一次模型请求带上悬空调用。
 pub(super) fn mark_stopped(
     messages: &mut Vec<Message>,

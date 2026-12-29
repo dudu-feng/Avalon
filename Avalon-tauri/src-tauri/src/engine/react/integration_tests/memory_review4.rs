@@ -10,8 +10,8 @@ async fn legacy_window() {
         // 相同正文是合法的两个消息，不按正文去重。
         f.session
             .update_current_session(&[
-                history::user_entry("same", None, "t"),
-                history::user_entry("same", None, "t"),
+                desktop_input("same", "t"),
+                desktop_input("same", "t"),
             ])
             .unwrap();
         let root = f.config.get().session_path();

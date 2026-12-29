@@ -2,23 +2,22 @@
 //
 // 底层转录、提示词与结构化解析分别在 compress / prompt / llm 模块，本文件只负责读写时序。
 //
-// v2 要点：
+// v3 要点：
 // - 压缩前按 preserve_recent_rounds 保留最近 N 轮原文，只压缩更早的完整轮次；
-// - 普通块先 normalize，再写 raw、写 chunks 归档、写向量库；
+// - 普通块先校验，再写 raw、提交主文件、同步向量库；
 // - 阶段记忆只由旧阶段记忆 + 被滚出的普通块合并而成，不向量化、不进梦境；
 // - 被滚出的普通块归档到 history/{id}/chunks/{n}.json，但向量 doc 永久保留。
 
 use anyhow::Result;
 use serde_json::json;
 
-use super::{dedup_keep_order, extract_chunk_nums, FileSessionStore};
-use crate::llm::{CompressResult, CompressThread};
+use super::FileSessionStore;
+use crate::llm::{CompressResult, CompressThread, RollingResult};
 use crate::prompt::{build_compress_prompt, build_rolling_prompt};
-use crate::session::compress::{build_transcript, message_time_range};
-use crate::session::context::estimate_text_tokens;
-use crate::session::types::{
-    CompressedChunk, MemoryThread, Message, SessionData, SuperChunk,
+use crate::session::compress::{
+    build_transcript, format_time_range, message_time_range, parse_time_range,
 };
+use crate::session::types::{CompressedChunk, MemoryThread, Message, SessionData, SuperChunk};
 
 impl FileSessionStore {
     /// 会话压缩：在受保护的末尾消息之前，按最近 N 轮保留规则压缩旧轮次。
@@ -61,38 +60,30 @@ impl FileSessionStore {
         let result: CompressResult = client.compress(&system, &user).await?;
 
         // 3. 组装结构化压缩块并规范化
-        let round = data.compress_round + 1;
-        let mut chunk = CompressedChunk {
-            schema_version: 2,
-            chunk: round.to_string(),
-            title: result.title,
-            summary: result.summary,
-            keywords: result.keywords,
-            merged_from_chunks: Vec::new(),
-            facts: result.facts,
-            decisions: result.decisions,
-            open_tasks: result.open_tasks,
-            tool_outcomes: result.tool_outcomes,
-            source_message_ids: vec![format!("#1..#{}", to_compress.len())],
-            time_range: message_time_range(&to_compress).or(result.time_range),
-            token_count: Some(estimate_text_tokens(&transcript)),
-        };
-        chunk.normalize();
-
-        // 空结果不能清空原消息，否则会话内容会静默丢失
-        if chunk.is_empty() {
+        let round = data
+            .compress_round
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("块号溢出"))?;
+        let Some(chunk) = generated_chunk(round, &to_compress, result)? else {
             log::warn!(target: "session", "压缩结果为空，保留原消息不落盘。");
             return Ok(false);
-        }
+        };
 
-        self.solidify_current_round(&data)?;
+        let uses_turns = self.solidify_current_round(&data)?;
         data.compress_round = round;
         data.compressed.push(chunk.clone());
 
-        // 4. 写 raw（全部被压缩消息，带元信息）
-        self.write_raw_chunk(&data.id, round, &to_compress)?;
+        // 4. 原始块跟随主文件布局，不能凭第一条消息的运行 ID 推断格式。
+        if uses_turns {
+            self.write_raw_chunk(&data.id, round, &to_compress)?;
+        } else {
+            self.write_legacy_raw_chunk(&data.id, round, &to_compress)?;
+        }
         #[cfg(test)]
-        if self.interrupt_after_raw.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if self
+            .interrupt_after_raw
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             anyhow::bail!("测试中断：raw 已发布，current 尚未提交");
         }
 
@@ -101,7 +92,11 @@ impl FileSessionStore {
         data.stats.last_input_tokens = 0;
         data.stats.last_output_tokens = 0;
         if let Err(error) = self.write_current(&data) {
-            let path = self.history_dir().join(&data.id).join("raw").join(format!("{round}.json"));
+            let path = self
+                .history_dir()
+                .join(&data.id)
+                .join("raw")
+                .join(format!("{round}.json"));
             // 只移除本次创建且尚未提交的块；失败遗留由下一次受控压缩隔离。
             if let Err(cleanup) = std::fs::remove_file(path) {
                 log::warn!(target: "session", "未提交块清理失败: {cleanup}");
@@ -114,13 +109,12 @@ impl FileSessionStore {
         let doc_text = chunk.index_text();
         if !doc_text.is_empty() {
             let doc_id = format!("{}_chunk_{round}", data.id);
-            let timestamp = self.doc_timestamp(&data.id);
             if let Err(e) = self.vector.insert_indexed(
                 &doc_id,
                 &chunk.embed_text(),
                 &doc_text,
                 &chunk.keywords,
-                &timestamp,
+                chunk.time_range.as_deref().unwrap_or_default(),
             ) {
                 log::warn!(target: "session", "压缩块同步向量库失败（不影响压缩结果）: {e:#}");
             }
@@ -153,13 +147,12 @@ impl FileSessionStore {
             return Ok(());
         }
 
-        let old_stage = data.super_compressed.clone();
-        let old_chunks: Vec<CompressedChunk> = data.compressed[..merge_batch].to_vec();
-        let recent_chunks: Vec<CompressedChunk> = data.compressed[merge_batch..].to_vec();
-
+        let merged_from = rolling_sources(data, merge_batch)?;
+        let old_stage = data.super_compressed.as_ref();
+        let old_chunks = &data.compressed[..merge_batch];
         let payload = json!({
-            "old_stage": old_stage.as_ref().map(stage_payload),
-            "new_chunks": old_chunks.iter().map(chunk_payload).collect::<Vec<_>>(),
+            "old_stage": old_stage.map(stage_payload),
+            "new_chunks": old_chunks.iter().map(CompressedChunk::to_v3_value).collect::<Result<Vec<_>>>()?,
         });
         let (system, user) = build_rolling_prompt(&payload.to_string());
 
@@ -169,96 +162,66 @@ impl FileSessionStore {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("未配置活跃模型（active_model 无效）"))?;
         let client = self.llm.client(model, cfg.llm.clone());
-        let merged_result: CompressResult = match client.compress(&system, &user).await {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!(target: "session", "阶段记忆调用失败: {e}");
-                return Ok(());
-            }
-        };
-
-        // 来源块：旧阶段记忆覆盖的块 + 本次合并的块
-        let mut merged_from: Vec<String> = Vec::new();
-        if let Some(stage) = &old_stage {
-            if stage.merged_from_chunks.is_empty() {
-                merged_from.push(stage.chunk.clone());
-            } else {
-                merged_from.extend(stage.merged_from_chunks.iter().cloned());
-            }
-        }
-        merged_from.extend(old_chunks.iter().map(|c| c.chunk.clone()));
-        dedup_keep_order(&mut merged_from);
-
-        // 覆盖范围包含旧阶段记忆代表的更早块，避免编号只显示本次合并的尾部
-        let nums: Vec<u64> = merged_from
-            .iter()
-            .flat_map(|c| extract_chunk_nums(c))
-            .collect();
-        let start = nums.iter().min().copied().unwrap_or(1);
-        let end = nums.iter().max().copied().unwrap_or(merge_batch as u64);
-        let merged_num = format!("merged_{start}_{end}");
-
-        let merged_stage = merge_stage_chunk(
-            merged_num.clone(),
-            old_stage.as_ref(),
-            &old_chunks,
-            merged_result,
-            merged_from,
-        );
-        if merged_stage.is_empty() {
-            log::warn!(target: "session", "阶段记忆结果为空，保留原压缩块不更新。");
-            return Ok(());
-        }
+        let result = client.roll_stage(&system, &user).await?;
+        let merged_stage = merge_stage_chunk(old_stage, old_chunks, result, merged_from);
+        let merged_num = merged_stage.chunk.clone();
+        let mut raw = merged_stage.to_v3_value()?;
 
         // 归档旧普通块：写 chunks/{chunk}.json，向量 doc 保留供检索
-        self.archive_chunks(&data.id, &old_chunks)?;
+        self.archive_chunks(&data.id, old_chunks)?;
 
         // 所有来源块已经安全归档；current 提交失败时仍保留原内存快照。
         let mut next = data.clone();
-        next.super_compressed = Some(merged_stage.clone());
-        next.compressed = recent_chunks;
+        next.super_compressed = Some(merged_stage);
+        next.compressed.drain(..merge_batch);
+        next.stats.last_input_tokens = 0;
+        next.stats.last_output_tokens = 0;
         self.write_current(&next)?;
         *data = next;
 
-        // 写 raw（stage_memory）：保存本次滚动输入与输出，便于追溯
-        let raw_dir = self.history_dir().join(&data.id).join("raw");
-        if std::fs::create_dir_all(&raw_dir).is_ok() {
-            let raw = json!({
-                "type": "stage_memory",
-                "created_at": chrono::Local::now().to_rfc3339(),
-                "merged_from_chunks": merged_stage.merged_from_chunks,
-                "title": merged_stage.title,
-                "overview": merged_stage.overview,
-                "durable_facts": merged_stage.durable_facts,
-                "threads": merged_stage.threads,
-                "keywords": merged_stage.keywords,
-                "time_range": merged_stage.time_range,
-            });
-            if let Ok(content) = serde_json::to_string_pretty(&raw) {
-                let _ = std::fs::write(raw_dir.join(format!("{merged_num}.json")), content);
-            }
+        // 追溯记录不能覆盖旧版 merged_summary；它不是普通摘要的替代来源。
+        let path = self
+            .history_dir()
+            .join(&data.id)
+            .join("raw")
+            .join(format!("{merged_num}.json"));
+        raw["type"] = json!("stage_memory");
+        raw["created_at"] = json!(chrono::Local::now().to_rfc3339());
+        if let Ok(file) = std::fs::File::create_new(path) {
+            let _ = serde_json::to_writer_pretty(file, &raw);
         }
 
         log::info!(target: "session",
-            "[StageMemory] 旧阶段记忆 + {} 个块 → {merged_num}（覆盖 {start}~{end}，compressed 剩余 {} 块）",
-            old_chunks.len(),
+            "[StageMemory] 旧阶段记忆 + {merge_batch} 个块 → {merged_num}（compressed 剩余 {} 块）",
             data.compressed.len()
         );
         Ok(())
     }
 
     /// 归档普通块到 history/{id}/chunks/{chunk}.json。
-    pub(super) fn archive_chunks(&self, session_id: &str, chunks: &[CompressedChunk]) -> Result<()> {
+    pub(super) fn archive_chunks(
+        &self,
+        session_id: &str,
+        chunks: &[CompressedChunk],
+    ) -> Result<()> {
         let chunk_dir = self.history_dir().join(session_id).join("chunks");
         std::fs::create_dir_all(&chunk_dir)
             .map_err(|e| anyhow::anyhow!("创建 chunks 目录失败: {}: {e}", chunk_dir.display()))?;
         for chunk in chunks {
             let path = chunk_dir.join(format!("{}.json", chunk.chunk));
-            let content = serde_json::to_string_pretty(chunk)
-                .map_err(|e| anyhow::anyhow!("序列化归档块失败: {e}"))?;
+            // 旧会话在正常聊天中不迁移，避免失败重试时内嵌块与归档块版本冲突。
+            let value = if chunk.schema_version >= 3 {
+                chunk.to_v3_value()?
+            } else {
+                serde_json::to_value(chunk)?
+            };
+            let content = serde_json::to_string_pretty(&value)?;
             if path.try_exists()? {
                 let saved: CompressedChunk = serde_json::from_slice(&std::fs::read(&path)?)?;
-                anyhow::ensure!(serde_json::to_value(&saved)? == serde_json::to_value(chunk)?, "归档块冲突，原件已保留");
+                anyhow::ensure!(
+                    serde_json::to_value(&saved)? == serde_json::to_value(chunk)?,
+                    "归档块冲突，原件已保留"
+                );
                 continue;
             }
             self.write_atomic(&path, content.as_bytes())?;
@@ -401,214 +364,179 @@ mod tests {
     }
 }
 
-/// 普通压缩块 → 阶段记忆提示词的结构化载荷
-fn chunk_payload(chunk: &CompressedChunk) -> serde_json::Value {
-    json!({
-        "chunk": chunk.chunk,
-        "title": chunk.effective_title(),
-        "summary": chunk.summary,
-        "keywords": chunk.keywords,
-        "facts": chunk.facts,
-        "decisions": chunk.decisions,
-        "open_tasks": chunk.open_tasks,
-        "tool_outcomes": chunk.tool_outcomes,
-        "time_range": chunk.time_range,
+/// 只对新生成的块应用预算，超限时跳过整条，不截断条件、否定和错误码。
+fn generated_chunk(
+    round: usize,
+    messages: &[Message],
+    result: CompressResult,
+) -> Result<Option<CompressedChunk>> {
+    fn items(values: Vec<String>) -> impl Iterator<Item = String> {
+        values.into_iter().map(|s| s.trim().to_owned()).filter(|s| {
+            !s.is_empty() && !matches!(s.as_str(), "无" | "暂无" | "略" | "无内容" | "null" | "N/A")
+        })
+    }
+    let mut summary = items(result.summary).chain(items(result.tool_outcomes));
+    let Some(first) = summary.next() else {
+        return Ok(None);
+    };
+    let title = result.title.trim();
+    let title: String = (if title.is_empty() {
+        first.as_str()
+    } else {
+        title
     })
+    .chars()
+    .take(30)
+    .collect();
+    let mut remaining = 1800usize
+        .checked_sub(title.chars().count() + first.chars().count())
+        .ok_or_else(|| anyhow::anyhow!("摘要首条超过生成预算，保留原文"))?;
+    let mut chunk = CompressedChunk {
+        schema_version: 3,
+        chunk: round.to_string(),
+        title,
+        summary: vec![first],
+        time_range: message_time_range(messages),
+        ..Default::default()
+    };
+    let mut add = |dest: &mut Vec<String>, item: String| {
+        let size = item.chars().count();
+        if size <= remaining && !dest.contains(&item) {
+            remaining -= size;
+            dest.push(item);
+        }
+    };
+    for decision in items(result.decisions) {
+        add(&mut chunk.facts, format!("已决定：{decision}"));
+    }
+    for fact in items(result.facts) {
+        add(&mut chunk.facts, fact);
+    }
+    for task in items(result.open_tasks) {
+        add(&mut chunk.open_tasks, task);
+    }
+    for item in summary {
+        add(&mut chunk.summary, item);
+    }
+    for keyword in items(result.keywords) {
+        if chunk.keywords.len() == 12 {
+            break;
+        }
+        add(&mut chunk.keywords, keyword);
+    }
+    Ok(Some(chunk))
 }
 
-/// 旧阶段记忆 → 提示词载荷
+/// 核对整个已提交边界，既不能由块名补造来源，也不能将近期窗口计入阶段。
+fn rolling_sources(data: &SessionData, batch: usize) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        batch > 0 && batch <= data.compressed.len(),
+        "阶段滚动批次无效"
+    );
+    let mut sources = Vec::new();
+    if let Some(stage) = &data.super_compressed {
+        stage.validate_sources()?;
+        sources.clone_from(&stage.merged_from_chunks);
+    }
+    let previous = sources.len();
+    anyhow::ensure!(
+        previous + data.compressed.len() == data.compress_round,
+        "阶段来源与已提交块数不符"
+    );
+    for (i, chunk) in data.compressed.iter().enumerate() {
+        anyhow::ensure!(
+            chunk.chunk == (previous + i + 1).to_string() && chunk.merged_from_chunks.is_empty(),
+            "普通块来源不连续或含旧合并来源"
+        );
+        if i < batch {
+            sources.push(chunk.chunk.clone());
+        }
+    }
+    Ok(sources)
+}
+
+/// 旧阶段仍将标题和关键词送入更新，v3 不再生成、累积这些字段。
 fn stage_payload(stage: &SuperChunk) -> serde_json::Value {
-    json!({
+    let mut payload = json!({
         "chunk": stage.chunk,
-        "title": stage.title,
         "overview": stage.overview,
         "durable_facts": stage.durable_facts,
         "threads": stage.threads,
-        "keywords": stage.keywords,
         "time_range": stage.time_range,
-    })
+    });
+    if !stage.title.trim().is_empty() {
+        payload["title"] = json!(stage.title);
+    }
+    if !stage.keywords.is_empty() {
+        payload["keywords"] = json!(stage.keywords);
+    }
+    payload
 }
 
-/// 组装阶段记忆：模型输出优先，缺项时回退到旧阶段记忆 + 被合并块的字段拼接。
+/// 模型必须明确给出三个数组；空事实、空线索即代表已撤销或已结束。
 fn merge_stage_chunk(
-    chunk: String,
-    old_stage: Option<&SuperChunk>,
-    old_chunks: &[CompressedChunk],
-    result: CompressResult,
-    merged_from: Vec<String>,
+    old: Option<&SuperChunk>,
+    chunks: &[CompressedChunk],
+    result: RollingResult,
+    sources: Vec<String>,
 ) -> SuperChunk {
-    let fallback_overview = || -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        if let Some(stage) = old_stage {
-            out.extend(stage.overview.iter().cloned());
-        }
-        for c in old_chunks {
-            for item in &c.summary {
-                out.push(item.clone());
-            }
-        }
-        dedup_keep_order(&mut out);
-        out.truncate(4);
-        out
-    };
-    let fallback_facts = || -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        if let Some(stage) = old_stage {
-            out.extend(stage.durable_facts.iter().cloned());
-        }
-        for c in old_chunks {
-            out.extend(c.facts.iter().cloned());
-            out.extend(c.decisions.iter().cloned());
-        }
-        dedup_keep_order(&mut out);
-        out.truncate(10);
-        out
-    };
-    let fallback_threads = || -> Vec<MemoryThread> {
-        let mut out: Vec<MemoryThread> = Vec::new();
-        if let Some(stage) = old_stage {
-            out.extend(stage.threads.iter().cloned());
-        }
-        for c in old_chunks {
-            for task in &c.open_tasks {
-                out.push(MemoryThread {
-                    topic: task.clone(),
-                    state: String::new(),
-                });
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|t| seen.insert((t.topic.clone(), t.state.clone())));
-        out.truncate(6);
-        out
-    };
-    let fallback_keywords = || -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        if let Some(stage) = old_stage {
-            out.extend(stage.keywords.iter().cloned());
-        }
-        for c in old_chunks {
-            out.extend(c.keywords.iter().cloned());
-        }
-        dedup_keep_order(&mut out);
-        out.truncate(20);
-        out
-    };
-
-    // 解析失败时 from_fallback_text 也会给出 title/summary；阶段记忆字段全空时
-    // 视为模型未产出有效阶段结果，标题也回退到来源块，避免把 JSON 片段当标题。
-    let model_has_stage =
-        !result.overview.is_empty() || !result.durable_facts.is_empty() || !result.threads.is_empty();
-    let title = if model_has_stage && !result.title.trim().is_empty() {
-        result.title
-    } else {
-        old_stage
-            .map(|s| s.title.clone())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| old_chunks.first().map(|c| c.effective_title()))
-            .unwrap_or_default()
-    };
-    let overview = if result.overview.is_empty() {
-        fallback_overview()
-    } else {
-        result.overview
-    };
-    let durable_facts = if result.durable_facts.is_empty() {
-        fallback_facts()
-    } else {
-        result.durable_facts
-    };
-    let threads = if result.threads.is_empty() {
-        fallback_threads()
-    } else {
-        result
+    let dates = old
+        .into_iter()
+        .map(|s| s.time_range.as_deref())
+        .chain(chunks.iter().map(|c| c.time_range.as_deref()));
+    SuperChunk {
+        schema_version: 3,
+        chunk: format!("merged_1_{}", sources.len()),
+        merged_from_chunks: sources,
+        overview: result.overview,
+        durable_facts: result.durable_facts,
+        threads: result
             .threads
             .into_iter()
             .map(|CompressThread { topic, state }| MemoryThread { topic, state })
-            .collect()
-    };
-    let keywords = if result.keywords.is_empty() {
-        fallback_keywords()
-    } else {
-        result.keywords
-    };
-
-    let mut source_message_ids: Vec<String> = Vec::new();
-    if let Some(stage) = old_stage {
-        source_message_ids.extend(stage.source_message_ids.iter().cloned());
+            .collect(),
+        time_range: combine_time_ranges(dates),
+        ..Default::default()
     }
-    for c in old_chunks {
-        source_message_ids.extend(c.source_message_ids.iter().cloned());
-    }
-    dedup_keep_order(&mut source_message_ids);
-    // 每次滚动都会带入旧阶段的范围；只保留首尾样本，避免字段随代数无限增长。
-    if source_message_ids.len() > 16 {
-        let first = source_message_ids.first().cloned().unwrap_or_default();
-        let last = source_message_ids.last().cloned().unwrap_or_default();
-        source_message_ids = vec![first, last];
-    }
-
-    let time_range = combine_time_ranges(
-        old_stage.and_then(|s| s.time_range.as_deref()),
-        old_chunks.iter().filter_map(|c| c.time_range.as_deref()),
-    );
-    let token_count = Some(
-        old_stage
-            .and_then(|s| s.token_count)
-            .unwrap_or(0)
-            .saturating_add(old_chunks.iter().filter_map(|c| c.token_count).sum::<usize>()),
-    );
-    let generation = old_stage.map(|s| s.generation.saturating_add(1)).unwrap_or(1);
-
-    let mut out = SuperChunk {
-        schema_version: 2,
-        chunk,
-        title,
-        overview,
-        durable_facts,
-        threads,
-        keywords,
-        merged_from_chunks: merged_from,
-        source_message_ids,
-        time_range,
-        token_count,
-        generation,
-    };
-    out.normalize();
-    out
 }
 
-/// 合并多个时间范围（`YYYY-MM-DD` 或 `YYYY-MM-DD ~ YYYY-MM-DD`），取最早/最晚日期。
-fn combine_time_ranges<'a>(
-    first: Option<&'a str>,
-    rest: impl Iterator<Item = &'a str>,
-) -> Option<String> {
-    let mut dates: Vec<&str> = Vec::new();
-    for range in first.into_iter().chain(rest) {
-        for part in range.split('~') {
-            let part = part.trim();
-            if part.len() >= 10 {
-                dates.push(part);
-            }
-        }
+/// 一项缺失或无效就不能断言知道整个阶段的覆盖范围。
+fn combine_time_ranges<'a>(mut ranges: impl Iterator<Item = Option<&'a str>>) -> Option<String> {
+    let (mut start, mut end) = parse_time_range(ranges.next()??)?;
+    for range in ranges {
+        let (a, b) = parse_time_range(range?)?;
+        start = start.min(a);
+        end = end.max(b);
     }
-    if dates.is_empty() {
-        return None;
-    }
-    dates.sort_unstable();
-    let first = dates.first()?;
-    let last = dates.last()?;
-    if first == last {
-        Some((*first).to_string())
-    } else {
-        Some(format!("{first} ~ {last}"))
-    }
+    Some(format_time_range(start, end))
 }
 
 #[cfg(test)]
 mod stage_tests {
     use super::*;
-    use crate::llm::TokenUsage;
+
+    #[test]
+    fn generated_content_has_one_budget_and_ignores_model_metadata() {
+        let result = CompressResult {
+            title: "标题".repeat(25),
+            summary: vec!["事件".into(), "过长".repeat(1000), "成功".into()],
+            decisions: vec!["不自动发布".into()],
+            tool_outcomes: vec!["E427".into()],
+            keywords: (0..20).map(|n| format!("file_{n}.md")).collect(),
+            time_range: Some("2000-01-01".into()),
+            ..Default::default()
+        };
+        let chunk = generated_chunk(3, &[], result).unwrap().unwrap();
+        assert_eq!(chunk.title.chars().count(), 30);
+        assert_eq!(chunk.summary, ["事件", "成功", "E427"]);
+        assert_eq!(chunk.keywords.len(), 12);
+        assert_eq!(chunk.facts, ["已决定：不自动发布"]);
+        assert!(chunk.time_range.is_none());
+        assert!(chunk.source_message_ids.is_empty() && chunk.token_count.is_none());
+        assert!(generated_chunk(3, &[], CompressResult::default())
+            .unwrap()
+            .is_none());
+    }
 
     fn chunk(n: &str, summary: &str, fact: &str) -> CompressedChunk {
         CompressedChunk {
@@ -625,67 +553,87 @@ mod stage_tests {
     }
 
     #[test]
-    fn stage_merge_falls_back_to_source_fields() {
-        let chunks = vec![chunk("1", "第一段", "事实一"), chunk("2", "第二段", "事实二")];
+    fn stage_rolls_only_verified_prefix_and_does_not_revive_closed_threads() {
+        let mut data = SessionData::empty();
+        data.compress_round = 3;
+        data.compressed = vec![
+            chunk("1", "开始", "原决定"),
+            chunk("2", "完成", "撤销"),
+            chunk("3", "近期", "近期事实"),
+        ];
+        let first = RollingResult::parse(
+            &json!({
+                "overview":["开始"],"durable_facts":["原决定"],
+                "threads":[{"topic":"事项","state":"待办"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sources = rolling_sources(&data, 1).unwrap();
+        let old = merge_stage_chunk(None, &data.compressed[..1], first, sources);
+        assert_eq!(old.threads[0].state, "待办");
+        assert_eq!(old.chunk, "merged_1_1");
+        data.super_compressed = Some(old);
+        data.compressed.remove(0);
+        let second = RollingResult::parse(
+            &json!({
+                "overview":["已完成，原决定撤销"],"durable_facts":[],"threads":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
         let merged = merge_stage_chunk(
-            "merged_1_2".to_string(),
-            None,
-            &chunks,
-            CompressResult {
-                usage: TokenUsage::default(),
-                ..Default::default()
-            },
-            vec!["1".to_string(), "2".to_string()],
+            data.super_compressed.as_ref(),
+            &data.compressed[..1],
+            second,
+            rolling_sources(&data, 1).unwrap(),
         );
-        assert_eq!(merged.title, "块1");
-        assert!(merged.overview.iter().any(|s| s.contains("第一段")));
-        assert!(merged.durable_facts.iter().any(|s| s.contains("事实二")));
-        assert!(merged.threads.iter().any(|t| t.topic.contains("继续2")));
-        assert_eq!(merged.time_range.as_deref(), Some("2026-11-01 ~ 2026-11-02"));
-        assert_eq!(merged.token_count, Some(200));
-        assert_eq!(merged.generation, 1);
-        assert!(merged.merged_from_chunks.contains(&"1".to_string()));
+        assert_eq!(merged.merged_from_chunks, ["1", "2"]);
+        assert_eq!(
+            merged.time_range.as_deref(),
+            Some("2026-11-01 ~ 2026-11-02")
+        );
+        assert!(merged.threads.is_empty() && merged.durable_facts.is_empty());
+        assert_eq!(merged.to_v3_value().unwrap().as_object().unwrap().len(), 5);
+        assert!(stage_payload(&merged).get("title").is_none());
+        assert!(stage_payload(&merged).get("keywords").is_none());
+        data.compressed[1].chunk = "2".into();
+        assert!(rolling_sources(&data, 1).is_err());
+        data.compressed[1].chunk = "3".into();
+        data.super_compressed
+            .as_mut()
+            .unwrap()
+            .merged_from_chunks
+            .clear();
+        assert!(rolling_sources(&data, 1).is_err());
     }
 
     #[test]
-    fn stage_merge_uses_model_output_when_present() {
-        let chunks = vec![chunk("1", "第一段", "事实一")];
-        let result = CompressResult {
-            title: "新阶段".to_string(),
-            overview: vec!["模型综述".to_string()],
-            durable_facts: vec!["模型事实".to_string()],
-            threads: vec![CompressThread {
-                topic: "模型线索".to_string(),
-                state: "进行中".to_string(),
-            }],
-            keywords: vec!["模型关键词".to_string()],
-            usage: TokenUsage::default(),
-            ..Default::default()
-        };
-        let merged = merge_stage_chunk(
-            "merged_1_1".to_string(),
-            None,
-            &chunks,
-            result,
-            vec!["1".to_string()],
-        );
-        assert_eq!(merged.title, "新阶段");
-        assert_eq!(merged.overview, vec!["模型综述"]);
-        assert_eq!(merged.durable_facts, vec!["模型事实"]);
-        assert_eq!(merged.threads[0].topic, "模型线索");
-        assert!(merged.keywords.iter().any(|s| s == "模型关键词"));
+    fn stage_rejects_incomplete_responses_instead_of_restoring_old_state() {
+        for bad in [
+            json!({"overview":["总览"], "threads":[]}),
+            json!({"overview":["总览"], "durable_facts":[]}),
+            json!({"overview":[], "durable_facts":[], "threads":[]}),
+            json!({"overview":[" "], "durable_facts":[], "threads":[]}),
+            json!({"overview":["总览"], "durable_facts":null, "threads":[]}),
+            json!({"overview":["总览"], "durable_facts":[], "threads":[{"topic":"t"}]}),
+            json!({"overview":["总览"], "durable_facts":[], "threads":[["t", "s"]]}),
+            json!({"overview":["总览"], "durable_facts":[], "threads":[{"topic":" ", "state":"s"}]}),
+        ] {
+            assert!(RollingResult::parse(&bad.to_string()).is_err(), "{bad}");
+        }
+        assert!(RollingResult::parse("纯文本不能覆盖阶段").is_err());
     }
 
     #[test]
-    fn time_ranges_combine_by_earliest_and_latest() {
+    fn time_ranges_require_every_source_and_use_earliest_and_latest() {
+        let ranges = [Some("2026-11-03"), Some("2026-10-31 ~ 2026-11-02")];
         assert_eq!(
-            combine_time_ranges(Some("2026-11-03"), ["2026-11-01 ~ 2026-11-02"].into_iter())
-                .as_deref(),
-            Some("2026-11-01 ~ 2026-11-03")
+            combine_time_ranges(ranges.into_iter()).as_deref(),
+            Some("2026-10-31 ~ 2026-11-03")
         );
-        assert_eq!(
-            combine_time_ranges(None, ["2026-11-05"].into_iter()).as_deref(),
-            Some("2026-11-05")
-        );
+        for invalid in [None, Some("2026-02-29"), Some("2026-11-05 ~ 2026-11-04")] {
+            assert!(combine_time_ranges([Some("2026-11-05"), invalid].into_iter()).is_none());
+        }
     }
 }

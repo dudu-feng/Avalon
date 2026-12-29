@@ -205,7 +205,7 @@ impl InMemoryStore {
         time_range: &str,
     ) -> Result<Vec<MemoryHit>> {
         let topk = topk.clamp(1, 20);
-        let (start, end) = search::parse_time_range(time_range);
+        let (start, end) = search::parse_time_range(time_range)?;
 
         // 需向量编码的模式，先在锁外编码（candle 推理 CPU 密集，不持锁）
         let query_vec = match mode {
@@ -251,12 +251,13 @@ impl InMemoryStore {
                 break;
             }
             if let Some(doc) = index.docs.get(&id) {
-                if search::in_range(&doc.timestamp, &start, &end) {
+                let date = search::block_date(&doc.timestamp);
+                if search::in_range(date, start, end) {
                     hits.push(MemoryHit {
                         doc_id: id,
                         description: doc.description.clone(),
                         keywords: doc.keywords.clone(),
-                        timestamp: doc.timestamp.clone(),
+                        timestamp: date.to_string(),
                         score,
                     });
                 }
@@ -278,13 +279,11 @@ impl MemoryIndex for InMemoryStore {
     }
 
     fn get(&self, doc_id: &str) -> Result<Option<MemoryDoc>> {
-        Ok(self
-            .index
-            .read()
-            .unwrap()
-            .docs
-            .get(doc_id)
-            .cloned())
+        let mut doc = self.index.read().unwrap().docs.get(doc_id).cloned();
+        if let Some(doc) = &mut doc {
+            doc.timestamp = search::block_date(&doc.timestamp).to_string();
+        }
+        Ok(doc)
     }
 
     fn rebuild(&self) -> Result<RebuildStats> {
@@ -315,7 +314,7 @@ impl VectorStore for InMemoryStore {
             id: doc_id.to_string(),
             description: text.to_string(),
             keywords: keywords.to_vec(),
-            timestamp: timestamp.to_string(),
+            timestamp: search::indexed_date(timestamp),
             vector,
         })
     }
@@ -338,7 +337,7 @@ impl VectorStore for InMemoryStore {
             id: doc_id.to_string(),
             description,
             keywords: keywords.to_vec(),
-            timestamp: timestamp.to_string(),
+            timestamp: search::indexed_date(timestamp),
             vector,
         })
     }
@@ -400,7 +399,8 @@ impl VectorStore for InMemoryStore {
             let doc = MemoryDoc {
                 vector: embedder.as_ref().expect("非空候选已有编码器").doc_embedding(&document.embed_text)?,
                 id: document.id, description:document.description,
-                keywords:document.keywords,timestamp:document.timestamp,
+                keywords: document.keywords,
+                timestamp: search::indexed_date(&document.timestamp),
             };
             let terms = doc_terms(&doc);
             candidate.doc_len.insert(doc.id.clone(),terms.len());

@@ -367,6 +367,8 @@ fn committed(f: &Fixture, e: &Engine, age: i64) -> DesktopDeliveryEvent {
     origin.chat_id = Some("oc_private".into());
     origin.message_id = Some("om_request".into());
     origin.sender_id = Some("feishu:ou_owner".into());
+    origin.run_id = Some(format!("delivery-{}", metadata.message_id));
+    let user = history::user_entry("生成报告", Some(origin.clone()), "2026-12-23 10:00:00");
     origin
         .extra
         .insert("desktop_delivery".into(), json!(metadata));
@@ -375,7 +377,7 @@ fn committed(f: &Fixture, e: &Engine, age: i64) -> DesktopDeliveryEvent {
         json!(chrono::Utc::now().timestamp() - age),
     );
     f.session
-        .update_current_session(&[Message::Assistant {
+        .update_current_session(&[user, Message::Assistant {
             time: "2026-12-23 10:00:00".into(),
             content: String::new(),
             reasoning_content: None,

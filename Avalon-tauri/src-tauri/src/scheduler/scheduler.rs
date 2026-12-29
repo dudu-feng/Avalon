@@ -112,20 +112,12 @@ pub(crate) async fn execute_claimed(
         store.finish_claimed(task, index, RunStatus::Failed)?;
         return Err(error);
     }
-    let origin = MessageOrigin::task_owner(Some(task.id.clone()), Some(task.name.clone()));
     let run = RunContext::new(
         Engine::new_run_id("task"),
-        origin.clone(),
+        MessageOrigin::task_owner(Some(task.id.clone()), None),
         ReplyTarget::None,
     );
-    let input = UserInput {
-        for_model: &task.prompt,
-        for_history: &task.prompt,
-        meta: Some(origin),
-        attachments: Vec::new(),
-        delivery_files: Vec::new(),
-        image_acknowledgements: Vec::new(),
-    };
+    let input = UserInput::plain(&task.prompt);
     let mut text = String::new();
     let result = engine
         .run_with_input(input, run, |event| {

@@ -85,6 +85,13 @@
   color: var(--destructive);
 }
 
+.senderId {
+  max-width: min(24ch, 30vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .timeText {
   font-variant-numeric: tabular-nums;
   opacity: 0.8;
@@ -163,6 +170,7 @@
 }
 
 .attachmentFallback {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: center;

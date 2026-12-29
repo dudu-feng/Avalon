@@ -352,6 +352,8 @@ describe("applyEvent 事件归约", () => {
   it.each([
     { raw: "附件保存失败，本轮登记的附件未发送: REVIEW3_PATH_567", expected: "附件保存失败，本轮登记的附件未发送" },
     { raw: "模型请求失败，本轮回复未完成: REVIEW3_PROVIDER_632", expected: "模型请求失败，本轮回复未完成" },
+    { raw: "本轮上下文超出模型输入预算。REVIEW3_PROVIDER_632", expected: "本轮上下文超出模型输入预算。" },
+    { raw: "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。", expected: "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。" },
     { raw: "REVIEW3_PROVIDER_632", expected: "本轮未完成" },
   ])("session_recovery 旧失败说明移除内部诊断：$raw", ({ raw, expected }) => {
     const messages = mapHistoryMessages([{

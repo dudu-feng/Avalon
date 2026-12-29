@@ -1,0 +1,151 @@
+use super::*;
+use crate::session::store::RawChunkContent;
+
+fn fixture(turns: Value) -> Value {
+    json!({"id":"main_case","status":"active","title":"测试","compress_round":0,"compressed":[],"super_compressed":null,"turns":turns,"stats":SessionStats::default()})
+}
+
+fn user() -> Value {
+    json!({"role":"user","time":"t","content":"你好"})
+}
+
+#[test]
+fn four_sources_round_trip_without_foreign_fields() {
+    let mut qq = user();
+    qq["meta"] = json!({"message_id":"qq1","msg_idx":"REFIDX_1","attachments":[{"path":"image/a.png","observation":"内容"}]});
+    let mut fs = user();
+    fs["meta"] = json!({"message_id":"om_1"});
+    let turns = json!([
+        {"turn_id":"r1","source":"desktop","messages":[user()]},
+        {"turn_id":"r2","source":"task","task_id":"job","status":"stopped","messages":[user()]},
+        {"turn_id":"r3","source":"feishu","chat_id":"group","chat_type":"group","sender_id":"abc","is_owner":false,"messages":[fs]},
+        {"turn_id":"r4","source":"qq","chat_id":"person","chat_type":"c2c","sender_id":"abc","is_owner":true,"messages":[qq]}
+    ]);
+    let original = fixture(turns.clone());
+    let session = decode_session(original.clone()).unwrap();
+    assert_eq!(encode_session(&session).unwrap(), original);
+    let raw = encode_raw(&session.messages).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), turns);
+    let raw: RawChunkContent = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        encode_raw(&raw.into_messages()).unwrap(),
+        encode_raw(&session.messages).unwrap()
+    );
+    assert_eq!(upgrade_session(&original).unwrap(), original);
+    assert_eq!(upgrade_raw(&turns, "main_case", 1).unwrap(), turns);
+}
+
+#[test]
+fn strict_turn_validation_and_migration() {
+    let old = json!([{"role":"user","content":"你好","time":"t","meta":{"source":"qq","sender_id":"qq:u","sender":"qq:u","trust":"external","message_id":"m","chat_id":"c","chat_type":"group","sender_name":"昵称"}}]);
+    let legacy = json!({"kind":"messages","session_id":"s","chunk":"1","messages":old});
+    let a = upgrade_raw(&old, "s", 1).unwrap();
+    assert_eq!(a, upgrade_raw(&legacy, "s", 1).unwrap());
+    assert_eq!(a[0]["sender_id"], "u");
+    assert_eq!(a[0]["is_owner"], false);
+    assert_eq!(a[0]["messages"][0]["meta"], json!({"message_id":"m"}));
+    assert!(upgrade_raw(&legacy, "s", 2).is_err());
+    assert!(upgrade_raw(&json!([user()]), "s", 1).is_err());
+    let mut mixed = fixture(a.clone());
+    mixed["messages"] = old;
+    assert!(decode_session(mixed).is_err());
+    let mut invalid = fixture(a);
+    invalid["turns"][0]["task_id"] = json!("cross-scope");
+    assert!(decode_session(invalid).is_err());
+}
+
+#[test]
+fn tool_pairing_usage_and_reasoning_survive_without_replay() {
+    let turn = json!({"turn_id":"turn","source":"desktop","status":"completed","model":"m","messages":[
+        user(),
+        {"role":"assistant","time":"1","content":"","reasoning_content":"仅供回看","tool_calls":[{"id":"a","name":"read_file","arguments":{"path":"a"}},{"id":"b","name":"read_file","arguments":{}}],"token_usage":{"input_tokens":90,"output_tokens":0,"cached_tokens":0}},
+        {"role":"tool","time":"2","content":"无法确认","tool_call_id":"b","status":"uncertain"},
+        {"role":"tool","time":"3","content":"ok","tool_call_id":"a","status":"success"},
+        {"role":"assistant","time":"4","content":"部分完成","token_usage":{"total_tokens":150},"meta":{"delivery":{"message_id":"out","attachments":[{"name":"报告.pdf","id":"file","size":100}]}}}
+    ]});
+    let value = fixture(json!([turn]));
+    let data = decode_session(value.clone()).unwrap();
+    assert!(
+        matches!(&data.messages[2],Message::Tool{arguments,success:false,..} if arguments==&json!({}))
+    );
+    assert!(
+        matches!(&data.messages[3],Message::Tool{arguments,success:true,..} if arguments==&json!({"path":"a"}))
+    );
+    assert_eq!(encode_session(&data).unwrap(), value);
+    let prompt = crate::session::context::build_history_messages(&data);
+    assert!(!json!(prompt).to_string().contains("仅供回看"));
+    assert!(!crate::session::compress::build_transcript(&data.messages).contains("仅供回看"));
+    let mut corrupt = value;
+    corrupt["turns"][0]["messages"][2]["tool_call_id"] = json!("a");
+    assert!(decode_session(corrupt).is_err());
+}
+
+#[test]
+fn attachments_deduplicate_only_verified_paths_and_usage_keeps_reported_zero() {
+    let mut o = MessageOrigin::desktop_owner();
+    o.run_id = Some("r".into());
+    o.extra.insert("attachments".into(),json!([{"path":"image/i.png","mime":"image/png","observation":"说明","observation_model":"m"}]));
+    o.extra
+        .insert("input_paths".into(), json!(["image/i.png", "d.pdf"]));
+    let m = Message::User {
+        time: "t".into(),
+        content: String::new(),
+        meta: Some(o),
+    };
+    let v: Value = serde_json::from_slice(&encode_raw(&[m]).unwrap()).unwrap();
+    assert_eq!(
+        v[0]["messages"][0]["meta"],
+        json!({"attachments":[{"path":"image/i.png","observation":"说明"},{"path":"d.pdf"}]})
+    );
+    let usage = crate::llm::client::parse_usage(
+        &json!({"prompt_tokens":10,"completion_tokens":0,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}),
+    );
+    assert!(usage.valid_anchor());
+    assert_eq!(
+        json!(usage.for_history()),
+        json!({"input_tokens":10,"output_tokens":0,"cached_tokens":0})
+    );
+    assert!(!crate::llm::client::parse_usage(&json!({"prompt_tokens":10})).valid_anchor());
+}
+
+#[test]
+fn stage_upgrade_keeps_unabridged_evidence() {
+    let mut old = fixture(json!([]));
+    let long = "长".repeat(1500) + "末尾";
+    old["compress_round"] = json!(2);
+    old["super_compressed"] = json!({"chunk":"merged_1_2", "merged_from_chunks":["1","2"],
+        "summary":[long],"tool_outcomes":["工具结果"],"open_tasks":["继续核对"],"decisions":["保留记录"]});
+    let upgraded = upgrade_session(&old).unwrap();
+    let stage = &upgraded["super_compressed"];
+    assert_eq!(stage["overview"], json!([long, "工具结果"]));
+    assert_eq!(stage["threads"][0]["topic"], "继续核对");
+    assert_eq!(stage["durable_facts"], json!(["已决定：保留记录"]));
+    assert_eq!(upgrade_session(&upgraded).unwrap(), upgraded);
+    let mut unsupported = upgraded;
+    unsupported["super_compressed"]["threads"][0]["future"] = json!("保留");
+    assert!(upgrade_session(&unsupported).is_err());
+}
+
+#[test]
+fn legacy_tool_origin_and_arguments_are_verified_before_conversion() {
+    let mut old = json!([
+        {"role":"user","time":"t","content":"文件","meta":{"source":"task","task_id":"job"}},
+        {"role":"assistant","time":"t","content":"","origin":{"source":"task","task_id":"job","run_id":"real"},
+        "tool_calls":[{"id":"call","name":"create_reply_file","arguments":{"name":"f.txt","content":"私有正文"}}]},
+        {"role":"tool","time":"t","tool_call_id":"call","name":"create_reply_file","success":true,"content":"ok",
+        "origin":{"source":"task","task_id":"job"},"arguments":{"name":"f.txt","content":"私有正文"}}
+    ]);
+    let new = upgrade_raw(&old, "main_case", 1).unwrap();
+    assert_eq!(new[0]["turn_id"], "real");
+    assert!(!new.to_string().contains("私有正文"));
+    assert_eq!(
+        new[0]["messages"][1]["tool_calls"][0]["arguments"],
+        json!({"name":"f.txt"})
+    );
+    old[2]["origin"]["task_id"] = json!("other");
+    assert!(upgrade_raw(&old, "main_case", 1).is_err());
+    old[2]["origin"] = json!({"source":"desktop"});
+    assert!(upgrade_raw(&old, "main_case", 1).is_err());
+    old[2]["origin"] = Value::Null;
+    assert!(upgrade_raw(&old, "main_case", 1).is_err());
+}

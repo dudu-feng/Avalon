@@ -40,6 +40,61 @@ pub struct TokenUsage {
     /// 缺失表示供应商未报告有效的缓存统计。旧会话同样按未知处理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_usage: Option<CacheUsage>,
+    /// 单次响应字段存在性；统计和 IPC 仍使用上面的数值口径。
+    #[serde(skip)]
+    pub reported: Option<ReportedUsage>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportedUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u32>,
+}
+
+impl TokenUsage {
+    pub fn valid_anchor(&self) -> bool {
+        self.input_tokens > 0 && self.reported.map_or(self.output_tokens > 0, |u| u.output_tokens.is_some())
+    }
+
+    pub fn for_history(&self) -> Option<ReportedUsage> {
+        let mut u = self.reported.unwrap_or_else(|| ReportedUsage {
+            input_tokens: (self.input_tokens > 0).then_some(self.input_tokens),
+            output_tokens: (self.output_tokens > 0).then_some(self.output_tokens),
+            total_tokens: (self.total_tokens > 0).then_some(self.total_tokens),
+            reasoning_tokens: (self.reasoning_tokens > 0).then_some(self.reasoning_tokens),
+            cached_tokens: (self.cached_tokens > 0 || self.cache_usage.is_some()).then_some(self.cached_tokens),
+        });
+        if let (Some(input), Some(output)) = (u.input_tokens, u.output_tokens) {
+            if input.checked_add(output) == u.total_tokens { u.total_tokens = None; }
+        }
+        (u != ReportedUsage::default()).then_some(u)
+    }
+}
+
+impl From<ReportedUsage> for TokenUsage {
+    fn from(u: ReportedUsage) -> Self {
+        let cache_usage = u.input_tokens.zip(u.cached_tokens)
+            .filter(|(input, cached)| cached <= input)
+            .map(|(input, cached)| CacheUsage { input_tokens: input.into(), cached_tokens: cached.into(), samples: 1 });
+        Self {
+            input_tokens: u.input_tokens.unwrap_or_default(),
+            output_tokens: u.output_tokens.unwrap_or_default(),
+            reasoning_tokens: u.reasoning_tokens.unwrap_or_default(),
+            cached_tokens: u.cached_tokens.unwrap_or_default(),
+            total_tokens: u.total_tokens.or_else(|| u.input_tokens?.checked_add(u.output_tokens?)).unwrap_or_default(),
+            cache_usage,
+            reported: Some(u),
+        }
+    }
 }
 
 /// 跨轮累加。
@@ -87,10 +142,7 @@ pub struct ChatResult {
     pub model: String,
 }
 
-/// 压缩层结果。
-///
-/// 普通压缩只消费 summary/keywords/facts/decisions/open_tasks/tool_outcomes；
-/// 阶段记忆只消费 title/overview/durable_facts/threads/keywords。
+/// 普通压缩结果；保留旧供应商字段兼容。阶段记忆用独立的强校验协议。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompressResult {
     #[serde(default)]
@@ -121,6 +173,39 @@ pub struct CompressResult {
     pub time_range: Option<String>,
 }
 
+/// 三个数组均为必填；空数组与未生成不能混为一谈。
+#[derive(Debug, Deserialize)]
+pub(crate) struct RollingResult {
+    pub overview: Vec<String>,
+    pub durable_facts: Vec<String>,
+    pub threads: Vec<CompressThread>,
+}
+
+impl RollingResult {
+    pub(crate) fn parse(content: &str) -> anyhow::Result<Self> {
+        // 只接受完整对象，不能从截断响应或数组中捞出片段来替换整份阶段记忆。
+        let value: serde_json::Value = serde_json::from_str(content)
+            .map_err(|_| anyhow::anyhow!("阶段响应不是完整 JSON"))?;
+        anyhow::ensure!(
+            value["threads"].as_array().is_some_and(|items| items.iter().all(|item| item.is_object())),
+            "阶段线索必须为对象数组"
+        );
+        let result: Self = serde_json::from_value(value)
+            .map_err(|_| anyhow::anyhow!("阶段响应格式错误或缺少必填数组"))?;
+        anyhow::ensure!(
+            !result.overview.is_empty()
+                && result.overview.iter().chain(&result.durable_facts).all(|s| !s.trim().is_empty())
+                && result.threads.iter().all(|t| !t.topic.trim().is_empty() && !t.state.trim().is_empty()),
+            "阶段概述、事实或线索内容无效"
+        );
+        let chars: usize = result.overview.iter().chain(&result.durable_facts)
+            .chain(result.threads.iter().flat_map(|t| [&t.topic, &t.state]))
+            .map(|s| s.chars().count()).sum();
+        anyhow::ensure!(chars <= 1800, "阶段记忆超过 1800 字，保留旧阶段");
+        Ok(result)
+    }
+}
+
 /// 阶段记忆中的一条跨阶段线索。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompressThread {
@@ -148,10 +233,9 @@ impl CompressResult {
             .chars()
             .take(30)
             .collect();
-        let summary: String = text.chars().take(300).collect();
         Self {
             title,
-            summary: vec![summary],
+            summary: vec![text.to_owned()],
             usage,
             ..Default::default()
         }

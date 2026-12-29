@@ -49,7 +49,8 @@ pub trait VectorStore: MemoryIndex {
     ) -> Result<()>;
     /// 显式分离语义向量文本与检索/详情文本：
     /// - `embed_text` 控制嵌入模型输入（≤450 字，避免 512 token 截断）；
-    /// - `index_text` 作为 description 落库，供 BM25 与详情读取。
+    /// - `index_text` 作为 description 落库，供 BM25 与详情读取；
+    /// - `timestamp` 传普通块的 time_range，未知传空串，不用会话时间兜底。
     fn insert_indexed(
         &self,
         doc_id: &str,

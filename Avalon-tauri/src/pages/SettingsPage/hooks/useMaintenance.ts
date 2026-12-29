@@ -2,7 +2,7 @@
 import { useCallback, useRef, useState } from 'react';
 import {
   cancelMaintenance, getMaintenanceBackups, getMaintenanceHistory,
-  planMaintenance, restoreMaintenanceBackup, runMaintenance,
+  planMaintenance, runMaintenance,
 } from '../../../lib/maintenanceApi';
 import {
   STRUCTURE, VECTOR, type MaintenanceAction, type MaintenanceBackup,
@@ -42,7 +42,7 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
       const [files, records] = await Promise.all([getMaintenanceBackups(), getMaintenanceHistory()]);
       if (version !== historyVersion.current) return;
       setBackups(files);
-      setRuns(records);
+      setRuns(records.filter(run => !run.steps.includes('maintenance.restore')));
     } catch (e) {
       if (version === historyVersion.current) setHistoryError(`读取备份和记录失败。${String(e)}`);
     } finally {
@@ -50,19 +50,12 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     }
   }, []);
 
-  async function execute(action: MaintenanceAction, restoreId?: string) {
+  async function execute(action: MaintenanceAction) {
     setBusy(action);
     setExecuting(true);
     setResult(null);
     if (action === STRUCTURE) setCheck(null);
     try {
-      if (restoreId) {
-        const restored = await restoreWithSessionRefresh(getChatStore(), () => restoreMaintenanceBackup(restoreId));
-        setResult({ action, errors: restored.errors, message: restored.errors.length
-          ? `恢复未完成。已恢复 ${restored.files} 个文件。`
-          : `已恢复 ${restored.files} 个文件。可按需重建向量记忆库。` });
-        return;
-      }
       const run = () => runMaintenance(action, setProgress);
       const report = action === STRUCTURE ? await restoreWithSessionRefresh(getChatStore(), run) : await run();
       const step = report.steps[0];
@@ -118,16 +111,6 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     }
   }
 
-  function restoreBackup(id: string) {
-    if (busy) return;
-    requestConfirm({
-      title: '恢复会话备份',
-      description: `将用备份 ${id} 覆盖对应文件，并先另存当前版本。旧渠道会话会恢复为独立归档。会话身份、压缩轮次或原始记录不匹配时会中止。`,
-      confirmText: '确认恢复', danger: true,
-      action: () => void execute(STRUCTURE, id),
-    });
-  }
-
   async function cancelRun() {
     if (!busy || cancelling) return;
     setCancelling(true);
@@ -140,5 +123,5 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
   }
 
   return { check, result, busy, progress, executing, cancelling, backups, runs, historyError,
-    loadingHistory, loadHistory, prepare, restoreBackup, cancelRun };
+    loadingHistory, loadHistory, prepare, cancelRun };
 }

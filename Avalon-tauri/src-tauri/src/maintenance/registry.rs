@@ -18,8 +18,8 @@ const STEPS: &[StepDef] = &[
     StepDef {
         id: STRUCTURE,
         needs_backup: true,
-        check: steps::session::chunks_v2_check,
-        apply: steps::session::backfill_apply,
+        check: steps::session::structure_check,
+        apply: steps::session::structure_apply,
     },
     StepDef {
         id: VECTOR,

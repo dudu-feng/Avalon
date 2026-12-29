@@ -2,6 +2,11 @@ use super::*;
 use crate::session::context::build_history_messages;
 include!("review6_c_tests.rs");
 
+// 旧跨槽位合并必须保留每条消息各自的来源和扩展，不能模拟成已重构的轮次。
+fn write_legacy_main(s: &FileSessionStore) {
+    write(&s.current_file(), json!(s.read_current().unwrap()));
+}
+
 #[test]
 fn indistinguishable_text_from_different_legacy_sessions_is_preserved() {
     let f = Fixture::new();
@@ -198,6 +203,7 @@ fn identical_text_and_time_with_distinct_message_ids_are_kept() {
     let msg = |id: &str| {
         serde_json::from_value::<Message>(json!({"role":"user","time":"same","content":"same","meta":{"source":"desktop","trust":"owner","message_id":id}})).unwrap()
     };
+    write_legacy_main(s);
     s.update_current_session(&[msg("main-message")]).unwrap();
     let mut a = SessionData::new_active(A.into());
     a.messages = vec![msg("legacy-message")];

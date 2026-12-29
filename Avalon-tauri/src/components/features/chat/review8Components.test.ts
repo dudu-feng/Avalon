@@ -57,6 +57,43 @@ it('旧来源只投影展示且保留原件，覆盖别名、sender、缺字段�
   }
 });
 
+it('混合历史附件按原序展示，普通文件不挂载缩略图，旧图优先展示原名', async () => {
+  const { mapHistoryMessages } = await import('./store/reducer');
+  const [message] = mapHistoryMessages([{
+    role: 'user', time: '2026-12-29-09:14:05', content: '',
+    meta: {
+      source: 'qq', sender_id: 'U1', trust: 'external',
+      attachments: [
+        { path: 'files/report.pdf' },
+        { path: 'image/shot.PNG', observation: '仅作为历史数据' },
+        { path: 'legacy/pic.jpg', mime: 'image/jpeg', original_name: '旧图.jpg' },
+        { path: 'files/unknown.jpg', mime: 'application/pdf', original_name: '文档.pdf' },
+      ],
+    },
+  }], 'A', 'cur');
+  const html = renderToStaticMarkup(createElement(MessageBubble, { message }));
+  expect(html).toContain('U1');
+  expect(html).toContain('12-29 09:14');
+  expect(html).toMatch(/report\.pdf.*打开 shot\.PNG.*打开 旧图\.jpg.*文档\.pdf/);
+  expect(html.match(/title="打开 /g)).toHaveLength(2);
+  expect(html).not.toMatch(/files\/|image\/|仅作为历史数据/);
+});
+
+it('渠道发送者兼容旧前缀，任务缺名称时不展示内部 ID', async () => {
+  const { displaySender, mapHistoryMessages } = await import('./store/reducer');
+  expect(displaySender({ source: 'feishu', sender_id: 'feishu:ou_a' })).toBe('ou_a');
+  expect(displaySender({ source: 'qq', sender: 'qq:U2' })).toBe('U2');
+  expect(displaySender({ source: 'qq', sender_id: 'feishu:ou_a' })).toBeUndefined();
+  for (const task_name of ['日报', ' ', undefined]) {
+    const [message] = mapHistoryMessages([{
+      role: 'user', time: 't', content: '提示', meta: { source: 'task', task_id: 'private-id', task_name },
+    }], 'A', 'cur');
+    const html = renderToStaticMarkup(createElement(MessageBubble, { message }));
+    expect(html).toContain(task_name?.trim() || '定时任务');
+    expect(html).not.toContain('private-id');
+  }
+});
+
 it('空正文错误及带附件部分正文只呈现公开说明', () => {
   const error='模型回复未正常结束，以上是部分回复。';
   for(const content of ['', 'SYNTHETIC_PARTIAL']) {

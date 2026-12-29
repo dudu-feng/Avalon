@@ -15,7 +15,8 @@ import { ThinkingBlock } from './ThinkingBlock';
 import { ActionStepItem } from './ActionStepItem';
 import { MarkdownContent } from './MarkdownContent';
 import styles from './MessageBubble.module.css';
-import { displaySource, publicRunError } from './store/reducer';
+import { displaySender, displaySource, publicRunError } from './store/reducer';
+import { IMAGE_EXTENSION } from './attachmentInput';
 
 export interface MessageBubbleProps {
   message: ChatMessage;
@@ -30,23 +31,25 @@ const SOURCE_LABELS: Record<string, string> = {
 
 /** 历史时间串只取「月-日 时:分」，兼容 `YYYY-MM-DD HH:MM:SS` 与 RFC3339 */
 function shortTime(time: string): string {
-  const m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(time);
+  const m = /(\d{4})-(\d{2})-(\d{2})[ T-](\d{2}):(\d{2})/.exec(time);
   return m ? `${m[2]}-${m[3]} ${m[4]}:${m[5]}` : time;
 }
 
 /** 来源 + 信任 + 时间的元信息行（桌面也显示，保持统一时间线可溯源） */
-function MetaLine({ origin, time }: { origin?: MessageOrigin | null; time?: string }) {
-  const label = origin ? SOURCE_LABELS[displaySource(origin)] : '';
-  const isExternal =
-    !!origin && origin.source !== 'desktop' && origin.trust !== undefined && origin.trust !== 'owner';
+function MetaLine({ origin, time, sender }: { origin?: MessageOrigin | null; time?: string; sender?: string }) {
+  const source = origin && displaySource(origin);
+  const label = source ? SOURCE_LABELS[source] : '';
+  const isExternal = (source === 'feishu' || source === 'qq')
+    && origin?.trust !== undefined && origin.trust !== 'owner';
   if (!label && !isExternal && !time) return null;
   return (
     <div className={styles.meta}>
       {label && (
-        <span className={styles.sourceBadge} data-source={origin?.source}>
+        <span className={styles.sourceBadge} data-source={source}>
           {label}
         </span>
       )}
+      {sender && <span className={styles.senderId} title={sender}>{sender}</span>}
       {isExternal && <span className={styles.externalBadge}>外部</span>}
       {time && <span className={styles.timeText}>{shortTime(time)}</span>}
     </div>
@@ -56,7 +59,8 @@ function MetaLine({ origin, time }: { origin?: MessageOrigin | null; time?: stri
 /** 定时任务消息卡片：标题 = 任务名，正文默认折叠；模型结论作为后续 assistant 气泡展示 */
 function TaskCard({ message }: { message: Extract<ChatMessage, { role: 'user' }> }) {
   const [open, setOpen] = useState(false);
-  const name = message.origin?.task_name || '定时任务';
+  const taskName = message.origin?.task_name;
+  const name = (typeof taskName === 'string' && taskName.trim()) || '定时任务';
   return (
     <div className={styles.taskCard}>
       <div className={styles.taskHead}>
@@ -72,13 +76,24 @@ function TaskCard({ message }: { message: Extract<ChatMessage, { role: 'user' }>
   );
 }
 
+/** 历史只存路径时以存储名回退；普通文件不请求缩略图，也不调用系统打开。 */
+function InputAttachment({ attachment }: { attachment: MessageAttachment }) {
+  const { path, mime, original_name } = attachment;
+  const original = typeof original_name === 'string' && original_name.trim();
+  const name = original || path.split(/[\\/]/).pop() || '附件';
+  const image = typeof mime === 'string' && mime ? mime.startsWith('image/') : IMAGE_EXTENSION.test(path);
+  return image
+    ? <AttachmentThumb path={path} name={name} />
+    : <span className={styles.selectedFile}>{name}</span>;
+}
+
 /** 单张图片附件：先取缩略图，点击用系统程序打开原图 */
-function AttachmentThumb({ attachment }: { attachment: MessageAttachment }) {
+function AttachmentThumb({ path, name }: { path: string; name: string }) {
   const [url, setUrl] = useState('');
 
   useEffect(() => {
     let alive = true;
-    getThumbnailDataUrl(attachment.path)
+    getThumbnailDataUrl(path)
       .then((u) => {
         if (alive) setUrl(u);
       })
@@ -86,23 +101,22 @@ function AttachmentThumb({ attachment }: { attachment: MessageAttachment }) {
     return () => {
       alive = false;
     };
-  }, [attachment.path]);
+  }, [path]);
 
   const open = async () => {
     try {
-      await openPath(await resolveFilePath(attachment.path));
+      await openPath(await resolveFilePath(path));
     } catch (e) {
       console.error('打开图片失败:', e);
     }
   };
 
-  const name = attachment.original_name || '图片';
   return (
     <button type="button" className={styles.attachmentItem} onClick={open} title={`打开 ${name}`}>
       {url ? (
         <img className={styles.attachmentImage} src={url} alt={name} loading="lazy" />
       ) : (
-        <span className={styles.attachmentFallback}>图片</span>
+        <span className={styles.attachmentFallback}>{name}</span>
       )}
     </button>
   );
@@ -285,12 +299,12 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
     });
     return (
       <div className={rowClass}>
-        <MetaLine origin={message.origin} time={message.time} />
+        <MetaLine origin={message.origin} time={message.time} sender={displaySender(message.origin)} />
         <div className={styles.bubble}>
           {message.attachments && message.attachments.length > 0 && (
             <div className={styles.attachmentGrid}>
-              {message.attachments.map((a) => (
-                <AttachmentThumb key={`${a.path}-${a.sha256}`} attachment={a} />
+              {message.attachments.map((a, index) => (
+                <InputAttachment key={`${a.path}-${index}`} attachment={a} />
               ))}
             </div>
           )}

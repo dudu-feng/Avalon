@@ -24,12 +24,30 @@ export function publicRunError(raw?: string): string {
     '模型回复未正常结束，本轮登记的附件未发送。',
     '模型回复未正常结束，以上是部分回复。',
     '附件保存失败，本轮登记的附件未发送',
+    '本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。',
+    '本轮上下文超出模型输入预算。',
     '本轮已停止，但停止记录未能保存。请核对后再操作。',
     '本轮工具已执行，但结果未能保存。请核对后再操作。',
     '本轮未能完成或保存，请核对会话后重试。',
     '本轮未能完成或保存，请点击“重试恢复”查看已保存的消息，再决定是否重发。',
   ];
   return messages.find((message) => raw?.startsWith(message)) ?? '本轮未完成';
+}
+
+function senderId(origin?: MessageOrigin | null): string | undefined {
+  const id = typeof origin?.sender_id === 'string' && origin.sender_id.trim()
+    ? origin.sender_id : origin?.sender;
+  return typeof id === 'string' ? id.trim() : undefined;
+}
+
+/** 仅展示当前渠道的原始 ID，不从同名的其他渠道推断身份。 */
+export function displaySender(origin?: MessageOrigin | null): string | undefined {
+  const source = displaySource(origin);
+  if (source !== 'feishu' && source !== 'qq') return;
+  const id = senderId(origin);
+  if (!id) return;
+  const raw = id.startsWith(`${source}:`) ? id.slice(source.length + 1) : id;
+  return raw && !raw.includes(':') ? raw : undefined;
 }
 
 /** 与后端旧来源解码一致的只读展示投影，不改写历史 origin。 */
@@ -43,10 +61,9 @@ export function displaySource(origin?: MessageOrigin | null): MessageSource {
       case 'qq': return 'qq';
     }
   };
-  const sender = typeof origin?.sender_id === 'string' && origin.sender_id.trim()
-    ? origin.sender_id : origin?.sender;
+  const sender = senderId(origin);
   return parse(origin?.source)
-    ?? parse(typeof sender === 'string' && sender.includes(':') ? sender.trim().split(':')[0] : undefined)
+    ?? parse(sender?.includes(':') ? sender.split(':')[0] : undefined)
     ?? (typeof origin?.task_id === 'string' && origin.task_id.trim() ? 'task' : 'desktop');
 }
 
@@ -74,7 +91,9 @@ export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, ke
         role: 'user',
         status: 'done',
         content: m.content,
-        attachments: m.meta?.attachments,
+        attachments: Array.isArray(m.meta?.attachments)
+          ? m.meta.attachments.filter((item) => typeof item?.path === 'string' && item.path.trim())
+          : undefined,
         deliveryFileNames: m.meta?.delivery_files?.map((file) => file.name),
         origin: m.meta ?? null,
         time: m.time,

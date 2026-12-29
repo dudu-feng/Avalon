@@ -130,7 +130,7 @@ fn review6_c_append_preserves_recall_evidence() {
             assert_eq!(raw["messages"][2]["origin"], raw_origin);
         }
         let mut current = s.read_current().unwrap();
-        s.write_raw_chunk(&id, 1, &current.messages).unwrap();
+        s.write_legacy_raw_chunk(&id, 1, &current.messages).unwrap();
         current.messages.clear();
         current.compress_round = 1;
         s.write_current(&current).unwrap();
@@ -150,6 +150,7 @@ fn review6_c_migration_does_not_promote_unknown_sources() {
             let f = Fixture::new();
             let s = &f.store;
             let main = s.read_current().unwrap().id;
+            write_legacy_main(s);
             let mut raw = c_data(s, A, Some(raw_origin.clone()), artifact);
             raw["messages"][2]["historical_extension"] = json!({"keep":"original"});
             write(&legacy(s), raw.clone());
@@ -288,6 +289,7 @@ fn review6_c_scopes_survive_append_raw_and_migration() {
         let f = Fixture::new();
         let s = &f.store;
         let main = s.read_current().unwrap().id;
+        write_legacy_main(s);
         let original = c_data(s, A, Some(raw_origin), true);
         write(&legacy(s), original.clone());
         assert!(s.migrate_to_main_session().unwrap().is_clean());
@@ -301,7 +303,7 @@ fn review6_c_scopes_survive_append_raw_and_migration() {
             }
             if stage == 1 {
                 let mut data = s.read_current().unwrap();
-                s.write_raw_chunk(&main, 1, &data.messages).unwrap();
+                s.write_legacy_raw_chunk(&main, 1, &data.messages).unwrap();
                 data.compress_round = 1;
                 data.messages.clear();
                 s.write_current(&data).unwrap();

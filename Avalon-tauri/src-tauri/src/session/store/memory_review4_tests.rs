@@ -121,8 +121,9 @@ fn recallable_artifacts_follow_strict_access() {
         Some(a.clone()),
         &origin,
     );
+    // 直接构造仅含工具记录的旧文件，核对遗留来源及重复引用的权限。
     d.messages = vec![record.clone()];
-    s.write_current(&d).unwrap();
+    fs::write(s.current_file(), serde_json::to_vec(&d).unwrap()).unwrap();
     let available = || {
         s.recallable_tool_artifacts(&d.id, &origin, &[])
             .contains("ref")

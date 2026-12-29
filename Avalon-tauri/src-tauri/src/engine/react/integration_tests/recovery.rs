@@ -57,7 +57,10 @@ async fn session_recovery_legacy_failure_projection() {
         "role":"assistant", "time":"t", "content":"部分回复",
         "origin":{"source":"desktop", "run_status":"failed", "run_error":"附件保存失败，本轮登记的附件未发送: REVIEW3_PATH_567"}
     })).unwrap();
-    fixture.session.update_current_session(&[message]).unwrap();
+    let mut old = fixture.on_disk();
+    old.messages = vec![message];
+    let path = fixture.config.get().session_path().join("current/main.json");
+    std::fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
     let disk = fixture.on_disk();
     assert!(
         serde_json::to_string(&disk)
@@ -86,10 +89,10 @@ fn hold(path: &std::path::Path) -> std::fs::File {
 
 fn tool_round() -> Vec<Message> {
     serde_json::from_value(json!([
-        {"role":"user","time":"t","content":"A-question"},
+        desktop_input("A-question", "t"),
         {"role":"assistant","time":"t","content":"","tool_calls":[{"id":"A-call","name":"read_file","arguments":{"path":"A"}}]},
         {"role":"tool","time":"t","tool_call_id":"A-call","name":"read_file","arguments":{"path":"A"},"success":true,"content":"A-result","origin":{"source":"desktop","trust":"owner"}},
-        {"role":"assistant","time":"t","content":"A-final","origin":{"source":"desktop","desktop_delivery":{"message_id":"A-file","attachments":[{"name":"report.txt","path":"test/report.txt"}]}}}
+        {"role":"assistant","time":"t","content":"A-final","origin":{"source":"desktop","desktop_delivery":{"message_id":"A-file","attachments":[{"name":"report.txt","id":"fileA","size":12}]}}}
     ])).unwrap()
 }
 
@@ -104,7 +107,7 @@ async fn session_recovery_uncommitted_raw() {
     let current = root.join("current/main.json");
     let round = tool_round();
     s.update_current_session(&round).unwrap();
-    s.update_current_session(&round[..1]).unwrap();
+    s.update_current_session(&[desktop_input("A-question", "t")]).unwrap();
     let target = || RecallTarget::Arguments {
         tool_call_id: "A-call",
         run_id: None,
@@ -181,6 +184,10 @@ async fn session_recovery_queued_stop() {
     std::fs::create_dir_all(index.parent().unwrap()).unwrap();
     std::fs::write(&index, serde_json::to_vec(&b).unwrap()).unwrap();
     s.update_current_session(&tool_round()).unwrap();
+    let saved_a = fixture.on_disk().messages;
+    assert_eq!(saved_a.len(), 4);
+    assert!(matches!(&saved_a[3], Message::Assistant { origin: Some(origin), .. }
+        if origin.extra["desktop_delivery"]["attachments"][0]["id"] == "fileA"));
     s.rename_session(&a, "A-title").unwrap();
     s.switch_session(&b.id).await.unwrap();
     s.rename_session(&b.id, "B-title").unwrap();
@@ -250,7 +257,7 @@ async fn session_recovery_queued_stop() {
     assert_eq!(restored.title, "A-title");
     assert_eq!(
         serde_json::to_value(&restored.messages).unwrap(),
-        serde_json::to_value(tool_round()).unwrap()
+        serde_json::to_value(saved_a).unwrap()
     );
     let restored_b = engine.switch_session(&b.id).await.unwrap();
     assert_eq!(restored_b.title, "B-title");

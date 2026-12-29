@@ -329,8 +329,9 @@ fn format_message(message: &Message, include_reasoning: bool) -> String {
             content,
             meta,
         } => {
-            let who = sender_label(meta.as_ref());
-            format!("[{time}] 用户{who}\n{}", clip(content))
+            // 保留原始时间，来源和附件与历史上下文共用白名单渲染。
+            let body = crate::session::context::render_user_content(content, meta.as_ref(), "");
+            format!("[{time}] 用户{}", clip(&body))
         }
         Message::Assistant {
             time,
@@ -378,27 +379,6 @@ fn format_message(message: &Message, include_reasoning: bool) -> String {
             if *success { "成功" } else { "失败" },
             clip(content)
         ),
-    }
-}
-
-/// 用户消息的来源标签：优先 sender_name，其次规范 id
-fn sender_label(origin: Option<&MessageOrigin>) -> String {
-    let Some(origin) = origin else {
-        return String::new();
-    };
-    let name = origin.sender_name.as_deref().filter(|s| !s.trim().is_empty());
-    let id = origin.sender_id.as_deref().or_else(|| {
-        origin
-            .extra
-            .get("sender")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-    });
-    match (name, id) {
-        (Some(name), Some(id)) => format!(" {name}（{id}）"),
-        (Some(name), None) => format!(" {name}"),
-        (None, Some(id)) => format!("（{id}）"),
-        (None, None) => String::new(),
     }
 }
 
@@ -450,6 +430,30 @@ mod tests {
 
         let out = format_message(&assistant("回复"), true);
         assert!(out.contains("内部思考"));
+    }
+
+    #[test]
+    fn reads_attachment_only_input_without_runtime_delivery_ids() {
+        let mut origin = MessageOrigin::desktop_owner();
+        origin.extra.insert(
+            "attachments".into(),
+            serde_json::json!([
+                {"path": "image/p.png", "observation": "截图内容"}, {"path": "files/a.pdf"}
+            ]),
+        );
+        origin
+            .extra
+            .insert("input_paths".into(), serde_json::json!(["private-id"]));
+        let message = Message::User {
+            time: "2026-12-29-12:00:00".into(),
+            content: String::new(),
+            meta: Some(origin),
+        };
+        let text = format_message(&message, false);
+        assert!(text.contains("截图内容"));
+        assert!(text.contains("files/a.pdf"));
+        assert_eq!(text.matches("image/p.png").count(), 1);
+        assert!(!text.contains("private-id"));
     }
 
     #[test]

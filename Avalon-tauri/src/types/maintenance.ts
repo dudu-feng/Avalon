@@ -71,11 +71,3 @@ export interface MaintenanceBackup {
   bytes: number;
   created_at: string;
 }
-
-export interface MaintenanceRestoreReport {
-  run_id: string;
-  files: number;
-  bytes: number;
-  safety_backup: string | null;
-  errors: string[];
-}

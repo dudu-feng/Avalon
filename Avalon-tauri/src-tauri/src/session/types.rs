@@ -136,6 +136,10 @@ impl MessageOrigin {
         }
     }
 
+    pub(crate) fn platform_sender(&self) -> Option<&str> {
+        crate::channel::contact::raw_sender_id(self.source.channel_prefix()?, self.sender_id.as_deref()?)
+    }
+
     pub fn desktop_owner() -> Self {
         Self::new(MessageSource::Desktop, TrustLevel::Owner)
     }
@@ -166,6 +170,8 @@ impl MessageOrigin {
             "模型回复未正常结束，本轮登记的附件未发送。",
             "模型回复未正常结束，以上是部分回复。",
             "附件保存失败，本轮登记的附件未发送",
+            "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。",
+            "本轮上下文超出模型输入预算。",
         ];
         MESSAGES.iter().copied().find(|message| raw.starts_with(message)).unwrap_or("本轮未完成")
     }
@@ -316,7 +322,7 @@ pub enum SessionStatus {
 /// v2 起新增 title/schema_version；旧数据缺字段时由派生视图兜底。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompressedChunk {
-    /// 0/1 = 旧数据，2 = v2 格式
+    /// 0/1 = 旧数据，2 = 旧结构化摘要，3 = 精简事件块（磁盘用 to_v3_value）
     #[serde(default)]
     pub schema_version: u8,
     /// 块编号（普通 "2"）。
@@ -361,139 +367,115 @@ pub struct CompressedChunk {
 impl CompressedChunk {
     /// 主题名：新数据直接使用；旧数据从 summary / keywords 派生
     pub fn effective_title(&self) -> String {
-        let title = self.title.trim();
-        if !title.is_empty() {
-            return clip_chars(title, 30);
-        }
-        if let Some(first) = self.summary.iter().map(|s| s.trim()).find(|s| !s.is_empty()) {
-            return clip_chars(first, 30);
-        }
-        self.keywords
-            .iter()
+        std::iter::once(&self.title)
+            .chain(&self.summary)
+            .chain(&self.keywords)
             .map(|s| s.trim())
             .find(|s| !s.is_empty())
-            .map(|s| clip_chars(s, 30))
             .unwrap_or_default()
+            .chars()
+            .take(30)
+            .collect()
     }
 
-    /// 语义检索文本：title + summary + keywords，硬截断 450 字，
-    /// 保证本地 bge-small-zh 的 512 token 窗口不被截断。
+    /// 显式磁盘投影，不改变通用 serde；旧正文只搬移，绝不套用模型生成预算。
+    /// 局部序号与 raw 的实际归属、长度由维护层在转换前核实。
+    pub(crate) fn to_v3_value(&self) -> anyhow::Result<Value> {
+        anyhow::ensure!(self.schema_version <= 3, "未知普通块版本");
+        anyhow::ensure!(
+            self.chunk.parse::<usize>().is_ok_and(|n| n > 0 && n.to_string() == self.chunk),
+            "普通块编号无效"
+        );
+        anyhow::ensure!(self.merged_from_chunks.is_empty(), "普通块存在未核验的合并来源");
+        anyhow::ensure!(self.source_message_ids.len() <= 1, "普通块存在多个消息范围");
+        validate_local_ids(&self.source_message_ids)?;
+        let mut summary: Vec<_> = nonblank(&self.summary)
+            .chain(nonblank(&self.tool_outcomes))
+            .collect();
+        anyhow::ensure!(!summary.is_empty(), "普通块缺少摘要");
+        let mut title = self.title.trim();
+        if title.is_empty() {
+            title = summary[0].trim();
+        } else if title.chars().count() > 30 && !summary.contains(&title) {
+            // v2 的省略号可能使标题达到 31 字；正文保留整个旧标题。
+            summary.push(title);
+        }
+        let mut facts: Vec<_> = nonblank(&self.facts).map(str::to_owned).collect();
+        facts.extend(nonblank(&self.decisions).map(|d| format!("已决定：{d}")));
+        let keywords: Vec<_> = nonblank(&self.keywords).collect();
+        anyhow::ensure!(keywords.len() <= 12, "旧关键词超过 12 个，不能无损精简");
+        let title: String = title.chars().take(30).collect();
+        let mut value = serde_json::json!({
+            "schema_version": 3, "chunk": self.chunk, "title": title.trim_end(),
+            "summary": summary, "keywords": keywords, "facts": facts,
+            "open_tasks": nonblank(&self.open_tasks).collect::<Vec<_>>(),
+        });
+        finish_v3_value(&mut value, self.time_range.as_deref())?;
+        Ok(value)
+    }
+
+    /// 语义输入按字符而非 token 计费，不截断条件、否定或文件名。
     pub fn embed_text(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let title = self.effective_title();
-        if !title.is_empty() {
-            parts.push(title);
-        }
-        let summary: Vec<&str> = self
-            .summary
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !summary.is_empty() {
-            parts.push(summary.join("；"));
-        }
-        let keywords: Vec<&str> = self
-            .keywords
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .take(12)
-            .collect();
-        if !keywords.is_empty() {
-            parts.push(format!("关键词：{}", keywords.join("、")));
-        }
-        clip_chars(&parts.join("\n"), 450)
+        self.render_excerpt(450, true)
     }
 
-    /// BM25 / 详情 / 梦境文本：纯内容行，每行一条，整块 ≤1800 字。
-    /// 不拼标题和关键词，保证梦境 digest 与逐行去重语义稳定。
+    /// 首行留给无字面匹配的卡片；标题也入 BM25，关键词另行加权。
+    /// 旧合并摘要仅有标题不算有效正文。展示预算不限制索引与全文回读。
     pub fn index_text(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let mut used = 0usize;
-        let sections: [(&Vec<String>, usize, usize); 5] = [
-            (&self.summary, 3, 120),
-            (&self.facts, 8, 80),
-            (&self.decisions, 6, 100),
-            (&self.open_tasks, 6, 100),
-            (&self.tool_outcomes, 5, 100),
-        ];
-        for (items, count, per_item) in sections {
-            for item in items.iter().filter_map(|s| clean_item(s)).take(count) {
-                let item = clip_chars(&item, per_item);
-                let cost = item.chars().count() + 1;
-                if used + cost > 1800 {
-                    return parts.join("\n");
-                }
-                used += cost;
-                parts.push(item);
+        let mut lines: Vec<_> = nonblank(&self.summary)
+            .chain(nonblank(&self.tool_outcomes))
+            .chain(nonblank(&self.facts))
+            .chain(nonblank(&self.decisions))
+            .chain(nonblank(&self.open_tasks))
+            .collect();
+        let title = self.title.trim();
+        if !lines.is_empty() && !title.is_empty() && !lines.contains(&title) {
+            lines.insert(1, title);
+        }
+        lines.join("\n")
+    }
+
+    pub fn brief_text(&self, max_tokens: usize) -> String {
+        self.render_excerpt(max_tokens, false)
+    }
+
+    fn render_excerpt(&self, limit: usize, embedding: bool) -> String {
+        let mut text = Excerpt::new(limit, embedding);
+        let mut summary = nonblank(&self.summary).chain(nonblank(&self.tool_outcomes));
+        let first = summary.next().unwrap_or_default();
+        let title = self.effective_title();
+        let shown = !first.contains(&title) && text.push("标题：", &title);
+        if !text.push_main("摘要：", first) && !shown {
+            text.push("标题：", &title);
+        }
+        for decision in nonblank(&self.decisions) {
+            text.push("决定：", decision);
+        }
+        for fact in nonblank(&self.facts).filter(|s| important_fact(s)) {
+            text.push("事实：", fact);
+        }
+        if embedding {
+            for keyword in nonblank(&self.keywords).take(12) {
+                text.push("", keyword);
             }
         }
-        parts.join("\n")
+        for task in nonblank(&self.open_tasks) {
+            text.push("当时未完成（以后续消息为准）：", task);
+        }
+        for fact in nonblank(&self.facts).filter(|s| !important_fact(s)) {
+            text.push("事实：", fact);
+        }
+        for item in summary {
+            text.push("摘要：", item);
+        }
+        text.body
     }
 
-    /// 注入文本：A 级字段必注，B 级字段在预算内追加；C 级（tool_outcomes 等）不注入。
-    pub fn brief_text(&self, max_tokens: usize) -> String {
-        let mut lines: Vec<String> = Vec::new();
-        let title = self.effective_title();
-        if !title.is_empty() {
-            lines.push(format!("标题：{title}"));
-        }
-        let summary = self
-            .summary
-            .iter()
-            .filter_map(|s| clean_item(s))
-            .collect::<Vec<_>>()
-            .join("；");
-        if !summary.is_empty() {
-            lines.push(format!("摘要：{}", clip_chars(&summary, 300)));
-        }
-        let open: Vec<String> = self
-            .open_tasks
-            .iter()
-            .filter_map(|s| clean_item(s))
-            .take(2)
-            .collect();
-        if !open.is_empty() {
-            lines.push(format!("未完成：{}", clip_chars(&open.join("；"), 200)));
-        }
-        let keywords: Vec<String> = self
-            .keywords
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .take(8)
-            .map(|s| clip_chars(s, 20))
-            .collect();
-        if !keywords.is_empty() {
-            lines.push(format!("关键词：{}", keywords.join("、")));
-        }
-
-        // B 级：预算还有空间才追加
-        let decisions: Vec<String> = self
-            .decisions
-            .iter()
-            .filter_map(|s| clean_item(s))
-            .take(2)
-            .collect();
-        if !decisions.is_empty() {
-            lines.push(format!("决定：{}", clip_chars(&decisions.join("；"), 200)));
-        }
-        let facts: Vec<String> = self
-            .facts
-            .iter()
-            .filter_map(|s| clean_item(s))
-            .take(2)
-            .collect();
-        if !facts.is_empty() {
-            lines.push(format!("事实：{}", clip_chars(&facts.join("；"), 160)));
-        }
-
-        fit_token_budget(lines, max_tokens)
-    }
-
-    /// 解析后强制规范化：清洗、去空、去重、裁剪、派生 title / summary。
+    /// 仅用于 v2 兼容路径，不能对已有 v3 正文重套旧预算或补造关键词。
     pub fn normalize(&mut self) {
+        if self.schema_version >= 3 {
+            return;
+        }
         self.schema_version = self.schema_version.max(2);
         self.title = clip_chars(&clean_item(&self.title).unwrap_or_default(), 30);
         self.summary = clean_items(&self.summary, 3, 120, 300);
@@ -546,6 +528,9 @@ impl CompressedChunk {
     /// 无损补齐 v2 元信息：只写 schema_version/title/keywords，不调用 normalize，
     /// 不裁剪 summary/facts/decisions 等既有内容。返回是否有字段变化。
     pub fn backfill_v2(&mut self) -> bool {
+        if self.schema_version >= 3 {
+            return false;
+        }
         let mut changed = false;
         if self.schema_version < 2 {
             self.schema_version = 2;
@@ -649,58 +634,91 @@ pub struct MemoryThread {
 }
 
 impl SuperChunk {
-    /// 注入卡片：固定预算内按 title → overview → threads → durable_facts → keywords 渲染。
+    /// 会话的阶段只能覆盖已滚出的连续前缀，不能从 merged_ 名称反推来源。
+    pub(crate) fn validate_sources(&self) -> anyhow::Result<()> {
+        let refs = &self.merged_from_chunks;
+        anyhow::ensure!(
+            !refs.is_empty()
+                && self.chunk == format!("merged_1_{}", refs.len())
+                && refs.iter().enumerate().all(|(i, n)| *n == (i + 1).to_string()),
+            "阶段来源缺失、不连续或与块号不符"
+        );
+        Ok(())
+    }
+
+    fn overview_with_title(&self) -> Vec<String> {
+        let mut items: Vec<_> = nonblank(&self.overview).map(str::to_owned).collect();
+        let title = self.title.trim();
+        if !title.is_empty() && !items.iter().any(|s| s.contains(title)) {
+            if let Some(first) = items.first_mut() {
+                *first = format!("{title}：{first}");
+            } else {
+                items.push(title.to_owned());
+            }
+        }
+        items
+    }
+
+    pub(crate) fn to_v3_value(&self) -> anyhow::Result<Value> {
+        anyhow::ensure!(self.schema_version <= 3, "未知阶段版本");
+        self.validate_sources()?;
+        validate_local_ids(&self.source_message_ids)?;
+        let overview = self.overview_with_title();
+        anyhow::ensure!(!overview.is_empty(), "阶段缺少概述");
+        anyhow::ensure!(
+            self.threads.iter().all(|t| !t.topic.trim().is_empty() && !t.state.trim().is_empty()),
+            "阶段线索缺少主题或状态"
+        );
+        for word in nonblank(&self.keywords) {
+            // v2 可能把旧标题或概述裁成 20 字加省略号，作为兜底关键词。
+            let covered = overview.iter().chain(&self.durable_facts)
+                .any(|s| s.contains(word) || clip_chars(s.trim(), 20) == word)
+                || self.threads.iter().any(|t| t.topic.contains(word) || t.state.contains(word));
+            anyhow::ensure!(covered, "阶段关键词含正文外的独有信息，无法无损移除");
+        }
+        let mut value = serde_json::json!({
+            "schema_version": 3, "chunk": self.chunk, "merged_from_chunks": self.merged_from_chunks,
+            "overview": overview, "durable_facts": nonblank(&self.durable_facts).collect::<Vec<_>>(),
+            "threads": self.threads,
+        });
+        finish_v3_value(&mut value, self.time_range.as_deref())?;
+        Ok(value)
+    }
+
     pub fn brief_text(&self, max_tokens: usize) -> String {
-        let mut lines: Vec<String> = Vec::new();
-        if !self.title.trim().is_empty() {
-            lines.push(clip_chars(self.title.trim(), 40));
+        let mut text = Excerpt::new(max_tokens, false);
+        let overview = self.overview_with_title();
+        if let Some(first) = overview.first() {
+            text.push_main("- 早期主线：", first);
         }
-        for item in self
-            .overview
-            .iter()
-            .filter_map(|s| clean_item(s))
-            .take(2)
-        {
-            lines.push(format!("- 主线：{}", clip_chars(&item, 120)));
+        for fact in nonblank(&self.durable_facts).filter(|s| important_fact(s)) {
+            text.push("- 长期事实：", fact);
         }
-        for thread in self.threads.iter().take(2) {
+        for thread in &self.threads {
             let topic = thread.topic.trim();
             let state = thread.state.trim();
-            if topic.is_empty() && state.is_empty() {
-                continue;
-            }
-            let text = match (topic.is_empty(), state.is_empty()) {
+            let line = match (topic.is_empty(), state.is_empty()) {
                 (false, false) => format!("{topic}：{state}"),
                 (false, true) => topic.to_string(),
                 (true, false) => state.to_string(),
                 _ => continue,
             };
-            lines.push(format!("- 未完结：{}", clip_chars(&text, 100)));
+            text.push("- 当时未完结（以后续消息为准）：", &line);
         }
-        for fact in self
-            .durable_facts
-            .iter()
-            .filter_map(|s| clean_item(s))
-            .take(3)
-        {
-            lines.push(format!("- 长期事实：{}", clip_chars(&fact, 80)));
+        for fact in nonblank(&self.durable_facts).filter(|s| !important_fact(s)) {
+            text.push("- 长期事实：", fact);
         }
-        let keywords: Vec<String> = self
-            .keywords
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .take(6)
-            .map(|s| clip_chars(s, 20))
-            .collect();
-        if !keywords.is_empty() {
-            lines.push(format!("- 检索词：{}", keywords.join("、")));
+        for item in overview.iter().skip(1) {
+            text.push("- 主线：", item);
         }
-        fit_token_budget(lines, max_tokens)
+        text.body
     }
 
-    /// 解析后强制规范化。
+    /// 旧版阶段规范化。v3 不再生成独立标题或关键词。
     pub fn normalize(&mut self) {
+        if self.schema_version >= 3 {
+            return;
+        }
         self.schema_version = self.schema_version.max(2);
         self.title = clip_chars(&clean_item(&self.title).unwrap_or_default(), 40);
         self.overview = clean_items(&self.overview, 4, 200, 600);
@@ -770,6 +788,9 @@ impl SuperChunk {
 
     /// 无损补齐 v2 元信息：不调用 normalize，不裁剪既有叙事与长期事实。
     pub fn backfill_v2(&mut self) -> bool {
+        if self.schema_version >= 3 {
+            return false;
+        }
         let mut changed = false;
         if self.schema_version < 2 {
             self.schema_version = 2;
@@ -849,22 +870,184 @@ impl SuperChunk {
     }
 }
 
-/// 按 token 预算裁剪行：先整行丢弃尾部，单行仍超限时按字符硬截断。
-fn fit_token_budget(lines: Vec<String>, max_tokens: usize) -> String {
-    let mut lines = lines;
-    while lines.len() > 1
-        && crate::session::context::estimate_text_tokens(&lines.join("\n")) > max_tokens
-    {
-        lines.pop();
+fn nonblank(items: &[String]) -> impl Iterator<Item = &str> {
+    items.iter().map(String::as_str).filter(|s| !s.trim().is_empty())
+}
+
+fn validate_local_ids(ids: &[String]) -> anyhow::Result<()> {
+    for id in ids {
+        anyhow::ensure!(
+            id.strip_prefix("#1..#").and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n > 0 && *id == format!("#1..#{n}")),
+            "存在不能省略的独立消息来源"
+        );
     }
-    let out = lines.join("\n");
-    if max_tokens == 0 {
-        return String::new();
+    Ok(())
+}
+
+fn finish_v3_value(value: &mut Value, range: Option<&str>) -> anyhow::Result<()> {
+    if let Some(range) = range.filter(|r| !r.trim().is_empty()) {
+        let (start, end) = super::compress::parse_time_range(range)
+            .ok_or_else(|| anyhow::anyhow!("压缩块日期范围无效"))?;
+        value["time_range"] = Value::String(super::compress::format_time_range(start, end));
     }
-    if crate::session::context::estimate_text_tokens(&out) > max_tokens {
-        clip_chars(&out, max_tokens)
-    } else {
-        out
+    value.as_object_mut().unwrap().retain(|_, v| !v.as_array().is_some_and(Vec::is_empty));
+    Ok(())
+}
+
+/// 新提示要求把决定和限制排在前面；旧块中的明确限制也优先展示。
+fn important_fact(s: &str) -> bool {
+    ["决定", "已定", "撤销", "约束", "限制", "禁止", "不", "仅", "必须", "允许", "需要", "不得", "勿"]
+        .iter().any(|word| s.contains(*word))
+}
+
+/// 完整条目试放，不合预算就跳过该条，继续尝试后面的短项。
+struct Excerpt {
+    body: String,
+    limit: usize,
+    embedding: bool,
+}
+
+impl Excerpt {
+    fn new(limit: usize, embedding: bool) -> Self {
+        Self { body: String::new(), limit, embedding }
+    }
+
+    // 旧数据首条可能是一整段，放不下时只取完整首句，不按字符强截。
+    fn push_main(&mut self, label: &str, item: &str) -> bool {
+        if self.push(label, item) {
+            return true;
+        }
+        let first = item.split_inclusive(['。', '！', '？', '\n']).next().unwrap_or_default();
+        first.len() < item.len() && self.push(label, first)
+    }
+
+    fn push(&mut self, label: &str, item: &str) -> bool {
+        let item = item.trim();
+        if item.is_empty() || self.limit == 0 {
+            return false;
+        }
+        let before = self.body.len();
+        if before > 0 {
+            self.body.push('\n');
+        }
+        if !self.embedding {
+            self.body.push_str(label);
+        }
+        self.body.push_str(item);
+        let cost = if self.embedding {
+            self.body.chars().count()
+        } else {
+            super::context::estimate_text_tokens(&self.body)
+        };
+        if cost > self.limit {
+            self.body.truncate(before);
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod v3_chunk_tests {
+    use super::*;
+    use crate::session::context::estimate_text_tokens;
+    use serde_json::json;
+
+    #[test]
+    fn event_projection_preserves_late_results_and_legacy_serde() {
+        let long = "正文".repeat(1200);
+        let chunk: CompressedChunk = serde_json::from_value(json!({
+            "schema_version":2, "chunk":8, "title":"独有主题", "summary":["完成",long],
+            "facts":["旧事实"], "decisions":["不自动发送","不自动发送"],
+            "tool_outcomes":["output-8.log E808"], "source_message_ids":["#1..#6"],
+            "keywords":["K-8"], "open_tasks":[], "token_count":3300
+        })).unwrap();
+        let value = chunk.to_v3_value().unwrap();
+        assert_eq!(value, json!({
+            "schema_version":3, "chunk":"8", "title":"独有主题", "summary":["完成",long,"output-8.log E808"],
+            "facts":["旧事实","已决定：不自动发送","已决定：不自动发送"], "keywords":["K-8"]
+        }));
+        assert_eq!(serde_json::to_value(&chunk).unwrap()["token_count"], 3300);
+        let mut loaded: CompressedChunk = serde_json::from_value(value.clone()).unwrap();
+        loaded.normalize();
+        assert!(!loaded.backfill_v2());
+        assert_eq!(loaded.to_v3_value().unwrap(), value);
+        let body = loaded.index_text();
+        assert_eq!(body.lines().next(), Some("完成"));
+        for term in ["独有主题", "不自动发送", "output-8.log E808"] {
+            assert!(body.contains(term));
+            assert!(loaded.embed_text().contains(term));
+        }
+        assert!(loaded.embed_text().chars().count() <= 450);
+        assert!(loaded.embed_text().contains("K-8"));
+        assert!(!loaded.brief_text(450).contains("K-8"));
+    }
+
+    #[test]
+    fn stage_projection_absorbs_title_but_refuses_unrecoverable_metadata() {
+        let mut stage: SuperChunk = serde_json::from_value(json!({
+            "schema_version":2, "chunk":"merged_1_2", "merged_from_chunks":["1","2"],
+            "title":"项目甲", "overview":["实现验证"], "keywords":["项目甲"],
+            "source_message_ids":["#1..#2","#1..#4"], "token_count":99, "generation":2
+        })).unwrap();
+        let value = stage.to_v3_value().unwrap();
+        assert_eq!(value, json!({
+            "schema_version":3, "chunk":"merged_1_2", "merged_from_chunks":["1","2"],
+            "overview":["项目甲：实现验证"]
+        }));
+        let loaded: SuperChunk = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(loaded.to_v3_value().unwrap(), value);
+        stage.keywords.push("正文没有的专名".into());
+        assert!(stage.to_v3_value().is_err());
+        stage.keywords.clear();
+        for refs in [vec![], vec!["1"], vec!["2", "1"], vec!["1", "1"], vec!["1", "3"]] {
+            stage.merged_from_chunks = refs.into_iter().map(str::to_string).collect();
+            assert!(stage.to_v3_value().is_err());
+        }
+    }
+
+    #[test]
+    fn event_refuses_conflicting_or_independent_sources() {
+        let mut chunk: CompressedChunk = serde_json::from_value(json!({
+            "chunk":"1", "summary":["摘要"], "merged_from_chunks":["1"]
+        })).unwrap();
+        assert!(chunk.to_v3_value().is_err());
+        chunk.merged_from_chunks.clear();
+        for id in ["external", "#1..#0", "#1..#03", "#2..#3"] {
+            chunk.source_message_ids = vec![id.into()];
+            assert!(chunk.to_v3_value().is_err());
+        }
+    }
+
+    #[test]
+    fn budget_skips_oversize_entries_but_keeps_conditions_and_historical_tasks() {
+        let chunk = CompressedChunk {
+            title: "配对验证".into(),
+            summary: vec!["配对验证".into(), "成果".repeat(200)],
+            facts: vec!["不能".repeat(400), "仅允许本地，不得外发".into()],
+            open_tasks: vec!["检查旧记录".into()],
+            ..Default::default()
+        };
+        let brief = chunk.brief_text(75);
+        assert_eq!(brief.matches("配对验证").count(), 1);
+        assert!(brief.contains("仅允许本地，不得外发"));
+        assert!(!brief.contains("不能"));
+        assert!(brief.contains("当时未完成") && brief.contains("检查旧记录"));
+        assert!(estimate_text_tokens(&brief) <= 75);
+        assert!(chunk.brief_text(0).is_empty());
+        let stage = SuperChunk {
+            overview: vec![format!("更新完成。{}", "细节".repeat(500)), "其他主线".into()],
+            durable_facts: vec!["超长".repeat(500), "禁止重试".into()],
+            keywords: vec!["不展示的锚点".into()],
+            ..Default::default()
+        };
+        let brief = stage.brief_text(70);
+        for term in ["更新完成。", "禁止重试", "其他主线"] {
+            assert!(brief.contains(term));
+        }
+        assert!(!brief.contains("不展示的锚点"));
+        assert!(estimate_text_tokens(&brief) <= 70);
     }
 }
 
@@ -1022,7 +1205,7 @@ pub fn super_value_is_legacy(session: &Value) -> bool {
 /// null / 空数组 []（Python 旧数据）→ None；
 /// 含 overview/schema_version≥2 的对象 → SuperChunk；
 /// 其余对象（旧超级压缩块）→ CompressedChunk → SuperChunk::from_legacy。
-fn deserialize_super_compressed<'de, D>(d: D) -> Result<Option<SuperChunk>, D::Error>
+pub(crate) fn deserialize_super_compressed<'de, D>(d: D) -> Result<Option<SuperChunk>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1078,6 +1261,30 @@ pub struct SessionStats {
     pub last_request_at: String,
 }
 
+/// 执行时保留原参数，持久化和公开展示只使用脱敏副本。
+pub(crate) fn visible_tool_arguments(name: &str, arguments: &Value) -> Value {
+    if name == "create_reply_file" {
+        serde_json::json!({"name": arguments.get("name").and_then(Value::as_str)})
+    } else if name == "install_skill" {
+        let mut public = arguments.clone();
+        if let Some(Value::String(link)) = public.get_mut("url") {
+            *link = match url::Url::parse(link) {
+                Ok(mut parsed) => {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                    parsed.set_query(None);
+                    parsed.set_fragment(None);
+                    parsed.to_string()
+                }
+                Err(_) => "[链接无法安全展示]".into(),
+            };
+        }
+        public
+    } else {
+        arguments.clone()
+    }
+}
+
 /// 工具结果 artifact 引用：会话里只存预览，全文留在 artifacts/{session_id}/{id}.txt
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactRef {
@@ -1106,8 +1313,8 @@ pub struct SessionData {
     /// 反序列化兼容 Python 旧数据 `[]` 与旧超级压缩块结构
     #[serde(default, deserialize_with = "deserialize_super_compressed")]
     pub super_compressed: Option<SuperChunk>,
-    /// 当前未压缩的消息（user/assistant/tool 平铺）
-    #[serde(default)]
+    /// 引擎和 IPC 兼容视图；磁盘格式由 store::turns 统一写入。
+    #[serde(default, alias="turns", deserialize_with="super::store::turns::deserialize_messages")]
     pub messages: Vec<Message>,
     /// 最近一次请求的统计与估算校准
     #[serde(default)]

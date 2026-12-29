@@ -14,7 +14,7 @@ const COMPRESS_TOOL_PREVIEW_CHARS: usize = 4_000;
 /// 把消息渲染成压缩模型可读的对话转录。
 ///
 /// 每条消息带 `#序号`、时间与渠道头；序号从 1 开始、按本段消息计数，
-/// 用于压缩块 `source_message_ids` 与后续定位。工具调用与结果分属不同消息，
+/// 只用于区分转录中的事件，不再写回摘要。工具调用与结果分属不同消息，
 /// 各自占一个序号，但 assistant 正文与它的 tool_calls 共用同一个序号。
 pub fn build_transcript(messages: &[Message]) -> String {
     let mut blocks: Vec<String> = Vec::new();
@@ -132,22 +132,17 @@ fn short_time(time: &str) -> String {
 
 /// 压缩消息覆盖的时间范围（按 time 字段的日期部分）。
 pub fn message_time_range(messages: &[Message]) -> Option<String> {
-    let mut dates: Vec<String> = messages
-        .iter()
-        .filter_map(|m| date_part(message_time(m)))
-        .collect();
-    if dates.is_empty() {
-        return None;
-    }
-    dates.sort();
-    dates.dedup();
-    let first = dates.first()?;
-    let last = dates.last()?;
-    if first == last {
-        Some(first.clone())
-    } else {
-        Some(format!("{first} ~ {last}"))
-    }
+    let mut dates = messages.iter().filter_map(|m| {
+        let time = message_time(m);
+        let date = time.get(..10)?;
+        if time.len() > 10 && !matches!(time.as_bytes()[10], b'-' | b'T' | b' ') {
+            return None;
+        }
+        valid_date(date).then_some(date)
+    });
+    let first = dates.next()?;
+    let (start, end) = dates.fold((first, first), |(a, b), d| (a.min(d), b.max(d)));
+    Some(format_time_range(start, end))
 }
 
 fn message_time(message: &Message) -> &str {
@@ -158,14 +153,23 @@ fn message_time(message: &Message) -> &str {
     }
 }
 
-/// time 形如 `2026-11-03-10:00:00`；取前 10 位并粗校验日期格式。
-fn date_part(time: &str) -> Option<String> {
-    let date = time.get(..10)?;
-    let bytes = date.as_bytes();
-    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
-        Some(date.to_string())
+fn valid_date(date: &str) -> bool {
+    date.len() == 10
+        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .is_ok_and(|d| d.to_string() == date)
+}
+
+pub(crate) fn parse_time_range(range: &str) -> Option<(&str, &str)> {
+    let (start, end) = range.split_once('~').unwrap_or((range, range));
+    let (start, end) = (start.trim(), end.trim());
+    (valid_date(start) && valid_date(end) && start <= end).then_some((start, end))
+}
+
+pub(crate) fn format_time_range(start: &str, end: &str) -> String {
+    if start == end {
+        start.to_string()
     } else {
-        None
+        format!("{start} ~ {end}")
     }
 }
 
@@ -237,7 +241,7 @@ mod tests {
         let text = build_transcript(&messages);
         assert!(text.contains("[#1 · 2026-11-01 10:00"), "{text}");
         assert!(text.contains("飞书"));
-        assert!(text.contains("张三"));
+        assert!(text.contains("ou_1"));
         assert!(text.contains("read_file({\"path\":\"a.txt\"})"));
         assert!(text.contains("[#3 · tool result call_1 · read_file · 成功"));
         assert!(text.contains("文件内容"));
@@ -324,6 +328,20 @@ mod tests {
 
         assert!(message_time_range(&[user_at("", "x")]).is_none());
         assert!(message_time_range(&[]).is_none());
+    }
+
+    #[test]
+    fn time_ranges_only_accept_real_calendar_dates() {
+        for bad in ["2026-02-29", "2026-13-01", "2026-01-00", "2026-11-01invalid"] {
+            assert_eq!(message_time_range(&[user_at(bad, "x")]), None);
+            assert_eq!(parse_time_range(bad), None);
+        }
+        assert_eq!(parse_time_range("2024-02-29"), Some(("2024-02-29", "2024-02-29")));
+        let messages = [
+            user_at("2026-03-01-01:00:00", "later"),
+            user_at("2026-02-28-23:59:59", "earlier"),
+        ];
+        assert_eq!(message_time_range(&messages).as_deref(), Some("2026-02-28 ~ 2026-03-01"));
     }
 
     /// assistant 正文为空时不产生空块，但工具调用必须保留：

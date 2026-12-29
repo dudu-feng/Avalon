@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::channel::contact::ContactStore;
+use crate::session::visible_tool_arguments;
 use crate::config::{AppConfig, ConfigStore, ToolContextMode};
 use crate::llm::client::FinishReason;
 use crate::llm::{ChatResult, LlmState, StreamEvent, TokenUsage};
@@ -217,7 +218,7 @@ fn context_budget_error(tokens: usize, budget: ContextBudget) -> anyhow::Error {
 ///
 /// 模型切换后旧锚点不再可比，返回 0，预检会用实际组装的请求估算。
 fn anchor_tokens(session: &SessionData, model_name: &str) -> usize {
-    if session.stats.last_model != model_name {
+    if session.stats.last_input_tokens == 0 || session.stats.last_model != model_name {
         return 0;
     }
     session
@@ -258,11 +259,7 @@ where
     // 先结合通讯录判定本轮来源与可信级别，再据此构造工具上下文与工具集。
     // 桌面/后台任务固定按主人处理；外部渠道一律按通讯录现况重算，
     // 不信任调用方传入的 trust，避免旧 meta 或渠道层误判把非主人当主人。
-    let mut origin = resolve_origin(
-        input.meta.take().or_else(|| Some(run.origin.clone())),
-        contacts,
-    );
-    origin.run_id = Some(run.run_id.clone());
+    let mut origin = run.resolved_origin(contacts);
     if *cancel.borrow() {
         return finish_stopped_input(&input, &origin, vision, session, on_event);
     }
@@ -324,6 +321,10 @@ where
                 serde_json::to_string(&refs)?
             )
             .into();
+            // 从校验通过的候选取路径，不能按临时交付 ID、文件名或提交顺序猜测。
+            origin
+                .extra
+                .insert("input_paths".into(), json!(delivery.input_paths()));
             origin
                 .extra
                 .insert("delivery_files".into(), serde_json::to_value(files)?);
@@ -369,6 +370,7 @@ where
     let (user_content, attachments) = if input.attachments.is_empty() {
         (Value::String(model_input.to_string()), Vec::new())
     } else if !cfg.vision.enabled {
+        remember_unprocessed_images(&input, &mut origin, vision);
         (
             Value::String(format!(
                 "{}\n\n[图片附件未处理：视觉输入未启用]",
@@ -468,6 +470,8 @@ where
         Some(origin.clone()),
         &now,
     )];
+    // 输入附件与平台引用只随用户消息保留，后续响应和每次工具调用只需身份范围。
+    origin.extra.clear();
     let mut accumulated_message = String::new();
     let mut accumulated_thought = String::new();
     let mut accumulated_usage = TokenUsage::default();
@@ -477,14 +481,11 @@ where
     let mut batch_number = 0;
     let mut artifact_namespace = None;
     let parallel_limit = cfg.tool_execution.parallel_limit();
+    const BLOCKED: &str = "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。";
     let mut blocked_tool_round = false;
     let mut run_error = None;
     let mut partial_reply = None;
 
-    // 只保留最后一轮的真实用量：下一轮请求的锚点是「最后一次 input + output」，
-    // 而不是整个 ReAct 循环所有轮次的累加值。
-    let mut last_round_usage = TokenUsage::default();
-    let mut last_round_model = model_name.clone();
     while !tool_execution_stopped(cancel) {
         if let (Some(active), Some(water)) = (&mut active_projection, &watermarks) {
             active.revalidate(
@@ -763,11 +764,6 @@ where
             }
         }
 
-        // 记录最后一轮的真实用量；整轮结束后才写入会话统计，
-        // 中断/失败的轮次不落盘，锚点自然保持在上一次已提交的请求上。
-        last_round_usage = result.usage.clone();
-        last_round_model = result.model.clone();
-
         accumulated_message.push_str(&result.message);
         accumulated_thought.push_str(&result.thought);
         accumulated_usage += &result.usage;
@@ -775,8 +771,12 @@ where
         if let Err(error) = tool_batch::validate_calls(&result.tool_calls, &mut call_ids) {
             result.tool_calls.clear();
             if !result.message.is_empty() || !result.thought.is_empty() {
-                persisted.push(history::assistant_entry(&result, &origin));
-                session.update_current_session(&persisted[committed..])?;
+                let mut partial = history::assistant_entry(&result, &origin);
+                history::mark_failed(&mut partial, "本轮未完成");
+                persisted.push(partial);
+                session.update_current_with_usage(&persisted[committed..], None)?;
+            } else if committed > 0 {
+                session.update_current_with_usage(&[history::failure_marker(&origin, "本轮未完成")], None)?;
             }
             on_event(EngineEvent::Error {
                 code: 1,
@@ -942,6 +942,11 @@ where
         {
             obs.tool_batch(request, before, current.tools, execution);
         }
+        if all_blocked {
+            // 终止批次随失败状态一起提交，避免再写一次主文件。
+            blocked_tool_round = true;
+            break;
+        }
         session.update_current_session(&persisted[committed..])?;
         committed = persisted.len();
         if auto_projection {
@@ -957,10 +962,6 @@ where
             );
         }
         batch_number += 1;
-        if all_blocked {
-            blocked_tool_round = true;
-            break;
-        }
     }
 
     let snapshots = match (&tool_ctx.desktop_delivery, persisted[committed..].last()) {
@@ -1000,8 +1001,13 @@ where
         drop(snapshots);
         let mut pending = persisted.split_off(committed);
         history::mark_stopped(&mut pending, partial_reply, &origin);
-        session.update_current_session(&pending)?;
+        session.update_current_with_usage(&pending, None)?;
     } else if budget_error.is_none() || persisted.len() > 1 {
+        if blocked_tool_round || budget_error.is_some() {
+            // 已保存工具轨迹但没有末次模型响应。兼容视图展示错误，磁盘只记轮次终态。
+            let reason = if blocked_tool_round { BLOCKED } else { "本轮上下文超出模型输入预算。" };
+            persisted.push(history::failure_marker(&origin, reason));
+        }
         let pending = &mut persisted[committed..];
         let snapshots = match snapshots {
             Ok(files) => files,
@@ -1040,16 +1046,23 @@ where
             });
         }
         if !pending.is_empty() {
-            session.update_current_session(pending)?;
+            // 只使用正常结束时最后一次请求的有效报告，不能沿用上一批或累计用量。
+            let anchor = match pending.last() {
+                Some(Message::Assistant {
+                    model, token_usage, ..
+                }) if run_error.is_none()
+                    && budget_error.is_none()
+                    && !blocked_tool_round
+                    && token_usage.valid_anchor() =>
+                {
+                    Some((model.as_str(), token_usage))
+                }
+                _ => None,
+            };
+            session.update_current_with_usage(pending, anchor)?;
         }
         if let Some(files) = snapshots {
             files.commit();
-        }
-        // 会话已提交，记录最后一轮真实用量，作为下一次请求的锚点。
-        if run_error.is_none() {
-            if let Err(e) = session.record_request_usage(&last_round_model, &last_round_usage) {
-                log::warn!(target: "session", "记录请求用量失败: {e:#}");
-            }
         }
     }
 
@@ -1080,7 +1093,7 @@ where
     }
 
     if blocked_tool_round {
-        let message = "本轮工具调用均已被阻止，请查看工具结果并核对上次执行情况。";
+        let message = BLOCKED;
         on_event(EngineEvent::Error {
             code: 1,
             message: message.into(),
@@ -1121,6 +1134,33 @@ fn finish_stopped_input(
     Ok(outcome)
 }
 
+/// 视觉关停或请求提前停止时，只保留可核验的输入图片，不从当前缓存补历史观察。
+fn remember_unprocessed_images(
+    input: &UserInput<'_>,
+    origin: &mut MessageOrigin,
+    vision: &VisionService,
+) {
+    if input.attachments.is_empty() || origin.extra.contains_key("attachments") {
+        return;
+    }
+    let attachments: Vec<_> = input
+        .attachments
+        .iter()
+        .take(MAX_ATTACHMENTS_PER_MESSAGE)
+        .filter_map(|attachment| {
+            let meta = vision.file_store().read_sidecar(&attachment.path).ok()??;
+            meta.kind
+                .is_image()
+                .then(|| json!({ "path": attachment.path }))
+        })
+        .collect();
+    if !attachments.is_empty() {
+        origin
+            .extra
+            .insert("attachments".into(), Value::Array(attachments));
+    }
+}
+
 pub(super) fn save_stopped_input(
     input: &UserInput<'_>,
     origin: &MessageOrigin,
@@ -1128,29 +1168,16 @@ pub(super) fn save_stopped_input(
     session: &dyn SessionStore,
 ) -> Result<RunOutcome> {
     let mut origin = origin.clone();
-    if !input.attachments.is_empty() && !origin.extra.contains_key("attachments") {
-        let attachments: Vec<Value> = input
-            .attachments
-            .iter()
-            .take(MAX_ATTACHMENTS_PER_MESSAGE)
-            .filter_map(|attachment| {
-                let meta = vision
-                    .file_store()
-                    .read_sidecar(&attachment.path)
-                    .ok()
-                    .flatten()?;
-                Some(json!({
-                    "path": attachment.path, "mime": meta.mime, "size": meta.size,
-                    "sha256": meta.sha256, "original_name": meta.original_name,
-                    "width": meta.image.as_ref().map(|image| image.width),
-                    "height": meta.image.as_ref().map(|image| image.height),
-                }))
-            })
-            .collect();
-        if !attachments.is_empty() {
+    remember_unprocessed_images(input, &mut origin, vision);
+    // 队列中取消时还未生成交付候选；按正常上传校验取路径，不登记或投递文件。
+    if origin.source == MessageSource::Desktop && !input.delivery_files.is_empty() {
+        if let Ok(delivery) = crate::file::DesktopDeliveryRun::from_uploads(
+            vision.file_store(),
+            &input.delivery_files,
+        ) {
             origin
                 .extra
-                .insert("attachments".into(), Value::Array(attachments));
+                .insert("input_paths".into(), json!(delivery.input_paths()));
         }
     }
     let mut messages = vec![history::user_entry(
@@ -1158,8 +1185,9 @@ pub(super) fn save_stopped_input(
         Some(origin.clone()),
         &history::now_str(),
     )];
+    origin.extra.clear();
     history::mark_stopped(&mut messages, None, &origin);
-    session.update_current_session(&messages)?;
+    session.update_current_with_usage(&messages, None)?;
     Ok(RunOutcome::Stopped)
 }
 
@@ -1168,10 +1196,9 @@ pub(super) fn save_stopped_input(
 /// 桌面端与定时任务固定为 Owner；飞书/QQ 一律按当前通讯录重算，
 /// 不采信调用方写入的 trust，避免旧文件或渠道层误判。
 pub(super) fn resolve_origin(
-    meta: Option<MessageOrigin>,
+    mut origin: MessageOrigin,
     contacts: &ContactStore,
 ) -> MessageOrigin {
-    let mut origin = meta.unwrap_or_default();
 
     if matches!(origin.source, MessageSource::Desktop | MessageSource::Task) {
         origin.trust = TrustLevel::Owner;
@@ -1179,30 +1206,26 @@ pub(super) fn resolve_origin(
     }
 
     let prefix = origin.source.channel_prefix().unwrap_or_default();
-    let prefixed = format!("{prefix}:");
-    let raw = origin
-        .sender_id
-        .as_deref()
-        .or_else(|| origin.extra.get("sender").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.strip_prefix(&prefixed).unwrap_or(s).to_string());
-
-    let Some(raw) = raw else {
-        // 外部渠道却没有发言人：按最保守级别处理
-        origin.trust = TrustLevel::External;
-        return origin;
-    };
-
-    let id = format!("{prefix}:{raw}");
-    origin.trust = if contacts.is_owner(prefix, &raw) {
-        TrustLevel::Owner
-    } else if contacts.get(&id).is_some() {
-        TrustLevel::Known
+    // 旧入口的 sender 只能补缺，不能覆盖另一个身份或跨渠道授信。
+    let legacy = origin.extra.remove("sender");
+    let legacy_id = legacy
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|id| crate::channel::contact::raw_sender_id(prefix, id));
+    let raw = if origin.sender_id.is_none() {
+        legacy_id
     } else {
-        TrustLevel::External
+        origin
+            .platform_sender()
+            .filter(|id| legacy.is_none() || Some(*id) == legacy_id)
     };
-    origin.sender_id = Some(id);
+    origin.sender_id = raw.map(str::to_owned);
+    origin.sender_name = None;
+    origin.trust = match origin.sender_id.as_deref() {
+        Some(id) if contacts.is_owner(prefix, id) => TrustLevel::Owner,
+        Some(id) if contacts.get(&format!("{prefix}:{id}")).is_some() => TrustLevel::Known,
+        _ => TrustLevel::External,
+    };
     origin
 }
 
@@ -1228,30 +1251,7 @@ fn tool_offered(tools_schema: &[Value], name: &str) -> bool {
     })
 }
 
-/// 把 ChatResult 的 tool_calls 转成 OpenAI assistant 消息（arguments 必须是 JSON 字符串）
-fn visible_tool_arguments(name: &str, arguments: &Value) -> Value {
-    if name == "create_reply_file" {
-        json!({"name": arguments.get("name").and_then(Value::as_str)})
-    } else if name == "install_skill" {
-        let mut public = arguments.clone();
-        if let Some(Value::String(link)) = public.get_mut("url") {
-            *link = match url::Url::parse(link) {
-                Ok(mut parsed) => {
-                    let _ = parsed.set_username("");
-                    let _ = parsed.set_password(None);
-                    parsed.set_query(None);
-                    parsed.set_fragment(None);
-                    parsed.to_string()
-                }
-                Err(_) => "[链接无法安全展示]".into(),
-            };
-        }
-        public
-    } else {
-        arguments.clone()
-    }
-}
-
+/// 把工具调用转为 OpenAI 兼容消息。
 fn assistant_tool_calls_msg(result: &ChatResult) -> Value {
     let tool_calls: Vec<Value> = result
         .tool_calls
@@ -1547,6 +1547,7 @@ mod tests {
         let session = session_with_stats("m1", 100, 20);
         assert_eq!(anchor_tokens(&session, "m1"), 120);
         assert_eq!(anchor_tokens(&session, "m2"), 0);
+        assert_eq!(anchor_tokens(&session_with_stats("m1", 0, 20), "m1"), 0);
 
         let overflow = session_with_stats("m1", usize::MAX, 1);
         assert_eq!(anchor_tokens(&overflow, "m1"), usize::MAX);
@@ -1644,14 +1645,14 @@ mod tests {
                 "trust": "external"
             }));
             assert_eq!(
-                resolve_origin(Some(origin), &contacts).trust,
+                resolve_origin(origin, &contacts).trust,
                 TrustLevel::Owner,
                 "{source} 应固定为主人"
             );
         }
     }
 
-    /// 外部渠道的信任级别必须按通讯录现况重算，并统一补上渠道前缀；
+    /// 外部渠道的信任级别必须按通讯录现况重算，来源只留原始平台 ID；
     /// 没有发言人时按最保守的 External 处理。
     #[test]
     fn resolve_origin_recomputes_channel_trust_from_contacts() {
@@ -1664,33 +1665,47 @@ mod tests {
         let owner = MessageOrigin::from_value(json!({
             "source": "feishu",
             "sender_id": "feishu:ou_owner",
+            "sender": "ou_owner",
+            "sender_name": "临时昵称",
             "trust": "external"
         }));
-        let resolved = resolve_origin(Some(owner), &contacts);
+        let resolved = resolve_origin(owner, &contacts);
         assert_eq!(resolved.trust, TrustLevel::Owner);
-        assert_eq!(resolved.sender_id.as_deref(), Some("feishu:ou_owner"));
+        assert_eq!(resolved.sender_id.as_deref(), Some("ou_owner"));
+        assert!(!resolved.extra.contains_key("sender"));
+        assert!(resolved.sender_name.is_none());
 
-        // 裸 id 也要归一化成带前缀的形式
+        // 裸 id 查通讯录时才补前缀。
         let friend = MessageOrigin::from_value(json!({
             "source": "feishu",
             "sender_id": "ou_friend"
         }));
-        let resolved = resolve_origin(Some(friend), &contacts);
+        let resolved = resolve_origin(friend, &contacts);
         assert_eq!(resolved.trust, TrustLevel::Known);
-        assert_eq!(resolved.sender_id.as_deref(), Some("feishu:ou_friend"));
+        assert_eq!(resolved.sender_id.as_deref(), Some("ou_friend"));
+
+        for invalid in [
+            json!({"source":"qq", "sender_id":"ou_owner"}),
+            json!({"source":"feishu", "sender_id":"qq:ou_owner"}),
+            json!({"source":"feishu", "sender_id":"feishu:feishu:ou_owner"}),
+            json!({"source":"feishu", "sender_id":"ou_owner", "sender":"ou_friend"}),
+        ] {
+            let resolved = resolve_origin(MessageOrigin::from_value(invalid), &contacts);
+            assert_eq!(resolved.trust, TrustLevel::External);
+        }
 
         let stranger = MessageOrigin::from_value(json!({
             "source": "feishu",
             "sender_id": "feishu:ou_stranger"
         }));
         assert_eq!(
-            resolve_origin(Some(stranger), &contacts).trust,
+            resolve_origin(stranger, &contacts).trust,
             TrustLevel::External
         );
 
         let no_sender = MessageOrigin::from_value(json!({"source": "qq"}));
         assert_eq!(
-            resolve_origin(Some(no_sender), &contacts).trust,
+            resolve_origin(no_sender, &contacts).trust,
             TrustLevel::External
         );
     }

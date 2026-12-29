@@ -577,6 +577,16 @@ fn is_owner_id(data: &ContactData, id: &str) -> bool {
     data.owners.values().any(|o| o.id == id)
 }
 
+/// 新消息使用平台原始 ID；旧记录只允许剥离一次与来源匹配的渠道前缀。
+pub(crate) fn raw_sender_id<'a>(channel: &str, id: &'a str) -> Option<&'a str> {
+    let raw = match (channel, id.split_once(':')) {
+        ("feishu" | "qq", None) => id,
+        ("feishu" | "qq", Some((prefix, rest))) if prefix == channel => rest,
+        _ => return None,
+    };
+    (!raw.is_empty() && !raw.contains(':') && raw.trim() == raw).then_some(raw)
+}
+
 /// 规范化 id：已带 feishu:/qq: 前缀的原样保留，裸 id 按渠道补前缀
 fn canonical_id(channel: &str, raw: &str) -> String {
     if raw.starts_with("feishu:") || raw.starts_with("qq:") {

@@ -210,11 +210,12 @@ pub(crate) fn fail(engine: &Engine, target: &Target, id: &str) -> Outcome {
 }
 
 pub(crate) fn verify_owner(origin: &MessageOrigin, current_owner: Option<String>) -> Result<()> {
-    let prefix = origin.source.channel_prefix().unwrap_or_default();
-    if let Some(owner) = current_owner {
-        if origin.sender_id.as_deref() == Some(format!("{prefix}:{owner}").as_str()) {
-            return Ok(());
-        }
+    if origin.trust == TrustLevel::Owner
+        && current_owner
+            .as_deref()
+            .is_some_and(|owner| origin.platform_sender() == Some(owner))
+    {
+        return Ok(());
     }
     bail!("附件的原始发送者不是当前渠道主人")
 }
@@ -236,6 +237,30 @@ mod tests {
         assert_eq!(receipt.finish(Outcome::Sent), Outcome::Sent);
         assert_eq!(restarted.status(), Outcome::Sent);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owner_check_accepts_raw_and_matching_legacy_ids_only() {
+        for (source, prefix, other) in [
+            (MessageSource::Feishu, "feishu", "qq"),
+            (MessageSource::Qq, "qq", "feishu"),
+        ] {
+            let mut origin = MessageOrigin::new(source, TrustLevel::Owner);
+            let owner = Some("ou_a".to_string());
+            for id in ["ou_a".to_string(), format!("{prefix}:ou_a")] {
+                origin.sender_id = Some(id);
+                assert!(verify_owner(&origin, owner.clone()).is_ok());
+                assert!(verify_owner(&origin, Some("ou_b".into())).is_err());
+                assert!(verify_owner(&origin, None).is_err());
+            }
+            for id in [format!("{other}:ou_a"), format!("{prefix}:{prefix}:ou_a")] {
+                origin.sender_id = Some(id);
+                assert!(verify_owner(&origin, owner.clone()).is_err());
+            }
+            origin.sender_id = Some("ou_a".into());
+            origin.trust = TrustLevel::External;
+            assert!(verify_owner(&origin, owner).is_err());
+        }
     }
 
     #[test]

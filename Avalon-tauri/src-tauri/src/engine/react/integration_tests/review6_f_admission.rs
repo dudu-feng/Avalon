@@ -215,7 +215,24 @@ async fn empty_and_matching_allowlists_still_bind_and_dispatch_both_channels() {
             assert_eq!(counts[1], 1);
             assert!(counts[2] >= 1);
             assert!(f.contacts.is_owner(channel, id));
-            assert_eq!(f.on_disk().messages.len(), 2);
+            let saved = f.on_disk();
+            assert_eq!(saved.messages.len(), 2);
+            let Message::User {
+                content,
+                meta: Some(origin),
+                ..
+            } = &saved.messages[0]
+            else {
+                panic!("缺少渠道用户来源");
+            };
+            assert_eq!(content, "fixture accepted");
+            assert_eq!(origin.source.channel_prefix(), Some(channel));
+            assert_eq!(origin.sender_id.as_deref(), Some(id));
+            assert_eq!(origin.trust, TrustLevel::Owner);
+            assert!(origin.run_id.is_some());
+            assert!(origin.sender_name.is_none());
+            assert!(!origin.extra.contains_key("sender"));
+            assert!(!origin.extra.contains_key("content_type"));
             assert_eq!(engine.pending_count(), 0);
         }
     }

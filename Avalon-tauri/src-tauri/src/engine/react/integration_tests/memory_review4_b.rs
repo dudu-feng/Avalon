@@ -45,7 +45,7 @@ mod rolling_tests {
                     json!({"title":"一","summary":["fourmarker"],"tool_outcomes":["fieldmarker"]}),
                     json!({"title":"二","summary":["第二段"]}),
                     json!({"title":"三","summary":["第三段"]}),
-                    json!({"title":"阶段","overview":["总览"]}),
+                    json!({"overview":["总览"],"durable_facts":[],"threads":[]}),
                 ] {
                     let (stream, _) = read_request(&provider).await;
                     let result = json!({"choices":[{"message":{"content":text.to_string()}}]});
@@ -54,10 +54,9 @@ mod rolling_tests {
             };
             let work = async {
                 for n in 1..=3 {
-                    s.update_current_session(&[history::user_entry(
+                    s.update_current_session(&[desktop_input(
                         &format!("原文{n}"),
-                        None,
-                        "t",
+                        "2026-12-28-09:00:00",
                     )])
                     .unwrap();
                     assert!(s.compress_session().await.unwrap());
@@ -76,6 +75,20 @@ mod rolling_tests {
                 blocked
             );
             assert_eq!(chunks.join("1.json").is_file(), !blocked);
+            if !blocked {
+                let archived: Value =
+                    serde_json::from_slice(&fs::read(chunks.join("1.json")).unwrap()).unwrap();
+                assert_eq!(
+                    archived,
+                    json!({
+                        "schema_version":3,"chunk":"1","title":"一","summary":["fourmarker","fieldmarker"],
+                        "time_range":"2026-12-28"
+                    })
+                );
+                let stage = d.super_compressed.as_ref().unwrap();
+                assert_eq!(stage.merged_from_chunks, ["1"]);
+                assert_eq!(stage.schema_version, 3);
+            }
             let search = || {
                 search_session_memory(
                     &json!({"query":"fourmarker","mode":"keyword"}),
@@ -113,7 +126,7 @@ async fn response_completion() {
             cfg.session_memory.preserve_recent_rounds = 0
         });
         f.session
-            .update_current_session(&[history::user_entry("originalmarker", None, "t")])
+            .update_current_session(&[desktop_input("originalmarker", "t")])
             .unwrap();
         let before = serde_json::to_value(f.on_disk()).unwrap();
         let work = async {
@@ -164,7 +177,7 @@ async fn stage_truncated() {
     let work = async {
         for _ in 0..3 {
             f.session
-                .update_current_session(&[history::user_entry("original", None, "t")])
+                .update_current_session(&[desktop_input("original", "t")])
                 .unwrap();
             assert!(f.session.compress_session().await.unwrap());
         }
@@ -180,6 +193,66 @@ async fn stage_truncated() {
 }
 
 #[tokio::test]
+async fn incomplete_stage_keeps_previous_stage_and_recent_chunks() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = Fixture::with_config(&provider, |cfg| {
+        cfg.session_memory.preserve_recent_rounds = 0;
+        cfg.session_memory.max_chunks = 1;
+    });
+    let service = async {
+        for text in [
+            json!({"title":"一","summary":["开始"]}),
+            json!({"title":"二","summary":["继续"]}),
+            json!({"overview":["旧主线"],"durable_facts":[],"threads":[{"topic":"事项","state":"跟进"}]}),
+            json!({"title":"三","summary":["近期"]}),
+            json!({"overview":["缺少线索数组"],"durable_facts":[]}),
+        ] {
+            let (stream, _) = read_request(&provider).await;
+            let result = json!({"choices":[{"message":{"content":text.to_string()}}]});
+            respond(stream, "200 OK", "application/json", &result.to_string()).await;
+        }
+    };
+    let work = async {
+        for n in 1..=3 {
+            fixture
+                .session
+                .update_current_session(&[desktop_input(
+                    &format!("原文{n}"),
+                    "2026-12-28-09:00:00",
+                )])
+                .unwrap();
+            assert!(fixture.session.compress_session().await.unwrap());
+        }
+        let data = fixture.on_disk();
+        let stage = data.super_compressed.unwrap();
+        assert_eq!(stage.chunk, "merged_1_1");
+        assert_eq!(stage.overview, ["旧主线"]);
+        assert_eq!(stage.threads[0].state, "跟进");
+        assert_eq!(data.compress_round, 3);
+        assert_eq!(
+            data.compressed
+                .iter()
+                .map(|c| c.chunk.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "3"]
+        );
+        let path = fixture
+            .config
+            .get()
+            .session_path()
+            .join("history")
+            .join(data.id);
+        assert!(!path.join("chunks/2.json").exists());
+        assert!(!path.join("raw/merged_1_2.json").exists());
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(work, service)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn review4_truncated() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::with_config(&provider, |cfg| {
@@ -187,7 +260,7 @@ async fn review4_truncated() {
     });
     fixture
         .session
-        .update_current_session(&[history::user_entry("originalmarker", None, "t")])
+        .update_current_session(&[desktop_input("originalmarker", "t")])
         .unwrap();
     let tools = FixtureTools::default();
     let (_stop, mut cancel) = watch::channel(false);

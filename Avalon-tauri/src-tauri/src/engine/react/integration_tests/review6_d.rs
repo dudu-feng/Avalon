@@ -50,6 +50,7 @@ async fn images(
             message_id: None,
         })
         .unwrap();
+    let path = file.path.clone();
     let mut input = UserInput::plain("sample");
     if delivery {
         input.delivery_files.push(file.path);
@@ -149,6 +150,9 @@ async fn images(
         assert_eq!(counts, [0, 0]);
     } else {
         result.unwrap();
+        assert!(matches!(f.on_disk().messages.first(), Some(Message::User {
+            meta: Some(origin), ..
+        }) if origin.extra["attachments"][0]["path"] == path));
         assert_eq!(
             counts,
             [
@@ -235,9 +239,22 @@ async fn queued_image_rechecks_configuration_and_honors_cancellation() {
             })
             .unwrap();
         let mut input = UserInput::plain("second");
-        input
-            .attachments
-            .push(crate::vision::ChatAttachment { path: file.path });
+        let text = f
+            .vision
+            .file_store()
+            .save(crate::file::SaveRequest {
+                bytes: b"fixture",
+                original_name: "report.txt",
+                declared_mime: Some("text/plain"),
+                source: crate::file::FileSource::Upload,
+                session_id: None,
+                message_id: None,
+            })
+            .unwrap();
+        input.delivery_files = vec![file.path.clone(), text.path.clone()];
+        input.attachments.push(crate::vision::ChatAttachment {
+            path: file.path.clone(),
+        });
         input.image_acknowledgements = f
             .vision
             .capability()
@@ -267,6 +284,23 @@ async fn queued_image_rechecks_configuration_and_honors_cancellation() {
             let result = second.await;
             if stop {
                 result.unwrap();
+                let saved = f.on_disk();
+                let origin = saved
+                    .messages
+                    .iter()
+                    .find_map(|message| match message {
+                        Message::User {
+                            meta: Some(origin), ..
+                        } if origin.run_id.as_deref() == Some("second") => Some(origin),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    origin.extra["attachments"],
+                    json!([
+                        {"path":file.path}, {"path":text.path}
+                    ])
+                );
             } else {
                 assert!(result.unwrap_err().to_string().contains("图片接收方"));
             }

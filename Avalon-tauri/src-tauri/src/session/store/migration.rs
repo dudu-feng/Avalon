@@ -58,6 +58,10 @@ fn plan_message_cleanup(path: &Path, raw: bool, changes: &mut Vec<CleanupChange>
     if items.is_null() && !raw {
         return Ok(());
     }
+    if raw && items.get(0).is_some_and(|m| m.get("turn_id").is_some()) {
+        // 此清洗器仅处理旧版扁平消息，不能重写已转换的轮次。
+        return Ok(());
+    }
     let originals = items.as_array().context("清洗来源缺少消息数组")?;
     let parsed: Vec<Message> = serde_json::from_value(items.clone())?;
     let mut cleaned = parsed.clone();
@@ -309,6 +313,8 @@ impl FileSessionStore {
             anyhow::bail!("迁移失败：main 会话缺少 id");
         }
         let main_id = main_data.id.clone();
+        let uses_turns = serde_json::from_slice::<serde_json::Value>(&fs::read(&main_path)?)?
+            .get("turns").is_some();
 
         // ② 归档其余旧 current，并收集未压缩消息
         let cfg = self.config.get();
@@ -389,7 +395,18 @@ impl FileSessionStore {
                     log::warn!(target: "session", "迁移：工具来源无法核实，整轮保留在归档 {}", data.id);
                     continue;
                 }
-                prepare_merge_group(&mut group, Some((&data.id, turn)));
+                if uses_turns {
+                    // 同一轮重试时比较写入后可回读的记录。无法安全合并的轮次只留原归档。
+                    match super::turns::project_legacy_turn(&group, &data.id, turn + 1) {
+                        Ok(saved) => group = saved,
+                        Err(_) => {
+                            report.skipped_turns += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    prepare_merge_group(&mut group, Some((&data.id, turn)));
+                }
                 merge.push((data.id.clone(), group));
             }
             delete_paths.push(path);
@@ -621,7 +638,7 @@ fn migration_identity(path: &Path, data: &SessionData) -> Result<serde_json::Val
     let mut value = serde_json::to_value(data)?;
     let fields = value.as_object_mut().context("会话形状非法")?;
     for (key, item) in raw.as_object().context("会话形状非法")? {
-        if !fields.contains_key(key) {
+        if key != "turns" && !fields.contains_key(key) {
             fields.insert(key.clone(), item.clone());
         }
     }

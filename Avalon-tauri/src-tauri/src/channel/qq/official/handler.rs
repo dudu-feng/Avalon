@@ -292,12 +292,8 @@ impl MessageHandler {
             },
         );
 
-        let mut history_text = if msg.text.trim().is_empty() {
-            "发来一张图片".to_string()
-        } else {
-            msg.text.clone()
-        };
-
+        // 纯图允许空正文；下载提示和主动引用索引仅在当轮提供给模型。
+        let mut model_text = msg.text.clone();
         let mut attachments = pending;
         for attachment in &msg.images {
             match self
@@ -305,18 +301,13 @@ impl MessageHandler {
                 .await
             {
                 Ok(path) => attachments.push(ChatAttachment { path }),
-                Err(e) => {
-                    // 不丢整条消息：把原因写进正文，用户和模型都知道发生了什么
-                    history_text.push_str(&format!("\n\n[图片下载失败：{e:#}]"));
-                }
+                Err(_) => model_text.push_str("\n\n[图片下载失败，请重新发送]"),
             }
         }
-
-        // 来源由 origin 统一渲染；msg_idx 只在本轮提示，供引用回复使用
-        let model_text = match msg.msg_idx_hint() {
-            Some(hint) => format!("{history_text}\n\n{hint}"),
-            None => history_text.clone(),
-        };
+        if let Some(hint) = msg.msg_idx_hint() {
+            model_text.push_str("\n\n");
+            model_text.push_str(&hint);
+        }
         let delivery_files = if attachment_owner {
             // 两部分均由 QQ 下载入库；挂起部分已按私聊及发信人精确匹配。
             attachments.iter().map(|image| image.path.clone()).collect()
@@ -325,11 +316,9 @@ impl MessageHandler {
         };
         let input = UserInput {
             for_model: &model_text,
-            for_history: &history_text,
-            meta: Some(msg.origin()),
             attachments,
             delivery_files,
-            image_acknowledgements: Vec::new(),
+            ..UserInput::plain(&msg.text)
         };
 
         let stream_enabled = !msg.is_group() && self.config.official.stream_c2c;

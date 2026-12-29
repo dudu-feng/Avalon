@@ -50,10 +50,12 @@ impl Drop for Fixture {
 }
 
 fn message(text: &str) -> Message {
+    let mut origin = MessageOrigin::desktop_owner();
+    origin.run_id = Some(format!("test_{:032x}", rand::random::<u128>()));
     Message::User {
         time: "t".into(),
         content: text.into(),
-        meta: None,
+        meta: Some(origin),
     }
 }
 
@@ -68,13 +70,60 @@ fn hold(path: &std::path::Path) -> fs::File {
 }
 
 #[test]
+fn scoped_turns_keep_recall_permissions_from_main_to_raw() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let mut data = store.read_current().unwrap();
+    let cases = json!([
+        {"source":"desktop"},
+        {"source":"task","task_id":"job"},
+        {"source":"feishu","chat_id":"room","sender_id":"same","is_owner":true},
+        {"source":"qq","chat_id":"room","sender_id":"same","is_owner":true}
+    ]);
+    let mut callers = Vec::new();
+    for (n, mut turn) in cases.as_array().unwrap().iter().cloned().enumerate() {
+        turn["turn_id"] = json!(format!("r{n}"));
+        turn["messages"] = json!([
+            {"role":"user","time":"t","content":"检查"},
+            {"role":"assistant","time":"t","content":"","tool_calls":[{"id":"same","name":"read_file","arguments":{"n":n}}]},
+            {"role":"tool","time":"t","content":"ok","tool_call_id":"same","status":"success"}
+        ]);
+        let parsed: RawChunkContent = serde_json::from_value(json!([turn])).unwrap();
+        let messages = parsed.into_messages();
+        let Message::User { meta: Some(origin), .. } = &messages[0] else { panic!() };
+        callers.push(origin.clone());
+        data.messages.extend(messages);
+    }
+    store.write_current(&data).unwrap();
+    for archived in [false, true] {
+        if archived {
+            store.write_raw_chunk(&data.id, 1, &data.messages).unwrap();
+            data.compress_round = 1;
+            data.messages.clear();
+            store.write_current(&data).unwrap();
+        }
+        for (i, caller) in callers.iter().enumerate() {
+            for n in 0..callers.len() {
+                let run = format!("r{n}");
+                let target = RecallTarget::Arguments { tool_call_id: "same", run_id: Some(&run) };
+                let result = store.recall_tool_record(&data.id, target, RecallAccess::Model(caller));
+                assert_eq!(result.is_ok(), i == n);
+                if i == n { assert_eq!(result.unwrap(), json!({"n":n}).to_string()); }
+            }
+            let ambiguous = RecallTarget::Arguments { tool_call_id: "same", run_id: None };
+            assert!(store.recall_tool_record(&data.id, ambiguous, RecallAccess::Model(caller)).is_err());
+        }
+    }
+}
+
+#[test]
 fn session_recovery_refuses_active_delete() {
     let f = Fixture::new();
     let mut data = f.store.read_current().unwrap();
     data.compress_round = 1;
     data.messages.push(message("retained"));
     f.store
-        .write_raw_chunk(&data.id, 1, &vec![message("raw"); 4])
+        .write_raw_chunk(&data.id, 1, &(0..4).map(|_| message("raw")).collect::<Vec<_>>())
         .unwrap();
     f.store.write_current(&data).unwrap();
     data.status = SessionStatus::Archived;

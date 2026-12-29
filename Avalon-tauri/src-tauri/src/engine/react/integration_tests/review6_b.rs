@@ -13,7 +13,7 @@ fn ctx(contacts: &ContactStore, source: MessageSource, id: &str) -> ToolContext 
         }
         .into(),
     );
-    ToolContext::from_origin(&resolve_origin(Some(origin), contacts))
+    ToolContext::from_origin(&resolve_origin(origin, contacts))
 }
 #[tokio::test]
 async fn revoke_blocks_regular_scheduled_and_sending_tools() {

@@ -396,6 +396,11 @@ pub fn copy_verified_expected(source: &Path, target: &Path, expected: &BackupFil
 
 /// 只读预检：新备份必须有已发布且匹配全部文件的清单；旧备份逐文件解析结构。
 pub fn validate(root: &Path) -> Result<VerifiedBackup> {
+    verify_backup(root, false)
+}
+
+/// 原始块可随本次清单一起查阅，但不放宽任何恢复路径限制。
+fn verify_backup(root: &Path, for_listing: bool) -> Result<VerifiedBackup> {
     if !root
         .file_name()
         .and_then(|name| name.to_str())
@@ -450,9 +455,21 @@ pub fn validate(root: &Path) -> Result<VerifiedBackup> {
     for file in &files {
         ensure_safe_path(root, &file.relative)?;
         verify_file(&root.join(&file.relative), file)?;
+        if for_listing && manifested && is_raw_original(&file.relative) {
+            continue;
+        }
         validate_structure(&file.relative, &fs::read(root.join(&file.relative))?)?;
     }
     Ok(VerifiedBackup { files, manifested })
+}
+
+fn is_raw_original(relative: &Path) -> bool {
+    let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
+    matches!(parts.as_slice(), [memory, session, history, id, raw, name]
+        if memory == "memory" && session == "session" && history == "history"
+            && crate::session::artifact::is_safe_id(id) && raw == "raw"
+            && name.strip_suffix(".json").is_some_and(|stem| stem.parse::<usize>()
+                .is_ok_and(|n| n > 0 && n.to_string() == stem)))
 }
 
 fn validate_structure(relative: &Path, bytes: &[u8]) -> Result<()> {
@@ -495,7 +512,7 @@ pub fn list(root: &Path) -> Vec<BackupUsage> {
     let mut out: Vec<_> = entries
         .flatten()
         .filter_map(|entry| {
-            let verified = validate(&entry.path()).ok()?;
+            let verified = verify_backup(&entry.path(), true).ok()?;
             Some(BackupUsage {
                 run_id: entry.file_name().to_string_lossy().into_owned(),
                 files: verified.files.len(),
@@ -567,7 +584,7 @@ pub fn prune(root: &Path, keep: usize, max_age_days: i64, protect: &str) -> Prun
             continue;
         }
         let path = root.join(&entry.run_id);
-        if !validate(&path).is_ok_and(|backup| backup.manifested) {
+        if !verify_backup(&path, true).is_ok_and(|backup| backup.manifested) {
             continue;
         }
         match fs::remove_dir_all(&path) {

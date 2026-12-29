@@ -10,7 +10,7 @@ interface Props {
 }
 
 const actions: Record<string, string> = {
-  [STRUCTURE]: '重构会话结构', [VECTOR]: '重建向量记忆库', 'maintenance.restore': '恢复会话备份',
+  [STRUCTURE]: '重构会话结构', [VECTOR]: '重建向量记忆库',
 };
 const statuses = { ok: '完成', partial: '部分完成', failed: '失败', cancelled: '已取消' };
 
@@ -21,7 +21,7 @@ function Errors({ errors }: { errors?: string[] }) {
 
 export function MaintenancePanel({ maintenance, dirty }: Props) {
   const { check, result, busy, progress, cancelling, executing, backups, runs, historyError,
-    loadingHistory, loadHistory, prepare, restoreBackup, cancelRun } = maintenance;
+    loadingHistory, loadHistory, prepare, cancelRun } = maintenance;
   const disabled = dirty || busy !== null;
   const buildingIndex = busy === VECTOR && progress?.phase === 'apply';
   // 离开标签页即关闭记录，运行结束时不再加载已收起的内容。
@@ -75,12 +75,11 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
           <summary>备份与记录</summary>
           {loadingHistory ? <p role="status">正在读取…</p> : historyError ? <p role="alert">{historyError}</p> : (
             <>
-              <h3 className={styles.subheading}>会话备份</h3>
-              {!backups.length && <p>暂无备份。重构或恢复前会自动备份原件。</p>}
+              <h3 className={styles.subheading}>会话原件备份</h3>
+              {!backups.length && <p>暂无备份。重构前会自动备份需要改写的文件，供查阅。</p>}
               {backups.map(file => (
                 <div key={file.run_id} className={styles.itemRow}>
                   <span>{file.created_at && new Date(file.created_at).toLocaleString()} · {file.files} 个文件<br />{file.run_id}</span>
-                  <Button size="sm" variant="secondary" disabled={disabled} onClick={() => restoreBackup(file.run_id)}>恢复备份</Button>
                 </div>
               ))}
               <h3 className={styles.subheading}>最近运行</h3>

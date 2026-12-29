@@ -11,7 +11,7 @@ pub struct MemoryDoc {
     pub description: String,
     /// 关键词列表（对应 Python keyWords，仅随结果返回，不参与检索）
     pub keywords: Vec<String>,
-    /// 会话时间戳 "YYYY-MM-DD-HH_MM_SS"（定长，字符串比较 = 时间比较）
+    /// 保留旧 bincode 字段位置。get 返回块的 time_range，未知为空串。
     pub timestamp: String,
     /// 512 维 L2 归一化向量（embedder 输出即归一化）
     pub vector: Vec<f32>,

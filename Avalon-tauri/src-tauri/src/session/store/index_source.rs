@@ -50,7 +50,7 @@ fn session(path: &Path, scan: &mut SourceScan) -> Result<SessionData> {
     if super_value_is_legacy(&value) {
         scan.old_stage += 1;
     }
-    let data: SessionData = serde_json::from_value(value)?;
+    let data = super::turns::decode_session(value)?;
     if !data.id.is_empty() {
         ensure_safe_session_id(&data.id)?;
     }

@@ -16,6 +16,18 @@ impl FileSessionStore {
         std::fs::create_dir_all(&raw_dir)?;
         let path = raw_dir.join(format!("{chunk}.json"));
         anyhow::ensure!(!path.try_exists()?, "原始块已存在，拒绝覆盖未确认的数据");
+        self.write_atomic(&path, &super::turns::encode_raw(messages)?)
+    }
+
+    pub(super) fn write_legacy_raw_chunk(
+        &self,
+        session_id: &str,
+        chunk: usize,
+        messages: &[Message],
+    ) -> Result<()> {
+        let path = self.history_dir().join(session_id).join("raw").join(format!("{chunk}.json"));
+        anyhow::ensure!(!path.try_exists()?, "原始块已存在，拒绝覆盖未确认的数据");
+        // 未执行维护的旧会话可能仍有无法分轮的早期消息，原样归档，不推断身份。
         let mut artifact_ids: Vec<String> = messages
             .iter()
             .filter_map(|m| match m {
@@ -113,7 +125,9 @@ impl FileSessionStore {
                 crate::session::SessionStructureError("原始历史块归属不符".into())
             );
         }
-        Ok(raw.into_messages())
+        let messages = raw.into_messages();
+        anyhow::ensure!(!messages.is_empty(), crate::session::SessionStructureError("原始历史块为空".into()));
+        Ok(messages)
     }
 
     pub(crate) fn read_bounded_record(

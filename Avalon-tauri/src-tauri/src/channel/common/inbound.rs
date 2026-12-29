@@ -15,10 +15,10 @@ static CLAIM_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) struct InboundStore {
     root: PathBuf,
     capacity: usize,
-    continuity_required: bool,
+    legacy_candidates: Option<Vec<PathBuf>>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Layout {
     version: u32,
     data_root: PathBuf,
@@ -26,99 +26,154 @@ struct Layout {
     legacy_inbound_present: Vec<bool>,
 }
 
-fn read_layout(data_root: &Path) -> Result<Layout> {
-    let path = data_root.join("channels/inbound-layout-v2.json");
+fn layout_path(data_root: &Path) -> PathBuf {
+    data_root.join("channels/inbound-layout-v2.json")
+}
+
+fn read_layout(data_root: &Path) -> Result<Option<Layout>> {
+    let path = layout_path(data_root);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("无法读取渠道去重位置记录"),
+    };
     anyhow::ensure!(
-        fs::metadata(&path)?.len() <= 65536,
-        "入站路径确认文件超过限制"
+        meta.is_file() && meta.len() <= 65536,
+        "渠道去重位置记录类型或大小异常"
     );
-    let layout: Layout = serde_json::from_slice(&fs::read(path)?)?;
+    let layout: Layout =
+        serde_json::from_slice(&fs::read(path)?).context("渠道去重位置记录损坏，原件已保留")?;
     anyhow::ensure!(
         layout.version == 2 && layout.data_root == data_root,
-        "入站路径确认归属不符"
+        "渠道去重位置记录版本或归属不符"
     );
     anyhow::ensure!(
         layout.legacy_launch_roots.len() <= 32
-            && layout
-                .legacy_launch_roots
-                .iter()
-                .all(|p| p.is_absolute() && p.is_dir()),
-        "旧启动目录缺失或无效，已暂停入站"
+            && layout.legacy_launch_roots.iter().all(|p| p.is_absolute())
+            && layout.legacy_inbound_present.len() == layout.legacy_launch_roots.len(),
+        "旧渠道去重位置记录不完整"
     );
-    anyhow::ensure!(
-        layout.legacy_inbound_present.len() == layout.legacy_launch_roots.len(),
-        "旧入站目录清单不完整"
-    );
-    for (root, present) in layout
-        .legacy_launch_roots
-        .iter()
-        .zip(&layout.legacy_inbound_present)
-    {
-        if *present {
+    Ok(Some(layout))
+}
+
+fn record_directory_exists(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => {
             anyhow::ensure!(
-                root.join("channels/inbound-v1").is_dir(),
-                "已确认的旧领取目录缺失，已暂停入站"
+                meta.is_dir(),
+                "渠道去重记录目录类型异常: {}",
+                path.display()
             );
+            // 元数据可见不代表目录可读；只探测首项，不遍历整份历史记录。
+            fs::read_dir(path)
+                .and_then(|mut entries| entries.next().transpose())
+                .with_context(|| format!("无法读取渠道去重记录目录: {}", path.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("无法访问渠道去重记录: {}", path.display())),
+    }
+}
+
+/// 仅查已知位置，不搜索整盘。缺少旧记录是正常情况；曾有记录的位置丢失则停止。
+fn resolve_layout(data_root: &Path, candidates: &[PathBuf]) -> Result<(Layout, bool)> {
+    anyhow::ensure!(data_root.is_absolute(), "数据根必须为绝对路径");
+    record_directory_exists(&data_root.join("channels/inbound-v1"))?;
+    let previous = read_layout(data_root)?;
+    let mut roots = Vec::new();
+    let current = data_root
+        .canonicalize()
+        .unwrap_or_else(|_| data_root.to_owned());
+    let mut add = |root: &Path, required: bool| -> Result<()> {
+        let present = record_directory_exists(&root.join("channels/inbound-v1"))?;
+        anyhow::ensure!(
+            !required || present,
+            "已知旧渠道去重记录目录缺失: {}",
+            root.display()
+        );
+        if present {
+            let root = root.canonicalize().context("无法定位旧渠道去重记录目录")?;
+            if root != current && !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        Ok(())
+    };
+    if let Some(old) = &previous {
+        for (root, present) in old
+            .legacy_launch_roots
+            .iter()
+            .zip(&old.legacy_inbound_present)
+        {
+            add(root, *present)?;
         }
     }
-    Ok(layout)
-}
-
-pub(crate) fn layout_needs_confirmation(data_root: &Path) -> bool {
-    read_layout(data_root).is_err()
-}
-
-/// 用户显式确认已核对全部旧启动目录；只登记位置，不合并、搬移或删除旧记录。
-pub(crate) fn confirm_layout(data_root: &Path, legacy_launch_roots: &[PathBuf]) -> Result<()> {
-    anyhow::ensure!(data_root.is_absolute(), "数据根必须为绝对路径");
-    anyhow::ensure!(
-        legacy_launch_roots.len() <= 32
-            && legacy_launch_roots
-                .iter()
-                .all(|p| p.is_absolute() && p.is_dir()),
-        "请填写存在的旧启动目录绝对路径，最多32项"
-    );
-    let _lock = CLAIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for root in candidates {
+        anyhow::ensure!(root.is_absolute(), "旧渠道自动查找位置必须为绝对路径");
+        add(root, false)?;
+    }
+    anyhow::ensure!(roots.len() <= 32, "旧渠道去重位置超过自动接续上限");
+    roots.sort();
     let layout = Layout {
         version: 2,
         data_root: data_root.to_owned(),
-        legacy_launch_roots: legacy_launch_roots.to_vec(),
-        legacy_inbound_present: legacy_launch_roots
-            .iter()
-            .map(|root| root.join("channels/inbound-v1").is_dir())
-            .collect(),
+        legacy_inbound_present: vec![true; roots.len()],
+        legacy_launch_roots: roots,
     };
-    let body = serde_json::to_vec_pretty(&layout)?;
-    let path = data_root.join("channels/inbound-layout-v2.json");
-    fs::create_dir_all(path.parent().unwrap())?;
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
+    let changed = previous.as_ref() != Some(&layout);
+    Ok((layout, changed))
+}
+
+/// 设置只读查询真实异常，打开设置不创建去重目录或登记文件。
+pub(crate) fn storage_error(data_root: &Path, candidates: &[PathBuf]) -> Option<String> {
+    resolve_layout(data_root, candidates)
+        .err()
+        .map(|e| format!("{e:#}"))
+}
+
+/// 第一条渠道消息前自动登记旧位置，原件不搬移。跨进程锁避免并发漏掉已发现的位置。
+fn prepare_layout(data_root: &Path, candidates: &[PathBuf]) -> Result<(Layout, fs::File)> {
+    resolve_layout(data_root, candidates)?;
+    let path = layout_path(data_root);
+    fs::create_dir_all(path.parent().context("渠道数据目录无效")?)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_root.join("channels/inbound-layout.lock"))?;
+    lock.lock().context("无法锁定渠道去重位置记录")?;
+    let (layout, changed) = resolve_layout(data_root, candidates)?;
+    if changed {
+        let body = serde_json::to_vec_pretty(&layout)?;
+        anyhow::ensure!(body.len() <= 65536, "渠道去重位置记录超过大小限制");
+        let tmp = path.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
+        let result = (|| -> Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             file.write_all(&body)?;
             file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path).context("保存渠道去重位置记录失败")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let existing =
-                read_layout(data_root).context("已有路径确认文件无法核对，请保全并人工修复")?;
-            anyhow::ensure!(
-                existing.legacy_launch_roots == layout.legacy_launch_roots,
-                "已有不同的路径确认，未覆盖；请保全并人工核对"
-            );
-        }
-        Err(e) => return Err(e).context("保存入站路径确认失败"),
+        result?;
     }
-    Ok(())
+    Ok((layout, lock))
 }
 impl InboundStore {
     pub(crate) fn new(data_root: &Path) -> Self {
         Self {
             root: data_root.join("channels/inbound-v1"),
             capacity: MAX_CLAIMS,
-            continuity_required: false,
+            legacy_candidates: None,
         }
     }
-    pub(crate) fn with_continuity(data_root: &Path, required: bool) -> Self {
+    pub(crate) fn with_auto_layout(data_root: &Path, candidates: Vec<PathBuf>) -> Self {
         let mut store = Self::new(data_root);
-        store.continuity_required = required;
+        store.legacy_candidates = Some(candidates);
         store
     }
     pub(crate) fn claim(
@@ -142,21 +197,21 @@ impl InboundStore {
         let digest = hex::encode(Sha256::digest(encoded));
         let _lock = CLAIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut roots = vec![self.root.clone()];
-        if self.continuity_required {
+        let _layout_lock = if let Some(candidates) = &self.legacy_candidates {
             let data_root = self
                 .root
                 .parent()
                 .and_then(Path::parent)
                 .context("入站根无效")?;
-            let layout = read_layout(data_root)
-                .context("旧版入站领取位置尚未确认，已暂停处理，请到设置核对旧启动目录")?;
+            let (layout, lock) = prepare_layout(data_root, candidates)
+                .context("渠道消息去重记录暂不可用，已暂停收信")?;
             for launch_root in layout.legacy_launch_roots {
-                let legacy = launch_root.join("channels/inbound-v1");
-                if !roots.contains(&legacy) {
-                    roots.push(legacy);
-                }
+                roots.push(launch_root.join("channels/inbound-v1"));
             }
-        }
+            Some(lock)
+        } else {
+            None
+        };
         // 已知旧位置直接参与查询，保留原字节，未知占位同样挡重。
         for root in &roots {
             match fs::symlink_metadata(root.join(format!("{digest}.json"))) {

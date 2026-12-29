@@ -20,16 +20,6 @@ pub fn reload_config(store: State<'_, ConfigStore>) -> Result<AppConfig, String>
     Ok(store.editable())
 }
 
-/// 用户确认已核对全部旧启动位置；只登记查询位置，不合并旧记录。
-#[tauri::command]
-pub fn confirm_inbound_storage(
-    legacy_launch_roots: Vec<std::path::PathBuf>,
-    store: State<'_, ConfigStore>,
-) -> Result<AppConfig, String> {
-    store.confirm_inbound_layout(&legacy_launch_roots).map_err(|e| e.to_string())?;
-    Ok(store.editable())
-}
-
 /// 切换活跃模型（校验存在后写回配置），返回校验警告列表
 #[tauri::command]
 pub fn set_active_model(

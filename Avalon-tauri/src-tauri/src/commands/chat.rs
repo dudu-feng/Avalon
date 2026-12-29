@@ -39,7 +39,6 @@ pub async fn chat(
     let input = crate::engine::UserInput {
         for_model: model_input,
         for_history: &user_input,
-        meta: Some(run.origin.clone()),
         attachments,
         delivery_files,
         image_acknowledgements: image_acknowledgements.unwrap_or_default(),

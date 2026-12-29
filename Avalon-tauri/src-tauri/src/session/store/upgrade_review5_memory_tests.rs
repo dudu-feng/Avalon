@@ -49,10 +49,20 @@ async fn explicit_zero_is_not_inferred_from_uncommitted_raw() {
     let mut d = s.read_current().unwrap();
     d.compress_round = 0;
     s.write_current(&d).unwrap();
-    assert_eq!(
-        svc.run(req(BACK), |_| {}).await.unwrap().status,
-        RunStatus::Ok
-    );
+    let before = fs::read(s.current_file()).unwrap();
+    let raw = s.history_dir().join(&d.id).join("raw/1.json");
+    let original = fs::read(&raw).unwrap();
+    // 提交边界为零，不能把仍有普通摘要的矛盾状态当作已完成转换。
+    let blocked = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(blocked.status, RunStatus::Failed);
+    assert!(blocked.backup_path.is_none());
+    assert_eq!(fs::read(s.current_file()).unwrap(), before);
+    d.compressed.clear();
+    write(&s.current_file(), json!(d));
+    let report = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Ok);
+    assert_eq!(report.steps[0].changed, 1);
+    assert_eq!(fs::read(&raw).unwrap(), original);
     assert_eq!(s.read_current().unwrap().compress_round, 0);
     assert!(s.read_session_raw_messages(&d.id).unwrap().is_empty());
 }
@@ -85,8 +95,15 @@ async fn backfill_preserves_full_legacy_stage_shape_and_unknown_fields() {
         value["super_compressed"] = stage.clone();
         value["future"] = json!({"source":"keep"});
         write(&s.current_file(), value);
+        let before = fs::read(s.current_file()).unwrap();
+        let plan = svc.plan(&[BACK.into()], None).unwrap();
+        assert_eq!(plan.state, ItemState::Blocked);
+        assert!(!plan.can_run && !plan.will_backup);
         let report = svc.run(req(BACK), |_| {}).await.unwrap();
-        assert_eq!(report.status, RunStatus::Ok);
+        assert_eq!(report.status, RunStatus::Failed);
+        assert!(!report.steps[0].errors.is_empty());
+        assert!(report.backup_path.is_none());
+        assert_eq!(fs::read(s.current_file()).unwrap(), before);
         let after: serde_json::Value =
             serde_json::from_slice(&fs::read(s.current_file()).unwrap()).unwrap();
         assert_eq!(after["super_compressed"], stage);
@@ -128,11 +145,18 @@ async fn hidden_pending_snapshot_is_reported_and_not_rewritten() {
 async fn v2_metadata_plan_matches_actual_changes_without_vector_text() {
     let (_f, s, svc) = setup();
     let mut d = s.read_current().unwrap();
+    d.compress_round = 1;
     d.compressed = vec![chunk(1, "")];
+    s.write_raw_chunk(&d.id, 1, &[message("raw")]).unwrap();
     s.write_current(&d).unwrap();
+    let before = fs::read(s.current_file()).unwrap();
     let plan = svc.plan(&req(BACK).action_ids, None).unwrap();
+    assert_eq!(plan.state, ItemState::Blocked);
     let report = svc.run(req(BACK), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Failed);
+    assert!(report.backup_path.is_none());
     assert_eq!(plan.items, report.steps[0].changed);
+    assert_eq!(fs::read(s.current_file()).unwrap(), before);
     let mut d = s.read_current().unwrap();
     d.compressed[0].summary = vec!["metadata".into()];
     d.compressed[0].title.clear();

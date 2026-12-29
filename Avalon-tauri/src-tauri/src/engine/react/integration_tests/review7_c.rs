@@ -310,7 +310,6 @@ async fn review8_inbound_launch_child() {
         cfg.models[0].url = provider.clone();
     });
     assert_eq!(f.config.get().data_root(), root.join("data"));
-    f.config.confirm_inbound_layout(&[root.join("launch1"), root.join("launch2")]).unwrap();
     let site = Site::new().await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let endpoint = Site {
@@ -353,6 +352,22 @@ async fn review8_both_channels_replay_across_launch_directories_and_default_rela
             println!("review8 {kind}/{layout}: (model, business POST) = {counts:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn auto_inbound_legacy_claims_do_not_reach_either_channel_model_or_delivery() {
+    let site = Site::new().await;
+    let f = Fixture::with_config(&site.listener, |cfg| {
+        cfg.paths.data_root = cfg.config_path.parent().unwrap().join("data");
+    });
+    let legacy = crate::channel::common::inbound::InboundStore::new(&f.root);
+    for (channel, chat_type, kind) in [("feishu", "p2p", Kind::Feishu), ("qq", "c2c", Kind::Qq)] {
+        assert!(legacy.claim(channel, "app-A", chat_type, "chat-A", "old").unwrap());
+        let h = Handler::new(kind, &f, &site, reopened_engine(&f), "app-A");
+        let (_, calls) = site.serve(h.handle(kind, "redelivered", "old", "chat-A"), answer).await;
+        assert!(calls.is_empty(), "旧消息不能触发模型或渠道业务请求");
+    }
+    assert_eq!(user_count(&f), 0);
 }
 
 async fn replay(kind: Kind) {

@@ -57,16 +57,12 @@ async fn until_stopped<T>(
 
 /// 一次用户输入。
 ///
-/// 「发给模型的」与「落盘保存的」刻意分开：渠道消息需要让模型当场知道来源
-/// （谁、在哪儿说的），但这些信息已经结构化存在 origin 里，随会话序列化进
-/// system prompt 供后续轮次读取。
+/// 输入只承载正文和文件。身份统一取自 RunContext，临时提示只随本次模型请求发送。
 pub struct UserInput<'a> {
     /// 发给模型的正文，可含仅本轮有效的来源提示
     pub for_model: &'a str,
     /// 落盘保存的原文
     pub for_history: &'a str,
-    /// 消息来源；桌面端为 None，由 engine 补默认 origin
-    pub meta: Option<MessageOrigin>,
     /// 本轮图片附件（只含后端相对路径）。由 VisionService 转成图片字节或观察文本
     pub attachments: Vec<ChatAttachment>,
     /// 桌面用户选中用于本轮交付的上传文件。
@@ -81,7 +77,6 @@ impl<'a> UserInput<'a> {
         Self {
             for_model: text,
             for_history: text,
-            meta: None,
             attachments: Vec::new(),
             delivery_files: Vec::new(),
             image_acknowledgements: Vec::new(),
@@ -143,6 +138,12 @@ impl RunContext {
 
     pub fn desktop(run_id: impl Into<String>) -> Self {
         Self::new(run_id, MessageOrigin::desktop_owner(), ReplyTarget::Desktop)
+    }
+
+    fn resolved_origin(&self, contacts: &ContactStore) -> MessageOrigin {
+        let mut origin = react::resolve_origin(self.origin.clone(), contacts);
+        origin.run_id = Some(self.run_id.clone());
+        origin
     }
 
     /// 队列优先级：桌面 > 主人私聊 > 群聊 > 定时任务
@@ -556,10 +557,7 @@ impl Engine {
             let _history_permit = self.queue.acquire(0).await;
             self.config.ensure_ready()?;
             self.check_expected_session(run)?;
-            let origin = react::resolve_origin(
-                input.meta.clone().or_else(|| Some(run.origin.clone())),
-                &self.contacts,
-            );
+            let origin = run.resolved_origin(&self.contacts);
             return react::save_stopped_input(&input, &origin, &self.vision, self.session.as_ref());
         };
 
@@ -731,7 +729,7 @@ impl Engine {
         let current_match = (current.id == session_id)
             .then(|| find(&current.messages))
             .flatten();
-        let (message_id, attachment, origin) = match current_match {
+        let (message_id, mut attachment, origin) = match current_match {
             Some(found) => found,
             None => find(&self.session.read_session_raw_messages(&session_id)?)
                 .ok_or_else(|| anyhow::anyhow!("附件不存在于已提交的助手回复"))?,
@@ -748,6 +746,13 @@ impl Engine {
         {
             anyhow::bail!("附件与会话记录不一致");
         }
+        // 文件名推断的类型仅用于历史卡片，实际操作使用核验后的元数据。
+        attachment.kind = if sidecar.mime.starts_with("image/") {
+            crate::file::DesktopAttachmentKind::Image
+        } else {
+            crate::file::DesktopAttachmentKind::File
+        };
+        attachment.mime = sidecar.mime;
         Ok((attachment, path, origin))
     }
 

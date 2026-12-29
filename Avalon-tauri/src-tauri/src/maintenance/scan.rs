@@ -51,7 +51,7 @@ pub fn scan_sessions_at(session_root: &Path, cap: usize) -> SessionScan {
         session_files: source.session_files,
         total_chunks: source.chunks.len(),
         #[cfg(test)]
-        old_chunks: source.chunks.iter().filter(|c| c.chunk.schema_version < 2).count(),
+        old_chunks: source.chunks.iter().filter(|c| c.chunk.schema_version < 3).count(),
         #[cfg(test)]
         old_stage: source.old_stage,
         bytes: source.bytes,
@@ -150,7 +150,7 @@ mod tests {
         let scan = scan_sessions_at(&root, DEFAULT_CHUNK_SCAN_CAP);
         assert_eq!(scan.session_files, 3);
         assert_eq!(scan.total_chunks, 3);
-        assert_eq!(scan.old_chunks, 2);
+        assert_eq!(scan.old_chunks, 3);
         assert_eq!(scan.old_stage, 0);
         assert!(!scan.truncated);
 

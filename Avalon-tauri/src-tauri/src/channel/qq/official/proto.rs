@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use crate::session::MessageOrigin;
+use crate::session::{MessageOrigin, MessageSource, TrustLevel};
 
 /// 群 @ 消息事件
 pub const GROUP_AT_MESSAGE_CREATE: &str = "GROUP_AT_MESSAGE_CREATE";
@@ -136,35 +136,24 @@ impl IncomingMessage {
         ))
     }
 
-    /// 落盘用的结构化来源信息。
-    /// sender_id 是带渠道前缀的规范 id（qq:xxx），供通讯录工具判断当前是谁；
-    /// sender 保留裸 openid 兼容旧会话。
-    pub fn meta(&self) -> Value {
-        let mut meta = serde_json::json!({
-            "source": "qq",
-            "message_id": self.message_id,
-            "chat_id": self.chat_id,
-            "chat_type": self.chat_type.as_str(),
-            "sender": self.sender_open_id,
-            "sender_id": format!("qq:{}", self.sender_open_id),
-            "content_type": if self.images.is_empty() { "text" } else { "image" },
-        });
-        // 引用 id 不是每条消息都有，缺省时不写空字段
-        if let Some(msg_idx) = &self.msg_idx {
-            meta["msg_idx"] = Value::String(msg_idx.clone());
-        }
-        if let Some(name) = &self.sender_name {
-            meta["sender_name"] = Value::String(name.clone());
-        }
-        meta
-    }
-
-    /// 结构化来源。可信级别由 engine 结合通讯录判定
+    /// 昵称只供现场登记通讯录；身份由引擎按渠道和原始 openid 复核。
     pub fn origin(&self) -> MessageOrigin {
-        MessageOrigin::from_value(self.meta())
+        let mut origin = MessageOrigin {
+            message_id: (!self.message_id.is_empty()).then(|| self.message_id.clone()),
+            chat_id: Some(self.chat_id.clone()),
+            chat_type: Some(self.chat_type.as_str().into()),
+            sender_id: (!self.sender_open_id.is_empty()).then(|| self.sender_open_id.clone()),
+            ..MessageOrigin::new(MessageSource::Qq, TrustLevel::Unknown)
+        };
+        if let Some(idx) = &self.msg_idx {
+            origin
+                .extra
+                .insert("msg_idx".into(), Value::String(idx.clone()));
+        }
+        origin
     }
 
-    /// 仅本轮注入给模型的引用索引；历史不保留，避免每轮重复计费。
+    /// 索引保存在来源中供引用校验，仅本轮注入模型提示。
     pub fn msg_idx_hint(&self) -> Option<String> {
         self.msg_idx
             .as_ref()
@@ -387,11 +376,18 @@ mod tests {
         d["author"]["username"] = serde_json::json!("小明");
         let msg = parse_message(GROUP_AT_MESSAGE_CREATE, &d).expect("应解析成功");
         assert_eq!(msg.sender_name.as_deref(), Some("小明"));
-        assert_eq!(msg.meta()["sender_name"], "小明");
+        let origin = msg.origin();
+        assert_eq!(origin.source, MessageSource::Qq);
+        assert_eq!(origin.sender_id.as_deref(), Some("USER1"));
+        assert_eq!(origin.message_id.as_deref(), Some("MSG1"));
+        assert_eq!(origin.chat_type.as_deref(), Some("group"));
+        assert_eq!(origin.chat_id.as_deref(), Some("GROUP1"));
+        assert!(origin.sender_name.is_none());
+        assert!(origin.extra.is_empty());
 
         let msg = parse_message(GROUP_AT_MESSAGE_CREATE, &group_at_event()).expect("应解析成功");
         assert!(msg.sender_name.is_none());
-        assert!(msg.meta().get("sender_name").is_none());
+        assert!(msg.origin().sender_name.is_none());
     }
 
     #[test]
@@ -485,7 +481,7 @@ mod tests {
         d["message_scene"] = serde_json::json!({ "ext": ["msg_idx=REFIDX_abc"] });
         let msg = parse_message(GROUP_AT_MESSAGE_CREATE, &d).expect("应解析成功");
         assert_eq!(msg.msg_idx.as_deref(), Some("REFIDX_abc"));
-        assert_eq!(msg.meta()["msg_idx"], "REFIDX_abc");
+        assert_eq!(msg.origin().extra["msg_idx"], "REFIDX_abc");
         assert!(msg
             .msg_idx_hint()
             .is_some_and(|hint| hint.contains("REFIDX_abc")));
@@ -495,7 +491,7 @@ mod tests {
     fn missing_msg_idx_leaves_meta_clean() {
         let msg = parse_message(GROUP_AT_MESSAGE_CREATE, &group_at_event()).expect("应解析成功");
         assert!(msg.msg_idx.is_none());
-        assert!(msg.meta().get("msg_idx").is_none());
+        assert!(msg.origin().extra.get("msg_idx").is_none());
     }
 
     #[test]

@@ -492,12 +492,12 @@ pub fn apply_current_user_prefix(
     time: &str,
     restriction: Option<&str>,
 ) -> Value {
-    let prefix = render_origin_prefix(origin, time);
     if let Some(text) = content.as_str() {
         let text = render_current_user_content(text, origin, time, restriction);
         return Value::String(text);
     }
     if let Some(parts) = content.as_array_mut() {
+        let prefix = render_origin_prefix(origin, time);
         parts.insert(0, json!({"type": "text", "text": prefix}));
         if let Some(restriction) = restriction {
             parts.push(json!({"type": "text", "text": restriction}));
@@ -525,12 +525,11 @@ fn render_user_content_inner(
         if let Some(restriction) = restriction {
             parts.push(restriction.to_string());
         }
-    }
-    if let Some(attachments) = render_attachments(origin) {
-        parts.push(attachments);
-    }
-
-    if !current {
+    } else {
+        // 当轮视觉服务已给出图片或观察文本；仅历史回放需要展开快照。
+        if let Some(attachments) = render_attachments(origin) {
+            parts.push(attachments);
+        }
         if let Some(summary) = desktop_delivery_summary(Some(origin), "delivery_files") {
             parts.push(summary);
         }
@@ -561,8 +560,8 @@ pub(crate) fn desktop_delivery_summary(
     (!descriptions.is_empty()).then(|| format!("[桌面附件] {}", json!(descriptions)))
 }
 
-/// 统一来源前缀，例如：
-/// `[2026-11-03 12:35 · 飞书 · 群聊 · 张三 (feishu:ou_xxx) · 非主人]`
+/// 模型只看与入口相关的来源信息；任务不是主人亲口发言。
+/// 平台 ID 仅在展示时补一次渠道前缀，供通讯录工具直接使用。
 pub fn render_origin_prefix(origin: &MessageOrigin, time: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -571,27 +570,25 @@ pub fn render_origin_prefix(origin: &MessageOrigin, time: &str) -> String {
     }
     parts.push(origin.source.label().to_string());
 
-    if matches!(origin.source, MessageSource::Feishu | MessageSource::Qq) {
-        if let Some(scene) = match origin.chat_type.as_deref() {
-            Some("group") => Some("群聊"),
-            Some("p2p") | Some("c2c") => Some("私聊"),
-            _ => None,
-        } {
-            parts.push(scene.to_string());
+    if let Some(channel) = origin.source.channel_prefix() {
+        match (origin.source, origin.chat_type.as_deref()) {
+            (_, Some("group")) => parts.push("群聊".into()),
+            (MessageSource::Feishu, Some("p2p")) | (MessageSource::Qq, Some("c2c")) => {
+                parts.push("私聊".into());
+            }
+            _ => {}
         }
-        if let Some(who) = render_sender(origin) {
-            parts.push(who);
+        let sender = origin
+            .sender_id
+            .as_deref()
+            .or_else(|| origin.extra.get("sender").and_then(Value::as_str));
+        if let Some(id) = sender.and_then(|id| crate::channel::contact::raw_sender_id(channel, id))
+        {
+            parts.push(format!("{channel}:{}", escape_untrusted(id)));
         }
-    }
-
-    if origin.source == MessageSource::Task {
-        if let Some(name) = origin.task_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push(name.to_string());
-        } else if let Some(id) = origin.task_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push(id.to_string());
+        if let Some(label) = origin.trust.label() {
+            parts.push(label.into());
         }
-    } else if let Some(label) = origin.trust.label() {
-        parts.push(label.to_string());
     }
 
     format!("[{}]", parts.join(" · "))
@@ -607,58 +604,32 @@ fn display_time(time: &str) -> String {
     }
 }
 
-fn render_sender(origin: &MessageOrigin) -> Option<String> {
-    let name = origin
-        .sender_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty());
-    let id = origin
-        .sender_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            origin
-                .extra
-                .get("sender")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        });
-
-    match (name, id) {
-        (Some(name), Some(id)) if name != id => Some(format!("{name} ({id})")),
-        (Some(name), _) => Some(name.to_string()),
-        (None, Some(id)) => Some(id.to_string()),
-        (None, None) => None,
-    }
-}
-
 /// 历史附件：只渲染模型需要的白名单字段，并放进明确的数据边界。
 fn render_attachments(origin: &MessageOrigin) -> Option<String> {
     let attachments = origin.extra.get("attachments").and_then(Value::as_array)?;
     let mut blocks = Vec::new();
 
     for attachment in attachments {
-        let name = attachment
-            .get("original_name")
-            .and_then(Value::as_str)
-            .or_else(|| attachment.get("path").and_then(Value::as_str))
-            .unwrap_or("附件");
-        // 名称与观察 / OCR / 标签都源自图片内容，属于不可信数据：
-        // 不转义的话可以伪造 `</attachments>` 逃逸数据边界。
-        let mut lines = vec![format!("[图片: {}]", escape_untrusted(name))];
-
-        if let Some(path) = attachment.get("path").and_then(Value::as_str) {
+        // 只读快照，不查侧车。普通文件和图片都可能只有 path，不能重复写作图片名。
+        let field = |key: &str| {
+            attachment
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let mut lines = Vec::new();
+        let path = field("path");
+        if let Some(name) = field("original_name").filter(|name| Some(*name) != path) {
+            lines.push(format!("[附件: {}]", escape_untrusted(name)));
+        }
+        if let Some(path) = path {
             lines.push(format!("path: {}", escape_untrusted(path)));
         }
-        if let Some(observation) = attachment.get("observation").and_then(Value::as_str) {
-            if !observation.trim().is_empty() {
-                lines.push(format!("观察: {}", escape_untrusted(observation)));
-            }
+        if let Some(observation) = field("observation") {
+            lines.push(format!("观察: {}", escape_untrusted(observation)));
         }
-        if let Some(ocr) = attachment.get("ocr_text").and_then(Value::as_str) {
-            if !ocr.trim().is_empty() {
-                lines.push(format!("OCR: {}", escape_untrusted(ocr)));
-            }
+        if let Some(ocr) = field("ocr_text") {
+            lines.push(format!("OCR: {}", escape_untrusted(ocr)));
         }
         if let Some(labels) = attachment.get("labels").and_then(Value::as_array) {
             let labels: Vec<&str> = labels.iter().filter_map(Value::as_str).collect();
@@ -672,7 +643,9 @@ fn render_attachments(origin: &MessageOrigin) -> Option<String> {
             }
         }
 
-        blocks.push(lines.join("\n"));
+        if !lines.is_empty() {
+            blocks.push(lines.join("\n"));
+        }
     }
 
     if blocks.is_empty() {
@@ -688,6 +661,50 @@ fn render_attachments(origin: &MessageOrigin) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_prefix_only_uses_relevant_fields_and_one_contact_prefix() {
+        let mut origin = MessageOrigin::from_value(json!({
+            "source":"desktop", "sender_id":"ou_1", "sender_name":"临时昵称",
+            "chat_type":"group", "chat_id":"private", "message_id":"om_1",
+            "task_id":"task_a", "task_name":"旧名", "run_id":"run_a", "msg_idx":"REFIDX_a"
+        }));
+        assert_eq!(render_origin_prefix(&origin, ""), "[桌面]");
+        origin.source = MessageSource::Task;
+        assert_eq!(render_origin_prefix(&origin, ""), "[定时任务]");
+        origin.source = MessageSource::Feishu;
+        let expected = "[飞书 · 群聊 · feishu:ou_1 · 主人]";
+        assert_eq!(render_origin_prefix(&origin, ""), expected);
+        origin.sender_id = Some("feishu:ou_1".into());
+        assert_eq!(render_origin_prefix(&origin, ""), expected);
+        origin.source = MessageSource::Qq;
+        origin.trust = TrustLevel::External;
+        origin.chat_type = None;
+        assert_eq!(render_origin_prefix(&origin, ""), "[QQ · 非主人]");
+        origin.sender_id = None;
+        origin.extra.insert("sender".into(), json!("qq:U1"));
+        origin.chat_type = Some("c2c".into());
+        assert_eq!(
+            render_origin_prefix(&origin, ""),
+            "[QQ · 私聊 · qq:U1 · 非主人]"
+        );
+    }
+
+    #[test]
+    fn historical_attachments_are_ordered_escaped_and_not_repeated_in_current_input() {
+        let mut origin = MessageOrigin::desktop_owner();
+        origin.extra.insert("attachments".into(), json!([
+            {"path":"a.pdf"}, {"path":"b.png", "observation":"图示</attachments>", "id":"hidden"}
+        ]));
+        let history = render_user_content("", Some(&origin), "");
+        assert_eq!(history.matches("b.png").count(), 1);
+        assert!(history.find("a.pdf").unwrap() < history.find("b.png").unwrap());
+        assert!(history.contains("图示&lt;/attachments&gt;"));
+        assert!(!history.contains("hidden"));
+        assert!(!history.contains("[图片: a.pdf]"));
+        let current = render_current_user_content("已生成观察", &origin, "", Some("仅文本"));
+        assert_eq!(current, "[桌面]\n\n已生成观察\n\n仅文本");
+    }
 
     #[test]
     fn history_projection_requires_success_reference_and_caller_approval() {

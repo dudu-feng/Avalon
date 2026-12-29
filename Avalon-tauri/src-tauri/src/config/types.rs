@@ -66,7 +66,7 @@ pub struct ConfigRuntimeStatus {
     pub isolated_boot: bool,
     pub restart_required: bool,
     pub message: String,
-    pub inbound_confirmation_required: bool,
+    pub inbound_storage_error: Option<String>,
     pub environment_credentials: Vec<String>,
 }
 

@@ -72,7 +72,14 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
     }
 }
 
+fn desktop_input(text: &str, time: &str) -> Message {
+    let mut origin = MessageOrigin::desktop_owner();
+    origin.run_id = Some(format!("test_{:032x}", rand::random::<u128>()));
+    history::user_entry(text, Some(origin), time)
+}
+
 struct Fixture {
+    run_count: std::sync::atomic::AtomicUsize,
     config: ConfigStore,
     llm: LlmState,
     prompt: PromptAssembler,
@@ -127,6 +134,7 @@ impl Fixture {
         );
         let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
         Self {
+            run_count: Default::default(),
             config,
             llm,
             prompt: PromptAssembler::new(soul),
@@ -145,9 +153,11 @@ impl Fixture {
         cancel: &mut watch::Receiver<bool>,
         mut on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<RunOutcome> {
+        let n = self.run_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = if n == 0 { "fixture".into() } else { format!("fixture-{n}") };
         run_loop(
             UserInput::plain("fixture question"),
-            &RunContext::desktop("fixture"),
+            &RunContext::desktop(id),
             &self.config,
             &self.llm,
             &self.prompt,
@@ -266,6 +276,55 @@ async fn respond_sse(stream: TcpStream, delta: Value, finish_reason: &str) {
         &format!("data: {chunk}\n\ndata: [DONE]\n\n"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn desktop_turn_uses_last_request_usage_and_keeps_reasoning_off_wire() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = Fixture::new(&provider);
+    let tools = FixtureTools::default();
+    let (_stop, mut cancel) = watch::channel(false);
+    let path = f.config.get().session_path().join("current/main.json");
+    let disk = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let serve = async {
+        for (delta, reason, usage) in [
+            (json!({"reasoning_content":"私有推理标记","tool_calls":[sse_tool_call(0,"same","read_file",json!({"path":"fast"}))]}),
+                "tool_calls", json!({"prompt_tokens":820,"completion_tokens":72,"total_tokens":892})),
+            (json!({"content":"完成"}), "stop", json!({"prompt_tokens":942,"completion_tokens":16,"total_tokens":958})),
+            (json!({"content":"继续"}), "stop", json!({"total_tokens":30})),
+        ] {
+            let (stream, request) = read_request(&provider).await;
+            assert!(!request["messages"].to_string().contains("私有推理标记"));
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}],"usage":usage});
+            respond(stream, "200 OK", "text/event-stream", &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        }
+    };
+    let work = async {
+        f.run(&tools, &mut cancel, |_| {}).await.unwrap();
+        let first = disk();
+        let turn = &first["turns"][0];
+        assert_eq!(first.as_object().unwrap().len(), 8);
+        assert_eq!(first["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(turn.as_object().unwrap().len(), 5);
+        assert_eq!(turn["source"], "desktop");
+        assert_eq!(turn["status"], "completed");
+        assert_eq!(turn["messages"][0].as_object().unwrap().len(), 3);
+        assert_eq!(turn["messages"][1]["reasoning_content"], "私有推理标记");
+        assert_eq!(turn["messages"][1]["token_usage"], json!({"input_tokens":820,"output_tokens":72}));
+        assert_eq!(turn["messages"][3]["token_usage"], json!({"input_tokens":942,"output_tokens":16}));
+        assert_eq!(first["stats"]["last_input_tokens"], 942);
+        assert_eq!(first["stats"]["last_output_tokens"], 16);
+        f.run(&tools, &mut cancel, |_| {}).await.unwrap();
+        let second = disk();
+        assert_eq!(second["turns"][1]["messages"][1]["token_usage"], json!({"total_tokens":30}));
+        assert_eq!(second["stats"]["last_input_tokens"], 0);
+        assert_eq!(second["stats"]["last_output_tokens"], 0);
+        for key in ["last_model", "last_request_at"] {
+            assert!(!first["stats"][key].as_str().unwrap().is_empty());
+            assert_eq!(second["stats"][key], first["stats"][key]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) }).await.unwrap();
 }
 
 fn assert_batch(messages: &[Message], expected: &[(&str, ToolExecutionStatus)]) {
@@ -659,7 +718,7 @@ async fn file_delivery(feishu: bool, image: bool, finish: Option<&str>) {
         .with_contacts(fixture.contacts.clone());
     if image {
         let mut tool_context = ToolContext::from_origin(&resolve_origin(
-            Some(context.origin.clone()),
+            context.origin.clone(),
             &fixture.contacts,
         ));
         assert!(tools
@@ -955,7 +1014,7 @@ async fn stopping_desktop_delivery_keeps_the_selected_upload_without_publishing_
     let disk = fixture.on_disk();
     assert!(
         matches!(disk.messages.first(), Some(Message::User { meta: Some(meta), .. })
-        if meta.extra["delivery_files"][0]["name"] == "selected.png")
+        if meta.extra["attachments"][0]["path"] == upload.path && !meta.extra.contains_key("delivery_files"))
     );
     assert!(!disk.messages.iter().any(|message| matches!(message,
         Message::Assistant { origin: Some(origin), .. } if origin.extra.contains_key("desktop_delivery"))));
@@ -1176,7 +1235,7 @@ async fn request_preflight_compresses_only_history_and_rebuilds_the_tool_tail_on
     let old_input = "x".repeat(28_000);
     fixture
         .session
-        .update_current_session(&[history::user_entry(&old_input, None, "")])
+        .update_current_session(&[desktop_input(&old_input, "")])
         .unwrap();
     let tools = FixtureTools::default();
     let (_stop, mut cancel) = watch::channel(false);
@@ -1243,8 +1302,8 @@ async fn context_usage_estimates_after_compression_until_new_model_usage_arrives
     fixture
         .session
         .update_current_session(&[
-            history::user_entry(&"old history ".repeat(2_000), None, ""),
-            history::user_entry("recent question", None, ""),
+            desktop_input(&"old history ".repeat(2_000), ""),
+            desktop_input("recent question", ""),
             Message::Assistant {
                 time: String::new(),
                 content: "recent answer".into(),
@@ -2084,7 +2143,7 @@ async fn p23_hard_budget_rebuilds_once_then_rejects_oversized_protected_argument
     let old_input = format!("{marker}\n{}", "h".repeat(16_000));
     fixture
         .session
-        .update_current_session(&[history::user_entry(&old_input, None, "")])
+        .update_current_session(&[desktop_input(&old_input, "")])
         .unwrap();
     let path = fixture.root.join("protected.txt");
     let original = "受保护的文件正文".repeat(600);
@@ -2174,7 +2233,13 @@ async fn p23_hard_budget_rebuilds_once_then_rejects_oversized_protected_argument
     assert_eq!((rounds, compressions, completed_compressions), (2, 1, 1));
     let disk = fixture.on_disk();
     assert_eq!(disk.compress_round, 1);
-    assert_eq!(disk.messages.len(), 5);
+    assert_eq!(disk.messages.len(), 6);
+    assert_failed_reply(&fixture, "", "超出模型输入预算");
+    let path = fixture.config.get().session_path().join("current/main.json");
+    let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(raw["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["turns"][0]["status"], "failed");
+    assert_eq!(raw["turns"][0]["messages"].as_array().unwrap().len(), 5);
     assert_batch(
         &disk.messages[..3],
         &[("protected", ToolExecutionStatus::Success)],
@@ -2231,7 +2296,7 @@ async fn p4_replaces_complete_old_write_and_recalls_saved_arguments() {
     let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
     let marker = "重组测试的旧消息";
     let old_text = format!("{marker}\n{}", "早".repeat(4_000));
-    let mut history = vec![history::user_entry(&old_text, None, "")];
+    let mut history = vec![desktop_input(&old_text, "")];
     for index in 0..4 {
         let mut origin = MessageOrigin::desktop_owner();
         origin.run_id = Some(format!("stored_run_{index}"));

@@ -161,7 +161,7 @@ export interface AppConfig {
     isolated_boot?: boolean;
     restart_required: boolean;
     message: string;
-    inbound_confirmation_required: boolean;
+    inbound_storage_error?: string | null;
     environment_credentials: string[];
   };
   paths: {

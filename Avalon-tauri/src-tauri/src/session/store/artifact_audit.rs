@@ -45,7 +45,7 @@ struct SessionRecord {
     id: String,
     status: SessionStatus,
     compress_round: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias="turns", deserialize_with="super::turns::deserialize_messages")]
     messages: Vec<Message>,
 }
 

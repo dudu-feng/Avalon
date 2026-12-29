@@ -416,7 +416,11 @@ async fn equivalent_calls_block_default_explicit_and_aliases_across_batches() {
                         .unwrap()["tool_call_id"],
                     "b0_3"
                 );
-                assert!(matches!(f.on_disk().messages.last(), Some(Message::Tool {
+                let saved = f.on_disk();
+                let (end, batch) = saved.messages.split_last().unwrap();
+                assert!(matches!(end, Message::Assistant { origin: Some(o), .. }
+                    if o.run_error().is_some_and(|s| s.contains("均已被阻止"))));
+                assert!(matches!(batch.last(), Some(Message::Tool {
                     tool_call_id, status: Some(Blocked), success: false, ..
                 }) if tool_call_id == "b1_0"));
             }
@@ -735,6 +739,7 @@ async fn revoking_source_owner_still_rejects_different_actions_and_remaining_fil
             .into(),
         );
         origin.chat_type = Some(if source_feishu { "p2p" } else { "c2c" }.into());
+        origin.chat_id = Some(if source_feishu { "oc_private" } else { "U_A" }.into());
         let context = RunContext::new("revoked", origin, super::super::super::ReplyTarget::Desktop);
         let (events, requests) = exercise(
             &f,

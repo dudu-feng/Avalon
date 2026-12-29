@@ -47,6 +47,7 @@ pub struct DesktopDeliveryEvent {
 }
 
 struct Candidate {
+    input_path: Option<String>,
     metadata: DesktopAttachment,
     bytes: Vec<u8>,
 }
@@ -106,6 +107,12 @@ impl DesktopDeliveryRun {
 
     pub(crate) fn reply_allowed(&self) -> bool {
         !self.0.lock().unwrap().forward_only
+    }
+
+    /// 只记录通过来源及内容检查的输入，不能按临时交付 ID 反推路径。
+    pub(crate) fn input_paths(&self) -> Vec<String> {
+        self.0.lock().unwrap().candidates.iter()
+            .filter_map(|item| item.input_path.clone()).collect()
     }
 
     pub(crate) fn input_files(&self) -> Vec<DesktopAttachment> {
@@ -310,7 +317,9 @@ fn upload_candidate(store: &FileStore, path: &str, source: FileSource) -> Result
     std::fs::File::open(store.resolve(path)?)?
         .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    candidate(&name, bytes)
+    let mut item = candidate(&name, bytes)?;
+    item.input_path = Some(path.to_owned());
+    Ok(item)
 }
 
 fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -399,6 +408,7 @@ fn candidate_with_formats(name: &str, bytes: Vec<u8>, expanded: bool) -> Result<
         _ => bail!("交付文件格式不支持，或内容与扩展名不匹配"),
     };
     Ok(Candidate {
+        input_path: None,
         metadata: DesktopAttachment {
             id: format!("a{:032x}", rand::random::<u128>()),
             name: name.to_owned(),

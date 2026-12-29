@@ -5,10 +5,14 @@ import type { AppConfig } from '../../../types/config';
 import { ConfigRecoveryPanel } from './ConfigRecoveryPanel';
 import { MaintenancePanel } from './MaintenancePanel';
 
-function renderRecovery(tab: string, status = {}) {
-  const config = { feishu: { enabled: true }, qq: { enabled: false }, runtime_status: {
-    message: '旧版入站领取位置待核对', environment_credentials: [],
-    recovery_required: false, restart_required: false, inbound_confirmation_required: true,
+function renderRecovery(
+  tab: string,
+  status: Partial<NonNullable<AppConfig['runtime_status']>> = {},
+  channels = { feishu: true, qq: false },
+) {
+  const config = { feishu: { enabled: channels.feishu }, qq: { enabled: channels.qq }, runtime_status: {
+    message: '', environment_credentials: [],
+    recovery_required: false, restart_required: false, inbound_storage_error: null,
     ...status,
   }, vector: { backend: 'memory' } } as unknown as AppConfig;
   return renderToStaticMarkup(createElement(ConfigRecoveryPanel, {
@@ -16,12 +20,31 @@ function renderRecovery(tab: string, status = {}) {
   }));
 }
 
-it('单独的旧渠道确认只出现在渠道页，没有重读主配置按钮', () => {
-  expect(renderRecovery('model')).toBe('');
-  expect(renderRecovery('maintenance')).toBe('');
-  const html = renderRecovery('channel');
-  expect(html).toContain('确认旧版消息领取位置');
-  expect(html).not.toContain('重新读取主配置');
+it.each([null, undefined, ''])('正常或无旧记录时没有渠道去重提示（%s）', inbound_storage_error => {
+  expect(renderRecovery('channel', { inbound_storage_error })).toBe('');
+});
+
+it.each([
+  { feishu: true, qq: false },
+  { feishu: false, qq: true },
+])('实际去重异常仅在已启用渠道的渠道页展示（%o）', channels => {
+  const status = { inbound_storage_error: '无法读取 D:/Avalon/data/inbound：访问被拒绝' };
+  for (const tab of ['model', 'maintenance', 'storage', 'tools']) {
+    expect(renderRecovery(tab, status, channels)).toBe('');
+  }
+  const html = renderRecovery('channel', status, channels);
+  expect(html).toContain('渠道消息去重记录暂不可用');
+  expect(html).toContain('渠道收信已暂停');
+  expect(html).toContain('桌面对话可正常使用');
+  expect(html).toContain('恢复记录目录的访问权限后重启渠道');
+  expect(html).toContain(status.inbound_storage_error);
+  expect(html).not.toMatch(/<textarea\b|<input\b|<button\b|旧启动目录|确认领取位置|重新读取主配置/);
+});
+
+it('渠道全部关闭时不展示去重异常', () => {
+  expect(renderRecovery('channel', { inbound_storage_error: '去重记录损坏' }, {
+    feishu: false, qq: false,
+  })).toBe('');
 });
 
 it('配置恢复、隔离重启和普通路径变更分别展示', () => {
@@ -30,6 +53,18 @@ it('配置恢复、隔离重启和普通路径变更分别展示', () => {
   expect(isolated).toContain('重启应用');
   expect(isolated).not.toContain('重新读取主配置');
   expect(renderRecovery('model', { restart_required: true })).toBe('');
+});
+
+it('保留会话原件供查阅，不再提供旧结构恢复入口', () => {
+  const html = renderToStaticMarkup(createElement(MaintenancePanel, {
+    dirty: false, maintenance: {
+      busy: null, backups: [{ run_id: 'original-1', files: 4 }], runs: [], loadHistory: vi.fn(),
+    } as never,
+  }));
+  expect(html).toContain('original-1');
+  expect(html).toContain('4 个文件');
+  expect(html.match(/<button\b/g)).toHaveLength(3);
+  expect(html).not.toContain('恢复');
 });
 
 it('数据维护初始只有三个动作，记录默认收起', () => {

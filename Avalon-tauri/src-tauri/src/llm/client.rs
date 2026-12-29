@@ -191,18 +191,29 @@ impl LlmClient {
         Ok((result, finish_reason))
     }
 
-    /// 压缩层：非流式，低温度 JSON。
-    /// (system_prompt, user_prompt) 由 engine 用 prompt::build_compress_prompt 组装后传入。
-    pub async fn compress(&self, system_prompt: &str, user_prompt: &str) -> Result<CompressResult> {
-        let (content, usage, reason) = self.invoke_json(system_prompt, Some(user_prompt)).await?;
+    async fn compression_response(&self, system: &str, user: &str) -> Result<(String, TokenUsage)> {
+        let (content, usage, reason) = self.invoke_json(system, Some(user)).await?;
         anyhow::ensure!(reason.as_deref().is_none_or(|r| r == "stop"), "压缩响应未完整结束（finish_reason={reason:?}）");
-        // 解析失败不阻断压缩：把原文当成一条摘要，总比整轮压缩直接失败好。
-        let mut result: CompressResult = parse_llm_json(&content).unwrap_or_else(|e| {
-            log::warn!(target: "llm", "压缩结果 JSON 解析失败，回退纯文本摘要: {e}");
-            CompressResult::from_fallback_text(&content, usage.clone())
-        });
+        Ok((content, usage))
+    }
+
+    /// 普通块兼容旧供应商的纯文本摘要，但不把残缺 JSON 当成正文。
+    pub async fn compress(&self, system_prompt: &str, user_prompt: &str) -> Result<CompressResult> {
+        let (content, usage) = self.compression_response(system_prompt, user_prompt).await?;
+        let mut result: CompressResult = match parse_llm_json(&content) {
+            Ok(parsed) => parsed,
+            Err(_) if !content.contains(['{', '[', '`']) => {
+                CompressResult::from_fallback_text(&content, usage.clone())
+            }
+            Err(error) => return Err(error),
+        };
         result.usage = usage;
         Ok(result)
+    }
+
+    pub(crate) async fn roll_stage(&self, system: &str, user: &str) -> Result<RollingResult> {
+        let (content, _) = self.compression_response(system, user).await?;
+        RollingResult::parse(&content)
     }
 
     /// 视觉层：非流式调用，messages 的 content 可以是 text + image_url 数组。
@@ -451,24 +462,14 @@ pub(crate) fn parse_usage(u: &Value) -> TokenUsage {
     let cached = u["prompt_tokens_details"]["cached_tokens"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok());
-    let cache_usage = input
-        .zip(cached)
-        .filter(|(input, cached)| cached <= input)
-        .map(|(input, cached)| CacheUsage {
-            input_tokens: input.into(),
-            cached_tokens: cached.into(),
-            samples: 1,
-        });
-    TokenUsage {
-        input_tokens: input.unwrap_or_default(),
-        output_tokens: u["completion_tokens"].as_u64().unwrap_or(0) as u32,
-        total_tokens: u["total_tokens"].as_u64().unwrap_or(0) as u32,
-        reasoning_tokens: u["completion_tokens_details"]["reasoning_tokens"]
-            .as_u64()
-            .unwrap_or(0) as u32,
-        cached_tokens: cache_usage.map_or(0, |sample| sample.cached_tokens as u32),
-        cache_usage,
-    }
+    let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+    super::ReportedUsage {
+        input_tokens: input,
+        output_tokens: count(&u["completion_tokens"]),
+        total_tokens: count(&u["total_tokens"]),
+        reasoning_tokens: count(&u["completion_tokens_details"]["reasoning_tokens"]),
+        cached_tokens: cached.filter(|n| input.is_some_and(|i| *n <= i)),
+    }.into()
 }
 
 #[cfg(test)]

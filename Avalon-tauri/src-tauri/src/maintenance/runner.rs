@@ -223,11 +223,15 @@ impl MaintenanceService {
             backup: backup_path.clone(),
         };
         let root = journal::root(&self.config.get());
-        if let Err(e) = journal::append_run(&root, &record) {
-            log::warn!(target: "maintenance", "写入运行记录失败: {e:#}");
+        // 重复结构转换无变化时不触碰日志、状态或已有索引脏标记。
+        let unchanged = step.id == registry::STRUCTURE && status == RunStatus::Ok && changed == 0;
+        if !unchanged {
+            if let Err(e) = journal::append_run(&root, &record) {
+                log::warn!(target: "maintenance", "写入运行记录失败: {e:#}");
+            }
         }
 
-        if status == RunStatus::Ok {
+        if status == RunStatus::Ok && !unchanged {
             let mut state = journal::load_state(&root);
             state.record(step.id, 1, status, changed, outcome.skipped);
             if let Err(e) = journal::save_state(&root, &state) {

@@ -88,7 +88,7 @@ impl ToolContext {
         Self {
             channel: channel_kind.to_string(),
             session_key: "main".to_string(),
-            sender_id: origin.sender_id.clone(),
+            sender_id: origin.platform_sender().map(|raw| format!("{channel_kind}:{raw}")),
             is_owner: origin.trust == TrustLevel::Owner,
             recall_origin: Some(origin.clone()),
             recall_session_id: None,

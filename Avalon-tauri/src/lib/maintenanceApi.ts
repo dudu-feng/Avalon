@@ -9,7 +9,6 @@ import type {
   MaintenancePlan,
   MaintenanceProgress,
   MaintenanceReport,
-  MaintenanceRestoreReport,
   MaintenanceRunRecord,
 } from '../types/maintenance';
 
@@ -43,14 +42,7 @@ export async function cancelMaintenance(): Promise<boolean> {
   return invoke<boolean>('cancel_maintenance');
 }
 
-/** 列出可恢复的备份 */
+/** 列出供查阅的原件备份 */
 export async function getMaintenanceBackups(): Promise<MaintenanceBackup[]> {
   return invoke<MaintenanceBackup[]>('maintenance_backups');
-}
-
-/** 从指定运行备份恢复（覆盖前会生成安全备份） */
-export async function restoreMaintenanceBackup(
-  runId: string,
-): Promise<MaintenanceRestoreReport> {
-  return invoke<MaintenanceRestoreReport>('restore_maintenance_backup', { runId });
 }

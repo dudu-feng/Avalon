@@ -294,7 +294,7 @@ fn review_console_reload_unchanged_should_remain_ready() {
     loader::save(&cfg).unwrap();
     let store = ConfigStore::load_at_for_test(&cfg.config_path).unwrap();
     let status = store.editable().runtime_status.unwrap();
-    assert!(status.inbound_confirmation_required && !status.message.is_empty());
+    assert!(status.inbound_storage_error.is_none() && status.message.is_empty());
     assert!(!status.recovery_required && !status.restart_required);
     store.ensure_ready().unwrap();
     let original = fs::read(&cfg.config_path).unwrap();
@@ -302,6 +302,43 @@ fn review_console_reload_unchanged_should_remain_ready() {
     assert_eq!(original, fs::read(&cfg.config_path).unwrap());
     let status = store.editable().runtime_status.unwrap();
     store.ensure_ready().unwrap();
-    assert!(!status.restart_required && status.inbound_confirmation_required);
+    assert!(!status.restart_required && status.inbound_storage_error.is_none());
     assert!(!status.isolated_boot);
+}
+
+#[test]
+fn auto_inbound_config_directory_is_discovered_without_settings_writes() {
+    let f = Fixture::new();
+    let legacy = crate::channel::common::inbound::InboundStore::new(&f.root);
+    assert!(legacy.claim("qq", "test-app", "private", "chat", "old").unwrap());
+    let mut cfg = f.cfg.clone();
+    cfg.qq.enabled = true;
+    let store = ConfigStore::from_config(cfg);
+    let data = store.get().data_root();
+    assert!(store.editable().runtime_status.unwrap().inbound_storage_error.is_none());
+    assert!(!data.join("channels").exists());
+    assert!(!store.inbound_store().claim("qq", "test-app", "private", "chat", "old").unwrap());
+    assert!(data.join("channels/inbound-layout-v2.json").is_file());
+    assert!(store.inbound_store().claim("qq", "test-app", "private", "chat", "new").unwrap());
+    store.ensure_ready().unwrap();
+}
+
+#[test]
+fn auto_inbound_storage_problem_stays_in_channel_status() {
+    let f = Fixture::new();
+    let data = f.cfg.data_root();
+    fs::create_dir_all(data.join("channels")).unwrap();
+    let path = data.join("channels/inbound-layout-v2.json");
+    fs::write(&path, b"damaged").unwrap();
+    let mut cfg = f.cfg.clone();
+    cfg.qq.enabled = true;
+    let status = ConfigStore::from_config(cfg.clone()).editable().runtime_status.unwrap();
+    assert!(status.inbound_storage_error.unwrap().contains("损坏"));
+    assert!(!status.recovery_required && status.message.is_empty());
+    cfg.qq.enabled = false;
+    cfg.feishu.enabled = false;
+    let store = ConfigStore::from_config(cfg);
+    assert!(store.editable().runtime_status.unwrap().inbound_storage_error.is_none());
+    store.ensure_ready().unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"damaged");
 }

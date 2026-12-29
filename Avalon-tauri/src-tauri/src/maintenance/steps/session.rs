@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use std::path::Path;
 
 /// 检查、计划和执行使用同一份维护目标与真实变更判定。
-pub fn chunks_v2_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
+pub fn structure_check(ctx: &MaintenanceCtx<'_>) -> CheckResult {
     chunks_check(ctx, ChunkMigrationMode::Backfill)
 }
 #[cfg(test)]
@@ -22,12 +22,6 @@ fn chunks_check(ctx: &MaintenanceCtx<'_>, mode: ChunkMigrationMode) -> CheckResu
         notes.push(format!(
             "将把 {} 个旧渠道会话单独归档，保留原始消息",
             stats.legacy_sessions
-        ));
-    }
-    if stats.old_stage > 0 {
-        notes.push(format!(
-            "{} 处旧阶段保留原始形状，未做有损转换",
-            stats.old_stage
         ));
     }
     let state = if !stats.errors.is_empty() {
@@ -49,7 +43,7 @@ fn chunks_check(ctx: &MaintenanceCtx<'_>, mode: ChunkMigrationMode) -> CheckResu
         ));
     }
     let detail = format!(
-        "已检查 {} 个文件、{} 个普通记忆块，可无损转换 {} 项{}",
+        "已检查 {} 个文件、{} 个普通记忆块，可无损转换 {} 个文件{}",
         stats.files,
         stats.chunks,
         stats.changed,
@@ -62,8 +56,8 @@ fn chunks_check(ctx: &MaintenanceCtx<'_>, mode: ChunkMigrationMode) -> CheckResu
     CheckResult::new(state, detail).with_counts(stats.files, stats.changed, stats.bytes)
 }
 
-/// 无损回填：只补 v2 元信息，不裁剪既有内容。
-pub fn backfill_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
+/// 将会话尾部、已提交原始块和摘要统一转换为轮次及 v3 结构。
+pub fn structure_apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepApply> {
     migrate_chunks(ctx, sink, ChunkMigrationMode::Backfill)
 }
 

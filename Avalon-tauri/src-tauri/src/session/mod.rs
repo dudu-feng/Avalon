@@ -56,7 +56,7 @@ pub fn recall_origin_matches(current: &MessageOrigin, saved: &MessageOrigin) -> 
         MessageSource::Task => same_id(current.task_id.as_deref(), saved.task_id.as_deref()),
         MessageSource::Feishu | MessageSource::Qq => {
             same_id(current.chat_id.as_deref(), saved.chat_id.as_deref())
-                && same_id(current.sender_id.as_deref(), saved.sender_id.as_deref())
+                && same_id(current.platform_sender(), saved.platform_sender())
         }
     }
 }
@@ -72,6 +72,18 @@ pub trait SessionStore: Send + Sync {
     fn get_current_session(&self) -> Result<SessionData>;
     /// 持久化本轮 chat_history（追加到 messages 字段）
     fn update_current_session(&self, chat_history: &[Message]) -> Result<()>;
+    /// 文件实现将正文与有效用量一次提交，其他存储沿用原有接口。
+    fn update_current_with_usage(
+        &self,
+        messages: &[Message],
+        usage: Option<(&str, &crate::llm::TokenUsage)>,
+    ) -> Result<()> {
+        self.update_current_session(messages)?;
+        if let Some((model, usage)) = usage {
+            self.record_request_usage(model, usage)?;
+        }
+        Ok(())
+    }
     /// 记录一次真实请求用量（下一次请求的锚点）
     fn record_request_usage(
         &self,
