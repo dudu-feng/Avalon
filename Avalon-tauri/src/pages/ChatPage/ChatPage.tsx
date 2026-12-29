@@ -21,6 +21,7 @@ const SOURCE_NAMES: Record<MessageSource, string> = {
   desktop: '桌面',
   feishu: '飞书',
   qq: 'QQ',
+  wecom: '企业微信',
   task: '定时任务',
 };
 
@@ -29,6 +30,7 @@ const FILTERS: [SourceFilter, string][] = [
   ['desktop', '桌面'],
   ['feishu', '飞书'],
   ['qq', 'QQ'],
+  ['wecom', '企业微信'],
   ['task', '定时任务'],
 ];
 
@@ -188,7 +190,7 @@ export function ChatPage({ openSettings }: { openSettings?: (tab: string) => voi
           streamingVisible={streamingVisible}
           streamPresent={streamPresent}
         />
-        {sourceFilter === 'all' || sourceFilter === 'desktop' || isBusy ? (
+        {sourceFilter === 'all' || sourceFilter === 'desktop' ? (
           <ChatInput
             onSubmit={send}
             onStop={stop}

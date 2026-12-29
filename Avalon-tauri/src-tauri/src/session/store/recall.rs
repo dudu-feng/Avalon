@@ -204,6 +204,7 @@ pub(super) fn identifiable_source(origin: &Value) -> bool {
             "task" | "scheduler" => Some("task"),
             "feishu" => Some("feishu"),
             "qq" => Some("qq"),
+            "wecom" => Some("wecom"),
             _ => None,
         }
     }
@@ -233,6 +234,8 @@ pub(super) fn identifiable_source(origin: &Value) -> bool {
     }
     // 显式来源、旧 sender 与任务标识之间不得冲突；扩展字段不能替代这些证据。
     for key in ["sender_id", "sender"] {
+        // 显式企微来源的裸 ID 可以包含冒号，不能再按其他渠道前缀推断。
+        if identified == Some("wecom") && origin.get("source").is_some() { break; }
         if let Some(parsed) = field(key)
             .and_then(|id| id.split_once(':'))
             .and_then(|(prefix, _)| source(prefix))
@@ -249,10 +252,24 @@ pub(super) fn identifiable_source(origin: &Value) -> bool {
         }
         identified = Some("task");
     }
+    if identified == Some("wecom") {
+        let Some(bot) = field("bot_id") else { return false; };
+        if origin.get("bot_id").and_then(Value::as_str) != Some(bot)
+            || !matches!(field("chat_type"), Some("single" | "group"))
+            || field("chat_id").is_none()
+            || !field("sender_id").or_else(|| field("sender")).is_some_and(|sender| {
+                crate::channel::contact::raw_sender_id("wecom", sender)
+                    .is_some_and(|user| crate::channel::contact::wecom_contact_id(bot, user).is_some())
+            }) {
+            return false;
+        }
+    } else if origin.get("bot_id").is_some() {
+        return false;
+    }
     let legacy_channel = field("sender_id")
         .or_else(|| field("sender"))
         .and_then(|id| id.split_once(':'))
-        .is_some_and(|(prefix, _)| matches!(source(prefix), Some("feishu" | "qq")));
+        .is_some_and(|(prefix, _)| matches!(source(prefix), Some("feishu" | "qq" | "wecom")));
     identified.is_some()
         && (origin.get("source").is_some() || legacy_channel || field("task_id").is_some())
 }

@@ -19,6 +19,7 @@ pub enum MessageSource {
     Desktop,
     Feishu,
     Qq,
+    Wecom,
     Task,
 }
 
@@ -28,6 +29,7 @@ impl MessageSource {
             Self::Desktop => "桌面",
             Self::Feishu => "飞书",
             Self::Qq => "QQ",
+            Self::Wecom => "企业微信",
             Self::Task => "定时任务",
         }
     }
@@ -37,6 +39,7 @@ impl MessageSource {
         match self {
             Self::Feishu => Some("feishu"),
             Self::Qq => Some("qq"),
+            Self::Wecom => Some("wecom"),
             _ => None,
         }
     }
@@ -46,6 +49,7 @@ impl MessageSource {
             "desktop" | "app" => Some(Self::Desktop),
             "feishu" => Some(Self::Feishu),
             "qq" => Some(Self::Qq),
+            "wecom" => Some(Self::Wecom),
             "task" | "scheduler" => Some(Self::Task),
             _ => None,
         }
@@ -94,6 +98,8 @@ pub struct MessageOrigin {
     pub source: MessageSource,
     pub trust: TrustLevel,
     pub run_id: Option<String>,
+    /// 仅企微使用的机器人身份，不能从当前配置补齐旧记录。
+    pub bot_id: Option<String>,
     pub chat_id: Option<String>,
     pub chat_type: Option<String>,
     pub sender_id: Option<String>,
@@ -115,6 +121,7 @@ impl Default for MessageOrigin {
             source: MessageSource::Desktop,
             trust: TrustLevel::Owner,
             run_id: None,
+            bot_id: None,
             chat_id: None,
             chat_type: None,
             sender_id: None,
@@ -138,6 +145,16 @@ impl MessageOrigin {
 
     pub(crate) fn platform_sender(&self) -> Option<&str> {
         crate::channel::contact::raw_sender_id(self.source.channel_prefix()?, self.sender_id.as_deref()?)
+    }
+
+    /// 通讯录键始终包含渠道范围；企微额外包含机器人范围。
+    pub(crate) fn contact_id(&self) -> Option<String> {
+        let user = self.platform_sender()?;
+        if self.source == MessageSource::Wecom {
+            crate::channel::contact::wecom_contact_id(self.bot_id.as_deref()?, user)
+        } else {
+            Some(format!("{}:{user}", self.source.channel_prefix()?))
+        }
     }
 
     pub fn desktop_owner() -> Self {
@@ -190,6 +207,7 @@ impl MessageOrigin {
         map.insert("trust".into(), serde_json::json!(self.trust));
         for (key, value) in [
             ("run_id", &self.run_id),
+            ("bot_id", &self.bot_id),
             ("chat_id", &self.chat_id),
             ("chat_type", &self.chat_type),
             ("sender_id", &self.sender_id),
@@ -253,6 +271,7 @@ impl MessageOrigin {
             source,
             trust,
             run_id: take_string(&mut map, "run_id"),
+            bot_id: take_string(&mut map, "bot_id"),
             chat_id: take_string(&mut map, "chat_id"),
             chat_type: take_string(&mut map, "chat_type"),
             sender_id,
@@ -275,7 +294,7 @@ impl Serialize for MessageOrigin {
             };
             let baseline = Self::from_value(raw.clone()).projected_fields();
             for key in [
-                "source", "trust", "run_id", "chat_id", "chat_type", "sender_id", "sender_name",
+                "source", "trust", "run_id", "bot_id", "chat_id", "chat_type", "sender_id", "sender_name",
                 "sender", "message_id", "task_id", "task_name",
             ] {
                 if fields.get(key) == baseline.get(key) {

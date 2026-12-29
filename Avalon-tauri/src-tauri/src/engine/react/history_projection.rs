@@ -17,17 +17,19 @@ const CACHE_BYTES: usize = 256 * 1024;
 const POLICY_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Scope(MessageSource, Option<String>, Option<String>);
+struct Scope(MessageSource, Option<String>, Option<String>, Option<String>, Option<String>);
 
 impl From<&MessageOrigin> for Scope {
     fn from(origin: &MessageOrigin) -> Self {
         match origin.source {
-            MessageSource::Desktop => Self(origin.source, None, None),
-            MessageSource::Task => Self(origin.source, origin.task_id.clone(), None),
+            MessageSource::Desktop => Self(origin.source, None, None, None, None),
+            MessageSource::Task => Self(origin.source, origin.task_id.clone(), None, None, None),
             _ => Self(
                 origin.source,
                 origin.chat_id.clone(),
                 origin.sender_id.clone(),
+                origin.bot_id.clone(),
+                origin.chat_type.clone(),
             ),
         }
     }
@@ -60,6 +62,8 @@ impl Frozen {
             + id.len() * 2
             + self.scope.1.as_ref().map_or(0, String::len)
             + self.scope.2.as_ref().map_or(0, String::len)
+            + self.scope.3.as_ref().map_or(0, String::len)
+            + self.scope.4.as_ref().map_or(0, String::len)
             + self.bodies.capacity() * std::mem::size_of::<Option<String>>()
             + self
                 .bodies

@@ -68,7 +68,7 @@ export interface DesktopDelivery {
 type HistoryDesktopDelivery = Pick<DesktopDelivery, 'message_id' | 'attachments'> &
   Partial<Pick<DesktopDelivery, 'content' | 'thought'>>;
 
-export type MessageSource = 'desktop' | 'feishu' | 'qq' | 'task';
+export type MessageSource = 'desktop' | 'feishu' | 'qq' | 'wecom' | 'task';
 export type TrustLevel = 'owner' | 'known' | 'external' | 'unknown';
 
 /**
@@ -82,6 +82,8 @@ export interface MessageOrigin {
   chat_id?: string;
   chat_type?: string;
   sender_id?: string;
+  /** 企业微信机器人范围，仅企微轮次携带。 */
+  bot_id?: string;
   sender_name?: string;
   message_id?: string;
   task_id?: string;
@@ -99,6 +101,7 @@ export type ReplyTarget =
   | { channel: 'desktop' }
   | { channel: 'feishu'; chat_id: string; message_id?: string | null }
   | { channel: 'qq'; chat_id: string; msg_idx?: string | null }
+  | { channel: 'wecom'; bot_id: string; chat_id: string; message_id: string }
   | { channel: 'none' };
 
 /** 一次 ReAct 执行的上下文（对齐后端 RunContext） */

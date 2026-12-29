@@ -15,8 +15,15 @@ pub fn get_config(store: State<'_, ConfigStore>) -> Result<AppConfig, String> {
 
 /// 显式重读修复后的主配置，不自动选择备份或重启服务。
 #[tauri::command]
-pub fn reload_config(store: State<'_, ConfigStore>) -> Result<AppConfig, String> {
+pub fn reload_config(
+    store: State<'_, ConfigStore>,
+    channels: State<'_, Arc<crate::channel::ChannelManager>>,
+) -> Result<AppConfig, String> {
+    let previous = store.get().wecom;
     store.reload().map_err(|e| e.to_string())?;
+    if previous != store.get().wecom {
+        channels.stop(crate::channel::ChannelKind::Wecom);
+    }
     Ok(store.editable())
 }
 
@@ -35,6 +42,8 @@ pub fn save_config(
     mut new_config: AppConfig,
     store: State<'_, ConfigStore>,
     vision: State<'_, Arc<VisionService>>,
+    channels: State<'_, Arc<crate::channel::ChannelManager>>,
+    engine: State<'_, Arc<crate::engine::Engine>>,
 ) -> Result<Vec<String>, String> {
     // 前端不会传 config_path（serde(skip)），继承当前值
     let current = store.get();
@@ -49,6 +58,10 @@ pub fn save_config(
     if ocr_changed {
         vision.unload_ocr();
         log::info!(target: "vision", "OCR 配置已变更，已卸载已加载的引擎");
+    }
+    if current.wecom != effective.wecom && channels.is_running(crate::channel::ChannelKind::Wecom) {
+        // 仅保存成功后更新运行实例；禁用或清空凭据也必须停止旧连接。
+        let _ = channels.start_wecom(effective.wecom, engine.inner().clone());
     }
     Ok(warnings)
 }

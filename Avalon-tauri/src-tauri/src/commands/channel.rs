@@ -56,6 +56,48 @@ pub fn qq_status(channels: State<'_, Arc<ChannelManager>>) -> Result<ChannelStat
     Ok(channels.status(ChannelKind::Qq))
 }
 
+/// 企业微信只建立实际使用的长连接，禁止另开测试连接抢占机器人。
+#[tauri::command]
+pub fn wecom_start(
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+    engine: State<'_, Arc<Engine>>,
+) -> Result<(), String> {
+    config
+        .ensure_ready()
+        .map_err(|_| "配置未就绪，请检查设置".to_string())?;
+    channels.start_wecom(config.get().wecom, engine.inner().clone())
+}
+#[tauri::command]
+pub fn wecom_stop(channels: State<'_, Arc<ChannelManager>>) {
+    channels.stop(ChannelKind::Wecom);
+}
+#[tauri::command]
+pub fn wecom_status(channels: State<'_, Arc<ChannelManager>>) -> ChannelStatus {
+    channels.status(ChannelKind::Wecom)
+}
+#[tauri::command]
+pub fn wecom_binding(
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+) -> crate::channel::wecom::WecomBinding {
+    channels.wecom_binding(&config.get().wecom.bot_id)
+}
+#[tauri::command]
+pub fn wecom_pair(
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+) -> Result<crate::channel::wecom::WecomBinding, String> {
+    config
+        .ensure_ready()
+        .map_err(|_| "配置未就绪".to_string())?;
+    channels.wecom_pair(&config.get().wecom.bot_id)
+}
+#[tauri::command]
+pub fn wecom_unbind(channels: State<'_, Arc<ChannelManager>>) -> Result<(), String> {
+    channels.wecom_unbind()
+}
+
 /// 测试 QQ 凭证：取一次 token 和网关地址，不建立长连接
 #[tauri::command]
 pub async fn qq_test_connection(

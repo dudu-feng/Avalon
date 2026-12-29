@@ -184,6 +184,7 @@ fn pack_one(batch: &[Message], historical_id: Option<String>) -> Result<Turn> {
     let mut turn = Turn {
         turn_id: existing.or(historical_id).context("缺少轮次 ID")?,
         source: user.source,
+        bot_id: user.bot_id.clone(),
         model: None,
         status: None,
         error: None,
@@ -211,6 +212,7 @@ fn pack_one(batch: &[Message], historical_id: Option<String>) -> Result<Turn> {
         if let Some(o) = saved {
             ensure!(
                 o.source == user.source
+                    && o.bot_id == user.bot_id
                     && owner(o) == owner(user)
                     && o.chat_id == user.chat_id
                     && o.chat_type == user.chat_type
@@ -394,7 +396,7 @@ pub(super) fn upgrade_messages(value: &Value, location: &str) -> Result<Value> {
                 super::super::recall::identifiable_source(o),
                 "旧消息来源不可验证"
             );
-            check_fields(o,"source trust run_id sender sender_id sender_name chat_id chat_type task_id task_name message_id msg_idx content_type attachments delivery_files input_paths desktop_delivery channel_delivery_at run_status run_error")?;
+            check_fields(o,"source trust run_id bot_id sender sender_id sender_name chat_id chat_type task_id task_name message_id msg_idx content_type attachments delivery_files input_paths desktop_delivery channel_delivery_at run_status run_error")?;
         } else {
             ensure!(m["role"] == "assistant", "旧输入或工具结果缺少来源");
         }

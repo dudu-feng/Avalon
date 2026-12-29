@@ -54,6 +54,13 @@ pub fn recall_origin_matches(current: &MessageOrigin, saved: &MessageOrigin) -> 
     match saved.source {
         MessageSource::Desktop => saved.trust == TrustLevel::Owner,
         MessageSource::Task => same_id(current.task_id.as_deref(), saved.task_id.as_deref()),
+        MessageSource::Wecom => {
+            same_id(current.bot_id.as_deref(), saved.bot_id.as_deref())
+                && matches!(saved.chat_type.as_deref(), Some("single" | "group"))
+                && same_id(current.chat_type.as_deref(), saved.chat_type.as_deref())
+                && same_id(current.chat_id.as_deref(), saved.chat_id.as_deref())
+                && same_id(current.platform_sender(), saved.platform_sender())
+        }
         MessageSource::Feishu | MessageSource::Qq => {
             same_id(current.chat_id.as_deref(), saved.chat_id.as_deref())
                 && same_id(current.platform_sender(), saved.platform_sender())

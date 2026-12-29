@@ -6,6 +6,8 @@ export { FeishuSettings } from './FeishuSettings';
 export type { FeishuSettingsProps } from './FeishuSettings';
 export { QqSettings } from './QqSettings';
 export type { QqSettingsProps } from './QqSettings';
+export { WecomSettings } from './WecomSettings';
+export type { WecomSettingsProps } from './WecomSettings';
 export { ContactsSettings } from './ContactsSettings';
 export { SandboxSettings } from './SandboxSettings';
 export type { SandboxSettingsProps } from './SandboxSettings';

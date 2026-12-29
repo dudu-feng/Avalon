@@ -42,10 +42,11 @@ export interface EngineDomain {
   model: string;
 }
 
-/** channels 域：两个渠道的当前状态 */
+/** channels 域：各渠道的当前状态 */
 export interface ChannelsDomain {
   feishu?: ChannelStatus;
   qq?: ChannelStatus;
+  wecom?: ChannelStatus;
 }
 
 /** scheduler 域：任务总量与轻量索引 */

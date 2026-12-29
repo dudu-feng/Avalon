@@ -34,6 +34,9 @@ pub struct AppConfig {
     /// QQ 渠道配置（新增段，老配置文件缺失时取默认值）
     #[serde(default)]
     pub qq: QqConfig,
+    /// 企业微信智能机器人；旧配置默认关闭。
+    #[serde(default)]
+    pub wecom: WecomConfig,
     /// 联网搜索配置（新增段，老配置文件缺失时取默认值）
     #[serde(default)]
     pub search: SearchConfig,
@@ -276,6 +279,21 @@ pub enum VectorBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorConfig {
     pub backend: VectorBackend,
+}
+
+/// 企业微信智能机器人配置。凭据只用于当前机器人的连接。
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WecomConfig {
+    pub enabled: bool,
+    pub bot_id: String,
+    pub secret: String,
+}
+
+impl WecomConfig {
+    pub fn is_ready(&self) -> bool {
+        self.enabled && !self.bot_id.trim().is_empty() && !self.secret.trim().is_empty()
+    }
 }
 
 /// 飞书渠道侧的消息排队分组

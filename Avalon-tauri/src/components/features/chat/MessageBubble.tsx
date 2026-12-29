@@ -26,6 +26,7 @@ const SOURCE_LABELS: Record<string, string> = {
   desktop: '桌面',
   feishu: '飞书',
   qq: 'QQ',
+  wecom: '企业微信',
   task: '定时任务',
 };
 
@@ -39,7 +40,7 @@ function shortTime(time: string): string {
 function MetaLine({ origin, time, sender }: { origin?: MessageOrigin | null; time?: string; sender?: string }) {
   const source = origin && displaySource(origin);
   const label = source ? SOURCE_LABELS[source] : '';
-  const isExternal = (source === 'feishu' || source === 'qq')
+  const isExternal = (source === 'feishu' || source === 'qq' || source === 'wecom')
     && origin?.trust !== undefined && origin.trust !== 'owner';
   if (!label && !isExternal && !time) return null;
   return (

@@ -259,6 +259,7 @@ where
     // 先结合通讯录判定本轮来源与可信级别，再据此构造工具上下文与工具集。
     // 桌面/后台任务固定按主人处理；外部渠道一律按通讯录现况重算，
     // 不信任调用方传入的 trust，避免旧 meta 或渠道层误判把非主人当主人。
+    run.check_wecom_authorized(config, contacts)?;
     let mut origin = run.resolved_origin(contacts);
     if *cancel.borrow() {
         return finish_stopped_input(&input, &origin, vision, session, on_event);
@@ -1222,8 +1223,10 @@ pub(super) fn resolve_origin(
     origin.sender_id = raw.map(str::to_owned);
     origin.sender_name = None;
     origin.trust = match origin.sender_id.as_deref() {
-        Some(id) if contacts.is_owner(prefix, id) => TrustLevel::Owner,
-        Some(id) if contacts.get(&format!("{prefix}:{id}")).is_some() => TrustLevel::Known,
+        Some(id) if if origin.source == MessageSource::Wecom {
+            origin.bot_id.as_deref().is_some_and(|bot| contacts.is_wecom_owner(bot, id))
+        } else { contacts.is_owner(prefix, id) } => TrustLevel::Owner,
+        Some(_) if origin.contact_id().is_some_and(|id| contacts.get(&id).is_some()) => TrustLevel::Known,
         _ => TrustLevel::External,
     };
     origin
@@ -1636,6 +1639,45 @@ mod tests {
     }
 
     /// 桌面与定时任务固定按主人处理，不采信调用方传入的 trust。
+    #[test]
+    fn wecom_identity_and_tool_permissions_require_current_bot_and_user_binding() {
+        let path = std::env::temp_dir().join(format!("avalon-wecom-identity-{:032x}.json", rand::random::<u128>()));
+        let contacts = ContactStore::new(path.clone());
+        contacts.bind_wecom_owner("bot-a", "user").unwrap();
+        let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"bot-a",
+            "chat_type":"single","chat_id":"user","sender_id":"user"}));
+        let resolved = resolve_origin(origin.clone(), &contacts);
+        assert_eq!(resolved.trust, TrustLevel::Owner);
+        let ctx = ToolContext::from_origin(&resolved);
+        assert_eq!(ctx.channel, "wecom");
+        assert!(ctx.private_memory_allowed());
+        assert!(crate::tool::check_current_owner(&ctx, Some(&contacts)).is_ok());
+        let key = crate::channel::contact::wecom_contact_id("bot-b", "friend").unwrap();
+        contacts.record(&key, "朋友", "").unwrap();
+        for (bot, user, trust) in [
+            ("bot-b", "user", TrustLevel::External),
+            ("bot-a", "friend", TrustLevel::External),
+            ("bot-b", "friend", TrustLevel::Known),
+        ] {
+            let mut other = origin.clone();
+            other.bot_id = Some(bot.into());
+            other.sender_id = Some(user.into());
+            assert_eq!(resolve_origin(other, &contacts).trust, trust);
+        }
+        for sender in ["qq:user", "wecom:qq:user", "", " unknown "] {
+            let mut other = origin.clone();
+            other.sender_id = Some(sender.into());
+            assert_eq!(resolve_origin(other, &contacts).trust, TrustLevel::External);
+        }
+        let mut missing_bot = origin.clone();
+        missing_bot.bot_id = None;
+        assert_eq!(resolve_origin(missing_bot, &contacts).trust, TrustLevel::External);
+        contacts.unbind_wecom_owner().unwrap();
+        assert_eq!(resolve_origin(origin, &contacts).trust, TrustLevel::External);
+        assert!(crate::tool::check_current_owner(&ctx, Some(&contacts)).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn resolve_origin_forces_owner_for_desktop_and_task() {
         let contacts = temp_contacts("force_owner");

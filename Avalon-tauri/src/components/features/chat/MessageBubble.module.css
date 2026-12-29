@@ -74,6 +74,10 @@
   color: #12b7f5;
 }
 
+.sourceBadge[data-source='wecom'] {
+  color: var(--foreground);
+}
+
 .sourceBadge[data-source='task'] {
   color: var(--foreground);
 }

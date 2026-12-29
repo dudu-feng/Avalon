@@ -80,6 +80,10 @@ kamadak-exif = "0.6"
 ort = "2.0.0-rc.15"
 
 
+[dev-dependencies]
+# 企业微信长任务与丢回执测试使用虚拟时间，不等待真实超时。
+tokio = { version = "1", features = ["test-util"] }
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1

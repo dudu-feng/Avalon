@@ -5,6 +5,7 @@ import { ThemeToggle } from './components/ui/ThemeToggle';
 import { useTheme } from './hooks/useTheme';
 import { pages } from './pages';
 import { ensureSessionInitialized } from './lib/chatApi';
+import { ChannelDeliveryNotice } from './components/features/chat/ChannelDeliveryNotice';
 
 function App() {
   const { mode, setMode } = useTheme();
@@ -43,6 +44,7 @@ function App() {
 
   return (
     <MainLayout sidebar={sidebar} header={header}>
+      <ChannelDeliveryNotice onOpenChat={() => setActiveId('chat')} />
       {/* 懒加载页面首次进入时占位；仪表盘是同步导入，启动路径不会经过这里 */}
       <Suspense
         fallback={

@@ -78,6 +78,7 @@ impl ConfigStore {
             runtime.vector.backend = VectorBackend::Memory;
             runtime.feishu.enabled = false;
             runtime.qq.enabled = false;
+            runtime.wecom.enabled = false;
             runtime.search.enabled = false;
             runtime.heart.telemetry_enabled = false;
         }
@@ -289,6 +290,7 @@ fn effective(state: &ConfigState) -> AppConfig {
         cfg.vector.backend = VectorBackend::Memory;
         cfg.feishu.enabled = false;
         cfg.qq.enabled = false;
+        cfg.wecom.enabled = false;
         cfg.search.enabled = false;
         cfg.heart.telemetry_enabled = false;
     }
@@ -304,7 +306,7 @@ fn status(state: &ConfigState) -> ConfigRuntimeStatus {
         || pending.tools.workspace_roots != state.runtime.tools.workspace_roots
         || pending.vision.ocr.model_dir != state.runtime.vision.ocr.model_dir;
     let inbound_storage_error = if !state.isolated_boot
-        && (state.persisted.feishu.enabled || state.persisted.qq.enabled) {
+        && (state.persisted.feishu.enabled || state.persisted.qq.enabled || state.persisted.wecom.enabled) {
         crate::channel::common::inbound::storage_error(
             &state.runtime.data_root(), &state.inbound_legacy_roots,
         )
@@ -325,6 +327,7 @@ fn status(state: &ConfigState) -> ConfigRuntimeStatus {
         "AVALON_LLM_API_KEY",
         "AVALON_FEISHU_APP_SECRET",
         "AVALON_QQ_APP_SECRET",
+        "AVALON_WECOM_SECRET",
         "AVALON_QQ_ONEBOT_TOKEN",
         "ANYSEARCH_API_KEY",
     ]

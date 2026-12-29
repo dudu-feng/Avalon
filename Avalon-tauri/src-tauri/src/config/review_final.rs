@@ -218,6 +218,24 @@ fn final_config_locked_child() {
 }
 
 #[test]
+fn wecom_old_config_is_disabled_and_validation_checks_only_enabled_credentials() {
+    let mut old: toml::Value = toml::from_str(loader::DEFAULT_TEMPLATE).unwrap();
+    old.as_table_mut().unwrap().remove("wecom");
+    let mut cfg: AppConfig = old.try_into().unwrap();
+    assert_eq!(cfg.wecom, WecomConfig::default());
+    assert!(!cfg.wecom.is_ready());
+    assert!(!loader::validate(&cfg).iter().any(|warning| warning.contains("企业微信")));
+    cfg.wecom.enabled = true;
+    assert_eq!(loader::validate(&cfg).iter().filter(|warning| warning.contains("企业微信")).count(), 2);
+    cfg.wecom.bot_id = "bot".into();
+    cfg.wecom.secret = " ".into();
+    assert!(!cfg.wecom.is_ready());
+    cfg.wecom.secret = "synthetic-secret".into();
+    assert!(cfg.wecom.is_ready());
+    assert!(!loader::validate(&cfg).iter().any(|warning| warning.contains("企业微信")));
+}
+
+#[test]
 fn final_config_environment_child() {
     if std::env::var_os("AVALON_FINAL_CONFIG_CHILD").is_none() {
         return;
@@ -230,6 +248,8 @@ fn final_config_environment_child() {
     assert_eq!(store.get().feishu.app_secret, "ENV_FEISHU_MARKER");
     assert_eq!(store.get().qq.official.app_secret, "ENV_QQ_MARKER");
     assert_eq!(store.get().qq.onebot.access_token, "ENV_ONEBOT_MARKER");
+    assert_eq!(store.get().wecom.secret, "ENV_WECOM_MARKER");
+    assert_ne!(store.editable().wecom.secret, "ENV_WECOM_MARKER");
     assert_eq!(store.get().search.api_key, "ENV_SEARCH_MARKER");
     let edit = store.editable();
     assert!(!serde_json::to_string(&edit)
@@ -249,6 +269,7 @@ fn final_config_environment_child() {
         "ENV_FEISHU_MARKER",
         "ENV_QQ_MARKER",
         "ENV_ONEBOT_MARKER",
+        "ENV_WECOM_MARKER",
         "ENV_SEARCH_MARKER",
     ] {
         assert!(!text.contains(marker), "环境凭据不得落盘");
@@ -273,6 +294,7 @@ fn final_config_environment_never_persists_and_switch_recomputes() {
         .env("AVALON_FEISHU_APP_SECRET", "ENV_FEISHU_MARKER")
         .env("AVALON_QQ_APP_SECRET", "ENV_QQ_MARKER")
         .env("AVALON_QQ_ONEBOT_TOKEN", "ENV_ONEBOT_MARKER")
+        .env("AVALON_WECOM_SECRET", "ENV_WECOM_MARKER")
         .env("ANYSEARCH_API_KEY", "ENV_SEARCH_MARKER")
         .env_remove("AVALON_LOCAL_TESTS")
         .env_remove("AVALON_SESSION_SAMPLE")

@@ -43,9 +43,11 @@ function senderId(origin?: MessageOrigin | null): string | undefined {
 /** 仅展示当前渠道的原始 ID，不从同名的其他渠道推断身份。 */
 export function displaySender(origin?: MessageOrigin | null): string | undefined {
   const source = displaySource(origin);
-  if (source !== 'feishu' && source !== 'qq') return;
+  if (source !== 'feishu' && source !== 'qq' && source !== 'wecom') return;
   const id = senderId(origin);
   if (!id) return;
+  // 企微 userid 是不透明值，可能包含冒号，不能按通讯录规范键拆解。
+  if (source === 'wecom') return id;
   const raw = id.startsWith(`${source}:`) ? id.slice(source.length + 1) : id;
   return raw && !raw.includes(':') ? raw : undefined;
 }
@@ -59,6 +61,7 @@ export function displaySource(origin?: MessageOrigin | null): MessageSource {
       case 'scheduler': case 'task': return 'task';
       case 'feishu': return 'feishu';
       case 'qq': return 'qq';
+      case 'wecom': return 'wecom';
     }
   };
   const sender = senderId(origin);

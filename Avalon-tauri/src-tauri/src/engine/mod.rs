@@ -111,6 +111,11 @@ pub enum ReplyTarget {
         msg_idx: Option<String>,
         message_id: Option<String>,
     },
+    Wecom {
+        bot_id: String,
+        chat_id: String,
+        message_id: String,
+    },
     /// 定时任务等不自动回复；需要通知时由任务配置主动投递
     None,
 }
@@ -144,6 +149,25 @@ impl RunContext {
         let mut origin = react::resolve_origin(self.origin.clone(), contacts);
         origin.run_id = Some(self.run_id.clone());
         origin
+    }
+
+    /// 企微 P0 不允许解绑后降为外部身份继续执行，也不能切换机器人或回复目标。
+    fn check_wecom_authorized(&self, config: &ConfigStore, contacts: &ContactStore) -> Result<()> {
+        if self.origin.source != MessageSource::Wecom { return Ok(()); }
+        let cfg = config.get();
+        let origin = self.resolved_origin(contacts);
+        anyhow::ensure!(cfg.wecom.is_ready()
+            && origin.bot_id.as_deref() == Some(cfg.wecom.bot_id.as_str())
+            && origin.trust == TrustLevel::Owner
+            && origin.chat_type.as_deref() == Some("single")
+            && origin.chat_id == origin.sender_id
+            && origin.chat_id.as_ref().is_some_and(|id| !id.is_empty())
+            && origin.message_id.as_ref().is_some_and(|id| !id.trim().is_empty())
+            && matches!(&self.reply, ReplyTarget::Wecom { bot_id, chat_id, message_id }
+                if Some(bot_id) == origin.bot_id.as_ref() && Some(chat_id) == origin.chat_id.as_ref()
+                    && Some(message_id) == origin.message_id.as_ref()),
+            "企微本轮授权已失效，请由当前机器人已绑定的主人重新发起");
+        Ok(())
     }
 
     /// 队列优先级：桌面 > 主人私聊 > 群聊 > 定时任务
@@ -367,6 +391,20 @@ impl Engine {
             .await
     }
 
+    /// 渠道送达未确认时向桌面和 Heart 发布公开提醒，消息由渠道先行脱敏。
+    pub(crate) fn report_channel_delivery(&self, run_id: &str, channel: &str, message: &str) {
+        if let Some(heart) = self.heart() {
+            heart.publish(
+                EventLevel::Error,
+                Some(run_id.to_owned()),
+                HeartEventKind::Error { scope: "channel.delivery".into(), message: message.to_owned() },
+            );
+        }
+        self.emit("channel-delivery-warning", serde_json::json!({
+            "run_id": run_id, "channel": channel, "message": message,
+        }));
+    }
+
     /// 文件存储句柄。渠道层下载图片后需要落盘，复用视觉服务持有的同一个 FileStore
     pub(crate) fn file_store(&self) -> &crate::file::FileStore {
         self.vision.file_store()
@@ -550,19 +588,24 @@ impl Engine {
             on_event(event);
         };
 
-        let Some(_permit) = until_stopped(&mut cancel, self.queue.acquire(run.priority())).await
+        run.check_wecom_authorized(&self.config, &self.contacts)?;
+        let mut queued = run.clone();
+        queued.origin = run.resolved_origin(&self.contacts);
+        let Some(_permit) = until_stopped(&mut cancel, self.queue.acquire(queued.priority())).await
         else {
             // 原等待票据已移除。先告知前端，再经单写者队列补记停止历史。
             emit(EngineEvent::Stopped);
             let _history_permit = self.queue.acquire(0).await;
             self.config.ensure_ready()?;
             self.check_expected_session(run)?;
+            run.check_wecom_authorized(&self.config, &self.contacts)?;
             let origin = run.resolved_origin(&self.contacts);
             return react::save_stopped_input(&input, &origin, &self.vision, self.session.as_ref());
         };
 
         self.config.ensure_ready()?;
         self.check_expected_session(run)?;
+        run.check_wecom_authorized(&self.config, &self.contacts)?;
 
         if let Some(heart) = self.heart() {
             heart.set_busy(true);
@@ -913,6 +956,7 @@ fn source_label(source: MessageSource) -> &'static str {
         MessageSource::Desktop => "desktop",
         MessageSource::Feishu => "feishu",
         MessageSource::Qq => "qq",
+        MessageSource::Wecom => "wecom",
         MessageSource::Task => "task",
     }
 }

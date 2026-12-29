@@ -36,8 +36,18 @@ fn canonical_id(raw: &str, ctx: &ToolContext) -> Result<String, String> {
     if raw.is_empty() {
         return Err("参数错误: id 不能为空".to_string());
     }
-    if raw.starts_with("feishu:") || raw.starts_with("qq:") {
+    if ctx.channel == "wecom" {
+        if let Some(origin) = ctx.recall_origin.as_ref().filter(|origin| origin.platform_sender() == Some(raw)) {
+            return origin.contact_id().ok_or_else(|| "参数错误: 企微用户缺少机器人范围".to_string());
+        }
+    }
+    if raw.starts_with("feishu:") || raw.starts_with("qq:") || raw.starts_with("wecom:") {
         return Ok(raw.to_string());
+    }
+    if ctx.channel == "wecom" {
+        return ctx.recall_origin.as_ref()
+            .and_then(|origin| crate::channel::contact::wecom_contact_id(origin.bot_id.as_deref()?, raw))
+            .ok_or_else(|| "参数错误: 企微用户缺少机器人范围".to_string());
     }
     if let Some(prefix) = ctx.channel_prefix() {
         return Ok(format!("{prefix}:{raw}"));

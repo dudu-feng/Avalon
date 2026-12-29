@@ -29,6 +29,100 @@ use crate::{
 };
 
 #[tokio::test]
+async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is_denied() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = Fixture::with_config(&provider, |cfg| {
+        cfg.wecom.enabled = true;
+        cfg.wecom.bot_id = "synthetic-bot".into();
+        cfg.wecom.secret = "synthetic-secret-marker".into();
+    });
+    f.contacts.bind_wecom_owner("synthetic-bot", "user").unwrap();
+    let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"synthetic-bot",
+        "chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}));
+    let run = RunContext::new("wecom-local", origin.clone(), super::super::ReplyTarget::Wecom {
+        bot_id: "synthetic-bot".into(), chat_id: "user".into(), message_id: "msg".into(),
+    });
+    let tools = FixtureTools::default();
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut done = None;
+    let mut event = |event| if let EngineEvent::Done { result, .. } = event { done = Some(result.message); };
+    let work = run_loop(UserInput::plain("合成问题"), &run, &f.config, &f.llm, &f.prompt,
+        &tools, f.session.as_ref(), &f.usage, &f.vision, &f.contacts,
+        &f.history_projection, &mut cancel, &mut event);
+    let serve = async {
+        for (delta, finish) in [
+            (json!({"content":"第一段", "tool_calls":[sse_tool_call(0,"first","read_file",json!({"path":"fast"}))]}), "tool_calls"),
+            (json!({"content":"第二段", "tool_calls":[sse_tool_call(0,"second","read_file",json!({"path":"fast"}))]}), "tool_calls"),
+            (json!({"content":"最终正文"}), "stop"),
+        ] {
+            let (stream, request) = read_request(&provider).await;
+            let wire = request.to_string();
+            for private in ["req_id", "stream_id", "synthetic-secret-marker"] {
+                assert!(!wire.contains(private), "模型请求不能包含渠道私有字段");
+            }
+            respond_sse(stream, delta, finish).await;
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) }).await.unwrap();
+    assert_eq!(result.unwrap(), RunOutcome::Completed);
+    assert_eq!(done.as_deref(), Some("第一段第二段最终正文"));
+    let disk = f.on_disk();
+    assert_eq!(disk.messages.len(), 6);
+    let turn_wire = std::fs::read_to_string(f.config.get().session_path().join("current/main.json")).unwrap();
+    assert!(!turn_wire.contains("req_id") && !turn_wire.contains("stream_id") && !turn_wire.contains("synthetic-secret-marker"));
+    let target = || crate::session::RecallTarget::Arguments { tool_call_id: "first", run_id: Some("wecom-local") };
+    assert_eq!(f.session.recall_tool_record(&disk.id, target(), crate::session::RecallAccess::Model(&origin)).unwrap(), r#"{"path":"fast"}"#);
+    let mut other = origin;
+    other.bot_id = Some("other-bot".into());
+    assert!(f.session.recall_tool_record(&disk.id, target(), crate::session::RecallAccess::Model(&other)).is_err());
+}
+
+#[tokio::test]
+async fn wecom_queued_revocation_rejects_without_model_calls_or_downgraded_history() {
+    for cancel in [false, true] {
+        for revoke in ["unbind", "delete", "switch_bot", "disable"] {
+            let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let f = Fixture::with_config(&provider, |cfg| {
+                cfg.wecom.enabled = true;
+                cfg.wecom.bot_id = "synthetic-bot".into();
+                cfg.wecom.secret = "fixture".into();
+            });
+            f.contacts.bind_wecom_owner("synthetic-bot", "user").unwrap();
+            let engine = review7_b::engine(&f);
+            let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"external",
+                "bot_id":"synthetic-bot","chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}));
+            let run = RunContext::new("wecom-revoked", origin, super::super::ReplyTarget::Wecom {
+                bot_id: "synthetic-bot".into(), chat_id: "user".into(), message_id: "msg".into(),
+            });
+            let permit = engine.queue.acquire(0).await;
+            let mut waiting = std::pin::pin!(engine.run_with_input(UserInput::plain("合成输入"), run.clone(), |_| {}));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            if cancel {
+                engine.stop_chat(&run.run_id);
+                assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            }
+            match revoke {
+                "unbind" => f.contacts.unbind_wecom_owner().unwrap(),
+                "delete" => f.contacts.delete(&f.contacts.owner("wecom").unwrap().id).unwrap(),
+                _ => {
+                    let mut next = f.config.editable();
+                    if revoke == "switch_bot" { next.wecom.bot_id = "other-bot".into(); }
+                    else { next.wecom.enabled = false; }
+                    f.config.save(next).unwrap();
+                }
+            }
+            drop(permit);
+            let error = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("授权已失效"), "{revoke}: {error}");
+            assert!(f.on_disk().messages.is_empty());
+            assert!(tokio::time::timeout(Duration::from_millis(25), provider.accept()).await.is_err());
+            assert!(engine.active_runs().is_empty());
+            assert_eq!(engine.pending_count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() {
     for cancel in [false, true] {
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();

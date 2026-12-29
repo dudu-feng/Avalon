@@ -21,6 +21,7 @@ const HEALTH_LABELS: Record<string, string> = {
 const CHANNEL_LABELS: Record<string, string> = {
   feishu: '飞书',
   qq: 'QQ',
+  wecom: '企业微信',
 };
 
 const STATE_LABELS: Record<string, string> = {
@@ -36,6 +37,7 @@ const SOURCE_LABELS: Record<string, string> = {
   desktop: '桌面',
   feishu: '飞书',
   qq: 'QQ',
+  wecom: '企业微信',
   task: '定时任务',
 };
 
@@ -131,7 +133,9 @@ function eventLabel(event: HeartEvent): string {
     case 'health_changed':
       return `${healthLabel(event.component)}${event.ok ? '正常' : '异常'}`;
     case 'error':
-      return `错误 · ${event.scope}`;
+      return event.scope === 'channel.delivery'
+        ? `渠道投递异常 · ${event.message}`
+        : `错误 · ${event.scope}`;
     default:
       return event.kind;
   }
@@ -146,6 +150,7 @@ export function HeartStatusCard() {
   const overall = snapshot ? describeOverall(snapshot) : null;
   const feishu = describeChannel(channels?.feishu);
   const qq = describeChannel(channels?.qq);
+  const wecom = describeChannel(channels?.wecom);
 
   return (
     <Card as="section">
@@ -201,6 +206,10 @@ export function HeartStatusCard() {
                 <span className={styles.channelName}>QQ</span>
                 <Badge variant={qq.variant}>{qq.label}</Badge>
               </div>
+              <div className={styles.channelRow}>
+                <span className={styles.channelName}>企业微信</span>
+                <Badge variant={wecom.variant}>{wecom.label}</Badge>
+              </div>
             </section>
 
             <section className={styles.group}>
@@ -238,7 +247,7 @@ export function HeartStatusCard() {
                       className={`${styles.eventDot} ${styles[event.level]}`}
                       aria-hidden="true"
                     />
-                    <span className={styles.eventText}>{eventLabel(event)}</span>
+                    <span className={styles.eventText} title={eventLabel(event)}>{eventLabel(event)}</span>
                   </li>
                 ))}
               </ul>

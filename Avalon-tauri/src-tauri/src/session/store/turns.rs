@@ -20,6 +20,8 @@ struct Turn {
     turn_id: String,
     source: MessageSource,
     #[serde(skip_serializing_if = "Option::is_none")]
+    bot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<End>,
@@ -186,6 +188,17 @@ impl Delivery {
 impl Turn {
     fn origin(&self) -> Result<MessageOrigin> {
         let channel = self.source.channel_prefix().is_some();
+        if self.source == MessageSource::Wecom {
+            ensure!(self.bot_id.as_deref().zip(self.sender_id.as_deref()).is_some_and(|(bot, sender)| {
+                crate::channel::contact::wecom_contact_id(bot, sender).is_some()
+            }) && matches!(self.chat_type.as_deref(), Some("single" | "group"))
+                && self.chat_id.as_ref().is_some_and(|id| !id.trim().is_empty()),
+                "企微轮次缺少有效机器人、会话或发送者范围");
+            ensure!(self.chat_type.as_deref() != Some("single") || self.chat_id == self.sender_id,
+                "企微私聊会话与发送者不一致");
+        } else {
+            ensure!(self.bot_id.is_none(), "非企微轮次包含 bot_id");
+        }
         ensure!(!self.turn_id.trim().is_empty(), "轮次 ID 为空");
         ensure!(
             channel
@@ -211,6 +224,7 @@ impl Turn {
         let mut origin = MessageOrigin::new(self.source, trust);
         origin.run_id = Some(self.turn_id.clone());
         origin.task_id = self.task_id.clone();
+        origin.bot_id = self.bot_id.clone();
         origin.sender_id = self.sender_id.clone();
         origin.chat_id = self.chat_id.clone();
         origin.chat_type = self.chat_type.clone();

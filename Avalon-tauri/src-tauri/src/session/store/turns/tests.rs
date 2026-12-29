@@ -10,6 +10,69 @@ fn user() -> Value {
 }
 
 #[test]
+fn wecom_turns_round_trip_and_reject_missing_or_foreign_bot_scope() {
+    let turn = json!({"turn_id":"w1","source":"wecom","bot_id":"bot-a","chat_type":"single",
+        "chat_id":"user","sender_id":"user","is_owner":true,"messages":[user()]});
+    let original = fixture(json!([turn.clone()]));
+    let session = decode_session(original.clone()).unwrap();
+    let Message::User { meta: Some(origin), .. } = &session.messages[0] else { panic!("缺少用户来源"); };
+    assert_eq!(origin.bot_id.as_deref(), Some("bot-a"));
+    let response_origin = origin.clone();
+    assert_eq!(encode_session(&session).unwrap(), original);
+    let raw = encode_raw(&session.messages).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), json!([turn.clone()]));
+    assert_eq!(upgrade_raw(&json!([turn.clone()]), "main_case", 1).unwrap(), json!([turn.clone()]));
+    for field in ["bot_id", "chat_type", "chat_id", "sender_id"] {
+        let mut invalid = turn.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(decode_session(fixture(json!([invalid]))).is_err(), "缺少 {field}");
+    }
+    for (field, value) in [("bot_id", ""), ("chat_type", "p2p"), ("chat_id", "another-user")] {
+        let mut invalid = turn.clone();
+        invalid[field] = json!(value);
+        assert!(decode_session(fixture(json!([invalid]))).is_err());
+    }
+    for source in ["desktop", "task", "feishu", "qq"] {
+        let mut invalid = turn.clone();
+        invalid["source"] = json!(source);
+        assert!(decode_session(fixture(json!([invalid]))).is_err());
+    }
+    let mut messages = session.messages;
+    let mut response_origin = response_origin;
+    response_origin.bot_id = Some("bot-b".into());
+    messages.push(Message::Assistant {
+        time: "t".into(), content: "答复".into(), reasoning_content: None, tool_calls: None,
+        token_usage: Default::default(), model: String::new(), origin: Some(response_origin),
+    });
+    assert!(encode_raw(&messages).is_err(), "轮内机器人范围不能变化");
+}
+
+#[test]
+fn wecom_recall_requires_each_scope_component_and_same_trust() {
+    let current = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"bot",
+        "chat_type":"single","chat_id":"user","sender_id":"user"}));
+    assert!(crate::session::recall_origin_matches(&current, &current));
+    for field in ["bot_id", "chat_type", "chat_id", "sender_id", "trust", "source"] {
+        let mut invalid = serde_json::to_value(&current).unwrap();
+        invalid[field] = json!("other");
+        assert!(!crate::session::recall_origin_matches(&current, &MessageOrigin::from_value(invalid)));
+    }
+    let mut missing = current.clone();
+    missing.bot_id = None;
+    assert!(!crate::session::recall_origin_matches(&missing, &missing));
+    assert!(super::super::recall::identifiable_source(&serde_json::to_value(&current).unwrap()));
+    assert!(!super::super::recall::identifiable_source(&json!({"source":"wecom","sender_id":"user"})));
+    assert!(!super::super::recall::identifiable_source(&json!({"source":"desktop","bot_id":"bot"})));
+    assert!(serde_json::to_value(MessageOrigin::desktop_owner()).unwrap().get("bot_id").is_none());
+    let opaque = json!({"source":"wecom","trust":"owner","bot_id":"bot", "chat_type":"single",
+        "chat_id":"qq:user:opaque","sender_id":"qq:user:opaque"});
+    assert!(super::super::recall::identifiable_source(&opaque));
+    let opaque = MessageOrigin::from_value(opaque);
+    assert_eq!(opaque.platform_sender(), Some("qq:user:opaque"));
+    assert!(crate::session::recall_origin_matches(&opaque, &opaque));
+}
+
+#[test]
 fn four_sources_round_trip_without_foreign_fields() {
     let mut qq = user();
     qq["meta"] = json!({"message_id":"qq1","msg_idx":"REFIDX_1","attachments":[{"path":"image/a.png","observation":"内容"}]});

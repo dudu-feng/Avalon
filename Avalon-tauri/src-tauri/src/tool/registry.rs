@@ -693,17 +693,7 @@ impl ToolRegistry for ToolSet {
                 None => "会话历史未配置".to_string(),
             },
             "read_tool_result" => {
-                if let Some(prefix) = ctx.channel_prefix() {
-                    let sender = ctx.sender_id.as_deref().unwrap_or_default();
-                    let raw = sender.strip_prefix(&format!("{prefix}:")).unwrap_or(sender);
-                    if !self
-                        .contacts
-                        .as_ref()
-                        .is_some_and(|contacts| contacts.is_owner(prefix, raw))
-                    {
-                        return Err("权限不足: 工具回读仅对当前主人开放".into());
-                    }
-                }
+                super::check_current_owner(ctx, self.contacts.as_deref())?;
                 match &self.session {
                     Some(session) => {
                         let session = session.clone();

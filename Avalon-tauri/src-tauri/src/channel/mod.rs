@@ -13,6 +13,7 @@ pub(crate) mod delivery;
 pub mod feishu;
 pub mod handle;
 pub mod qq;
+pub mod wecom;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use crate::channel::contact::ContactStore;
-use crate::config::{FeishuConfig, QqConfig};
+use crate::config::{FeishuConfig, QqConfig, WecomConfig};
 use crate::engine::Engine;
 use crate::heart::{EventLevel, Heart, HeartEventKind};
 use common::lifecycle::ChannelInstance;
@@ -34,6 +35,7 @@ pub use handle::{FeishuHandle, QqHandle};
 pub enum ChannelKind {
     Feishu,
     Qq,
+    Wecom,
 }
 
 impl ChannelKind {
@@ -41,6 +43,7 @@ impl ChannelKind {
         match self {
             Self::Feishu => "feishu",
             Self::Qq => "qq",
+            Self::Wecom => "wecom",
         }
     }
 }
@@ -193,6 +196,10 @@ impl ChannelState {
 pub struct ChannelManager {
     feishu: ChannelState,
     qq: ChannelState,
+    wecom: ChannelState,
+    wecom_runtime: Mutex<Option<Arc<wecom::Runtime>>>,
+    wecom_rates: Arc<wecom::Rates>,
+    wecom_closing: Mutex<Option<Running>>,
     http: reqwest::Client,
     /// 工具层共享的飞书发送句柄。渠道跑起来时填入 api，停止时清空
     handle: Arc<FeishuHandle>,
@@ -217,7 +224,11 @@ impl ChannelManager {
 
         Self {
             feishu: ChannelState::new(ChannelKind::Feishu, heart.clone()),
-            qq: ChannelState::new(ChannelKind::Qq, heart),
+            qq: ChannelState::new(ChannelKind::Qq, heart.clone()),
+            wecom: ChannelState::new(ChannelKind::Wecom, heart),
+            wecom_runtime: Mutex::new(None),
+            wecom_rates: Arc::new(Default::default()),
+            wecom_closing: Mutex::new(None),
             http,
             handle,
             qq_handle,
@@ -229,6 +240,7 @@ impl ChannelManager {
         match kind {
             ChannelKind::Feishu => &self.feishu,
             ChannelKind::Qq => &self.qq,
+            ChannelKind::Wecom => &self.wecom,
         }
     }
 
@@ -338,6 +350,123 @@ impl ChannelManager {
         Ok(())
     }
 
+    /// 同配置在线时幂等，凭据变更时先等旧 socket 关闭，再建立新连接。
+    pub fn start_wecom(&self, config: WecomConfig, engine: Arc<Engine>) -> Result<(), String> {
+        let _transition = self
+            .wecom
+            .transition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.wecom_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|r| r.config == config && r.instance.is_current())
+            && self.wecom.status().is_active()
+        {
+            return Ok(());
+        }
+        if let Some(old) = slot.take() {
+            old.shutdown();
+        }
+        let old = self
+            .wecom
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .or_else(|| {
+                self.wecom_closing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            });
+        if !config.is_ready() {
+            *self.wecom_closing.lock().unwrap_or_else(|e| e.into_inner()) = old;
+            self.wecom.set_status(ChannelStatus::Disabled);
+            return Err("企业微信未启用或 Bot ID / Secret 未填写".into());
+        }
+        let instance = ChannelInstance::new();
+        let runtime = wecom::Runtime::new(
+            config,
+            instance.clone(),
+            self.contacts.clone(),
+            self.wecom_rates.clone(),
+        );
+        let status = self.wecom.status_cell().for_instance(instance.clone());
+        *slot = Some(runtime.clone());
+        drop(slot);
+        self.wecom.set_status(ChannelStatus::Connecting);
+        let task = tauri::async_runtime::spawn(async move {
+            if let Some(old) = old {
+                if tokio::time::timeout(std::time::Duration::from_secs(15), old.task)
+                    .await
+                    .is_err()
+                {
+                    status.set(ChannelStatus::Error {
+                        message: "旧企业微信连接尚未关闭，请停止后重试".into(),
+                    });
+                    runtime.shutdown();
+                    return;
+                }
+            }
+            if runtime.instance.is_current() {
+                wecom::run(runtime, engine, status).await;
+            }
+        });
+        *self.wecom.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            instance,
+            task,
+        });
+        Ok(())
+    }
+
+    pub fn wecom_binding(&self, bot: &str) -> wecom::WecomBinding {
+        if let Some(runtime) = self
+            .wecom_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|r| r.config.bot_id == bot)
+        {
+            return runtime.binding();
+        }
+        let owner = self
+            .contacts
+            .owner("wecom")
+            .filter(|o| o.bot_id.as_deref() == Some(bot));
+        wecom::WecomBinding {
+            bound: owner.is_some(),
+            owner_id: owner.map(|o| o.id),
+            code: None,
+            expires_in: 0,
+        }
+    }
+    pub fn wecom_pair(&self, bot: &str) -> Result<wecom::WecomBinding, String> {
+        let slot = self.wecom_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = slot
+            .as_ref()
+            .filter(|r| r.config.bot_id == bot)
+            .ok_or("请先保存配置并连接企业微信")?;
+        runtime.pair().map_err(|e| e.to_string())
+    }
+    pub fn wecom_unbind(&self) -> Result<(), String> {
+        // 先撤销现有运行，重新绑定相同用户也不能复用旧票据。
+        if let Some(runtime) = self
+            .wecom_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return runtime
+                .unbind()
+                .map_err(|_| "企业微信主人解绑失败，请检查通讯录状态".into());
+        }
+        self.contacts
+            .unbind_wecom_owner()
+            .map_err(|_| "企业微信主人解绑失败，请检查通讯录状态".into())
+    }
+
     /// 停止指定渠道。先置标志让循环自己收尾，再 abort 兜住卡在 await 上的情况
     pub fn stop(&self, kind: ChannelKind) {
         let _transition = self
@@ -360,13 +489,26 @@ impl ChannelManager {
         };
         running.instance.cancel();
         running.stop.store(true, Ordering::Relaxed);
-        running.task.abort();
+        if kind != ChannelKind::Wecom {
+            running.task.abort();
+        } else if let Some(runtime) = self
+            .wecom_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            runtime.shutdown();
+        }
+        if kind == ChannelKind::Wecom {
+            *self.wecom_closing.lock().unwrap_or_else(|e| e.into_inner()) = Some(running);
+        }
 
         // abort 后 guard 何时跑取决于运行时调度，这里显式清空，
         // 避免停止后紧接着的工具调用仍以为渠道在线
         match kind {
             ChannelKind::Feishu => self.handle.clear(),
             ChannelKind::Qq => self.qq_handle.clear(),
+            ChannelKind::Wecom => {}
         }
         state.set_status(ChannelStatus::Stopped);
     }
@@ -375,6 +517,7 @@ impl ChannelManager {
     pub fn stop_all(&self) {
         self.stop(ChannelKind::Feishu);
         self.stop(ChannelKind::Qq);
+        self.stop(ChannelKind::Wecom);
     }
 }
 
@@ -384,7 +527,7 @@ mod review7_c {
 
     #[test]
     fn old_status_views_cannot_overwrite_new_instance() {
-        for kind in [ChannelKind::Feishu, ChannelKind::Qq] {
+        for kind in [ChannelKind::Feishu, ChannelKind::Qq, ChannelKind::Wecom] {
             let status = StatusCell::new(kind, None);
             let old = ChannelInstance::new();
             let old_view = status.for_instance(old.clone());

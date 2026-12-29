@@ -85,6 +85,21 @@ export interface QqOfficialConfig {
   timeout_secs: number;
 }
 
+/** 企业微信智能机器人配置，对应后端 [wecom]。secret 为敏感凭据。 */
+export interface WecomConfig {
+  enabled: boolean;
+  bot_id: string;
+  secret: string;
+}
+
+/** 企业微信当前机器人范围内的主人绑定与一次性配对状态。 */
+export interface WecomBinding {
+  bound: boolean;
+  owner_id: string | null;
+  code: string | null;
+  expires_in: number;
+}
+
 /** OneBot 11 预留配置。代码未实现，设置页只展示、不启用 */
 export interface QqOnebotConfig {
   ws_url: string;
@@ -219,6 +234,7 @@ export interface AppConfig {
   };
   feishu: FeishuConfig;
   qq: QqConfig;
+  wecom: WecomConfig;
   search: SearchConfig;
   tools: ToolsConfig;
   vision: VisionConfig;

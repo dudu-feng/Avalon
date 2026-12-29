@@ -155,6 +155,14 @@ access_token = ""                         # 支持环境变量 AVALON_QQ_ONEBOT_
 self_id = 0
 
 # ============================================================
+#  企业微信智能机器人（私聊需在桌面配对主人）
+# ============================================================
+[wecom]
+enabled = false
+bot_id = ""
+secret = ""                              # 支持环境变量 AVALON_WECOM_SECRET 覆盖
+
+# ============================================================
 #  联网搜索（AnySearch）
 #  开启后模型可主动搜索网页、读取网页正文。注意查询词会发往第三方服务。
 # ============================================================
@@ -377,6 +385,16 @@ pub fn validate(config: &AppConfig) -> Vec<String> {
             if config.qq.official.app_secret.is_empty() {
                 warnings.push("QQ 渠道已启用但 AppSecret 为空".to_string());
             }
+        }
+    }
+
+    // 企业微信仅在启用时检查，关闭状态允许空凭据。
+    if config.wecom.enabled {
+        if config.wecom.bot_id.trim().is_empty() {
+            warnings.push("企业微信渠道已启用但 bot_id 为空".to_string());
+        }
+        if config.wecom.secret.trim().is_empty() {
+            warnings.push("企业微信渠道已启用但 secret 为空".to_string());
         }
     }
 
@@ -638,6 +656,12 @@ pub(crate) fn apply_env_overrides(config: &mut AppConfig) {
     if let Ok(v) = std::env::var("AVALON_FEISHU_APP_SECRET") {
         if !v.is_empty() {
             config.feishu.app_secret = v;
+        }
+    }
+
+    if let Ok(v) = std::env::var("AVALON_WECOM_SECRET") {
+        if !v.is_empty() {
+            config.wecom.secret = v;
         }
     }
 

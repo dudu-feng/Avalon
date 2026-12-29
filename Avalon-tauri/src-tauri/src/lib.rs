@@ -259,6 +259,7 @@ pub fn run() {
     let channel_manager = channels.clone();
     let feishu_cfg = cfg.feishu.clone();
     let qq_cfg = cfg.qq.clone();
+    let wecom_cfg = cfg.wecom.clone();
 
     // 4. 构建 Tauri 应用
     tauri::Builder::default()
@@ -366,6 +367,12 @@ pub fn run() {
             commands::channel::qq_stop,
             commands::channel::qq_status,
             commands::channel::qq_test_connection,
+            commands::channel::wecom_start,
+            commands::channel::wecom_stop,
+            commands::channel::wecom_status,
+            commands::channel::wecom_binding,
+            commands::channel::wecom_pair,
+            commands::channel::wecom_unbind,
             commands::contacts::list_contacts,
             commands::contacts::reload_contacts,
             commands::contacts::update_contact,
@@ -491,6 +498,7 @@ pub fn run() {
                         serde_json::json!({
                             "feishu": channels.status(channel::ChannelKind::Feishu),
                             "qq": channels.status(channel::ChannelKind::Qq),
+                            "wecom": channels.status(channel::ChannelKind::Wecom),
                         })
                     },
                 )));
@@ -553,6 +561,7 @@ pub fn run() {
                         for (kind, ready) in [
                             (channel::ChannelKind::Feishu, cfg.feishu.is_ready()),
                             (channel::ChannelKind::Qq, cfg.qq.is_ready()),
+                            (channel::ChannelKind::Wecom, cfg.wecom.is_ready()),
                         ] {
                             if !ready {
                                 continue;
@@ -644,9 +653,15 @@ pub fn run() {
                 }
             }
             if qq_cfg.is_ready() {
-                match channel_manager.start_qq(qq_cfg, channel_engine) {
+                match channel_manager.start_qq(qq_cfg, channel_engine.clone()) {
                     Ok(()) => log::info!(target: "qq", "渠道已随应用自启"),
                     Err(e) => log::error!(target: "qq", "渠道自启失败: {e}"),
+                }
+            }
+
+            if wecom_cfg.is_ready() {
+                if let Err(e) = channel_manager.start_wecom(wecom_cfg, channel_engine) {
+                    log::error!(target: "wecom", "渠道自启失败: {e}");
                 }
             }
 

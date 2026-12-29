@@ -31,7 +31,7 @@ pub const PROFILE_MAX_CHARS: usize = 4000;
 /// id 最大长度（字符）
 pub const ID_MAX_CHARS: usize = 200;
 /// 支持主人记录的渠道。owner 区按这个顺序稳定输出
-pub const OWNER_CHANNELS: [&str; 2] = ["feishu", "qq"];
+pub const OWNER_CHANNELS: [&str; 3] = ["feishu", "qq", "wecom"];
 
 /// 通讯录普通用户条目：只有这三个字段
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +51,9 @@ pub struct OwnerContact {
     /// 昵称。飞书事件通常不提供，允许为空
     #[serde(default)]
     pub name: String,
+    /// 企微主人只在绑定时的机器人范围内有效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
 }
 
 /// 落盘文件结构。version 预留给后续迁移
@@ -260,6 +263,12 @@ impl ContactStore {
         }
         let mut data = self.lock();
         ensure_ready(&data)?;
+        // 桌面通用删除入口可以解绑企微；写入成功后当前身份检查立即失效。
+        if data.owners.get("wecom").is_some_and(|owner| owner.id == id) {
+            let mut candidate = data.clone();
+            candidate.owners.remove("wecom");
+            return self.commit(&mut data, candidate);
+        }
         if is_owner_id(&data, id) {
             return Err(owner_conflict_error());
         }
@@ -321,6 +330,7 @@ impl ContactStore {
 
     pub fn owner_open_id(&self, channel: &str) -> Option<String> {
         let channel = channel.trim();
+        if channel == "wecom" { return None; }
         self.owner(channel)
             .map(|o| strip_channel_prefix(&o.id, channel).to_string())
     }
@@ -328,16 +338,53 @@ impl ContactStore {
     pub fn is_owner(&self, channel: &str, raw: &str) -> bool {
         let channel = channel.trim();
         let raw = raw.trim();
-        if channel.is_empty() || raw.is_empty() {
+        if channel.is_empty() || raw.is_empty() || channel == "wecom" {
             return false;
         }
         let id = canonical_id(channel, raw);
         self.lock().owners.get(channel).is_some_and(|o| o.id == id)
     }
 
+    /// 必须同时匹配机器人和平台用户；不接受跨机器人同名用户。
+    pub fn is_wecom_owner(&self, bot_id: &str, user_id: &str) -> bool {
+        let Some(id) = wecom_contact_id(bot_id, user_id) else { return false; };
+        let data = self.lock();
+        !data.recovery_required && data.owners.get("wecom").is_some_and(|owner| {
+            owner.bot_id.as_deref() == Some(bot_id) && owner.id == id
+        })
+    }
+
+    /// 仅由本机配对成功后的渠道入口调用；已有绑定必须先在桌面解绑。
+    pub fn bind_wecom_owner(&self, bot_id: &str, user_id: &str) -> Result<()> {
+        let id = wecom_contact_id(bot_id, user_id).ok_or_else(|| anyhow!("企微机器人或用户身份无效"))?;
+        if id.chars().count() > ID_MAX_CHARS {
+            return Err(anyhow!("id 过长（上限 {ID_MAX_CHARS} 字符）"));
+        }
+        let mut data = self.lock();
+        ensure_ready(&data)?;
+        if let Some(owner) = data.owners.get("wecom") {
+            if owner.id == id && owner.bot_id.as_deref() == Some(bot_id) { return Ok(()); }
+            return Err(anyhow!("企微已有主人，请先在桌面解绑"));
+        }
+        let mut candidate = data.clone();
+        candidate.owners.insert("wecom".into(), OwnerContact {
+            id, name: String::new(), bot_id: Some(bot_id.to_owned()),
+        });
+        self.commit(&mut data, candidate)
+    }
+
+    pub fn unbind_wecom_owner(&self) -> Result<()> {
+        let mut data = self.lock();
+        ensure_ready(&data)?;
+        if !data.owners.contains_key("wecom") { return Ok(()); }
+        let mut candidate = data.clone();
+        candidate.owners.remove("wecom");
+        self.commit(&mut data, candidate)
+    }
+
     /// 旧输入先保留为待迁移身份；读取失败后显式恢复空通讯录也不能被其他身份抢先绑定。
     pub fn migrate_legacy_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<bool> {
-        let key = validate_owner_channel(channel)?;
+        let key = validate_generic_owner_channel(channel)?;
         let id = validate_owner_id(raw_id, &key)?;
         {
             let mut data = self.lock();
@@ -349,7 +396,7 @@ impl ContactStore {
 
     /// 首次登记返回 true；已有主人或补齐同一主人的昵称返回 false。
     pub fn record_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<bool> {
-        let channel = validate_owner_channel(channel)?;
+        let channel = validate_generic_owner_channel(channel)?;
         let id = validate_owner_id(raw_id, &channel)?;
         let name = normalize_owner_name(name)?;
         let mut data = self.lock();
@@ -357,7 +404,7 @@ impl ContactStore {
         if let Some(existing) = data.owners.get(&channel) {
             if existing.id == id && existing.name.is_empty() && !name.is_empty() {
                 let mut candidate = data.clone();
-                candidate.owners.insert(channel, OwnerContact { id, name });
+                candidate.owners.insert(channel, OwnerContact { id, name, bot_id: None });
                 self.commit(&mut data, candidate)?;
             }
             return Ok(false);
@@ -367,7 +414,7 @@ impl ContactStore {
         }
         let mut candidate = data.clone();
         candidate.pending_owners.remove(&channel);
-        candidate.owners.insert(channel.clone(), OwnerContact { id: id.clone(), name });
+        candidate.owners.insert(channel.clone(), OwnerContact { id: id.clone(), name, bot_id: None });
         if let Err(e) = self.commit(&mut data, candidate) {
             data.pending_owners.insert(channel, id);
             return Err(e);
@@ -376,10 +423,11 @@ impl ContactStore {
     }
 
     pub fn set_owner(&self, channel: &str, raw_id: &str, name: &str) -> Result<OwnerContact> {
-        let channel = validate_owner_channel(channel)?;
+        let channel = validate_generic_owner_channel(channel)?;
         let owner = OwnerContact {
             id: validate_owner_id(raw_id, &channel)?,
             name: normalize_owner_name(name)?,
+            bot_id: None,
         };
         let mut data = self.lock();
         ensure_ready(&data)?;
@@ -508,7 +556,18 @@ fn validate_snapshot(data: &ContactData) -> Result<()> {
     }
     for (channel, owner) in &data.owners {
         let channel = validate_owner_channel(channel)?;
-        if validate_owner_id(&owner.id, &channel)? != owner.id
+        if channel == "wecom" {
+            let bot = owner.bot_id.as_deref().ok_or_else(|| anyhow!("企微主人缺少机器人范围"))?;
+            let prefix = format!("wecom:{}:{bot}:", bot.len());
+            let user = owner.id.strip_prefix(&prefix).ok_or_else(|| anyhow!("企微主人范围不匹配"))?;
+            if wecom_contact_id(bot, user).as_deref() != Some(owner.id.as_str())
+                || owner.id.chars().count() > ID_MAX_CHARS
+                || normalize_owner_name(&owner.name)? != owner.name {
+                return Err(anyhow!("企微主人身份无效"));
+            }
+            continue;
+        }
+        if owner.bot_id.is_some() || validate_owner_id(&owner.id, &channel)? != owner.id
             || normalize_owner_name(&owner.name)? != owner.name
         {
             return Err(anyhow!("通讯录主人字段无效"));
@@ -579,6 +638,11 @@ fn is_owner_id(data: &ContactData, id: &str) -> bool {
 
 /// 新消息使用平台原始 ID；旧记录只允许剥离一次与来源匹配的渠道前缀。
 pub(crate) fn raw_sender_id<'a>(channel: &str, id: &'a str) -> Option<&'a str> {
+    // 企微平台身份是不透明字符串，冒号不能被解释成其他渠道前缀。
+    if channel == "wecom" {
+        return (!id.is_empty() && id.chars().count() <= 256
+            && !id.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(id);
+    }
     let raw = match (channel, id.split_once(':')) {
         ("feishu" | "qq", None) => id,
         ("feishu" | "qq", Some((prefix, rest))) if prefix == channel => rest,
@@ -600,13 +664,30 @@ fn strip_channel_prefix<'a>(id: &'a str, channel: &str) -> &'a str {
     id.strip_prefix(&format!("{channel}:")).unwrap_or(id)
 }
 
+/// 长度前缀保证机器人与用户组成的身份键不会因分隔符产生碰撞。
+pub(crate) fn wecom_contact_id(bot_id: &str, user_id: &str) -> Option<String> {
+    if bot_id.is_empty() || bot_id.trim() != bot_id || bot_id.chars().any(char::is_control)
+        || raw_sender_id("wecom", user_id) != Some(user_id) {
+        return None;
+    }
+    Some(format!("wecom:{}:{bot_id}:{user_id}", bot_id.len()))
+}
+
+fn validate_generic_owner_channel(channel: &str) -> Result<String> {
+    let channel = validate_owner_channel(channel)?;
+    if channel == "wecom" {
+        return Err(anyhow!("企微主人必须通过桌面配对绑定"));
+    }
+    Ok(channel)
+}
+
 fn validate_owner_channel(channel: &str) -> Result<String> {
     let channel = channel.trim();
     if channel.is_empty() {
         return Err(anyhow!("channel 不能为空"));
     }
     if !OWNER_CHANNELS.contains(&channel) {
-        return Err(anyhow!("未知渠道（{channel}），只支持 feishu / qq"));
+        return Err(anyhow!("未知渠道（{channel}），只支持 feishu / qq / wecom"));
     }
     Ok(channel.to_string())
 }
@@ -699,6 +780,63 @@ mod tests {
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    }
+
+    #[test]
+    fn wecom_pairing_is_scoped_persistent_and_cannot_use_generic_owner_writes() {
+        let (store, path) = temp_store();
+        assert!(store.record_owner("wecom", "user", "").is_err());
+        assert!(store.set_owner("wecom", "user", "").is_err());
+        assert!(store.migrate_legacy_owner("wecom", "user", "").is_err());
+        assert!(store.bind_wecom_owner("", "user").is_err());
+        store.bind_wecom_owner("bot:a", "user").unwrap();
+        assert!(store.is_wecom_owner("bot:a", "user"));
+        assert!(!store.is_wecom_owner("bot:b", "user"));
+        assert!(!store.is_wecom_owner("bot:a", "other"));
+        assert!(!store.is_owner("wecom", "user"));
+        assert!(store.owner_open_id("wecom").is_none());
+        assert!(store.bind_wecom_owner("bot:b", "user").is_err());
+        let owner = store.owner("wecom").unwrap();
+        assert_eq!(owner.bot_id.as_deref(), Some("bot:a"));
+        assert_eq!(owner.id, wecom_contact_id("bot:a", "user").unwrap());
+        assert!(store.record(&owner.id, "主人", "").is_err());
+        let again = ContactStore::new(path.clone());
+        assert!(again.is_wecom_owner("bot:a", "user"));
+        store.delete(&owner.id).unwrap();
+        assert!(!store.is_wecom_owner("bot:a", "user"));
+        assert!(!ContactStore::new(path.clone()).is_wecom_owner("bot:a", "user"));
+        store.bind_wecom_owner("bot:b", "user").unwrap();
+        store.unbind_wecom_owner().unwrap();
+        assert!(!store.is_wecom_owner("bot:b", "user"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn wecom_opaque_user_ids_keep_colons_and_never_alias_another_identity() {
+        let (store, path) = temp_store();
+        store.bind_wecom_owner("bot", "qq:user:opaque").unwrap();
+        assert!(store.is_wecom_owner("bot", "qq:user:opaque"));
+        assert!(!store.is_wecom_owner("bot", "user:opaque"));
+        assert!(!store.is_wecom_owner("bot", "wecom:qq:user:opaque"));
+        assert!(!store.is_owner("qq", "user:opaque"));
+        assert_eq!(raw_sender_id("wecom", "qq:user:opaque"), Some("qq:user:opaque"));
+        assert!(ContactStore::new(path.clone()).is_wecom_owner("bot", "qq:user:opaque"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn wecom_failed_commit_never_publishes_pairing_or_revocation() {
+        let (store, path) = temp_store();
+        *store.failure.lock().unwrap() = Some(TestFailure::Rename);
+        assert!(store.bind_wecom_owner("bot", "user").is_err());
+        assert!(!store.is_wecom_owner("bot", "user"));
+        *store.failure.lock().unwrap() = None;
+        store.bind_wecom_owner("bot", "user").unwrap();
+        *store.failure.lock().unwrap() = Some(TestFailure::Rename);
+        assert!(store.unbind_wecom_owner().is_err());
+        assert!(store.is_wecom_owner("bot", "user"));
+        assert!(ContactStore::new(path.clone()).is_wecom_owner("bot", "user"));
+        cleanup(&path);
     }
 
     #[test]
@@ -875,6 +1013,8 @@ mod tests {
         let legacy: OwnerContact =
             serde_json::from_str(r#"{"id":"feishu:ou_old","name":"主人"}"#).unwrap();
         assert_eq!(legacy.id, "feishu:ou_old");
+        assert!(legacy.bot_id.is_none());
+        assert!(serde_json::to_value(&legacy).unwrap().get("bot_id").is_none());
         let previous: OwnerContact = serde_json::from_str(
             r#"{"id":"feishu:ou_old","name":"主人","attachment_recipient_confirmed":true}"#,
         )

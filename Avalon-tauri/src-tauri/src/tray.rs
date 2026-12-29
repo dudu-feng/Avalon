@@ -38,6 +38,8 @@ struct TrayItems {
     feishu_toggle: MenuItem<Wry>,
     qq_status: MenuItem<Wry>,
     qq_toggle: MenuItem<Wry>,
+    wecom_status: MenuItem<Wry>,
+    wecom_toggle: MenuItem<Wry>,
     /// 上次渲染的状态文案，用于跳过无变化的 tick
     last: Mutex<String>,
 }
@@ -55,6 +57,14 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let feishu_toggle = MenuItem::with_id(app, "toggle_feishu", "启动飞书", true, None::<&str>)?;
     let qq_status = MenuItem::with_id(app, "qq_status", "QQ：查询中…", false, None::<&str>)?;
     let qq_toggle = MenuItem::with_id(app, "toggle_qq", "启动 QQ", true, None::<&str>)?;
+    let wecom_status = MenuItem::with_id(
+        app,
+        "wecom_status",
+        "企业微信：查询中…",
+        false,
+        None::<&str>,
+    )?;
+    let wecom_toggle = MenuItem::with_id(app, "toggle_wecom", "启动企业微信", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
     let menu = Menu::with_items(
@@ -66,6 +76,8 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             &feishu_toggle,
             &qq_status,
             &qq_toggle,
+            &wecom_status,
+            &wecom_toggle,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -100,6 +112,8 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         feishu_toggle,
         qq_status,
         qq_toggle,
+        wecom_status,
+        wecom_toggle,
         last: Mutex::new(String::new()),
     });
 
@@ -152,6 +166,10 @@ fn on_menu(app: &AppHandle, id: &str) {
             toggle_channel(app, ChannelKind::Qq);
             refresh(app);
         }
+        "toggle_wecom" => {
+            toggle_channel(app, ChannelKind::Wecom);
+            refresh(app);
+        }
         "quit" => quit(app),
         _ => {}
     }
@@ -172,6 +190,7 @@ fn toggle_channel(app: &AppHandle, kind: ChannelKind) {
     let result = match kind {
         ChannelKind::Feishu => channels.start_feishu(cfg.feishu, engine.inner().clone()),
         ChannelKind::Qq => channels.start_qq(cfg.qq, engine.inner().clone()),
+        ChannelKind::Wecom => channels.start_wecom(cfg.wecom, engine.inner().clone()),
     };
     match result {
         Ok(()) => log::info!(target: "tray", "{} 渠道已启动", kind.as_str()),
@@ -220,10 +239,12 @@ fn refresh(app: &AppHandle) {
     let channels = app.state::<Arc<ChannelManager>>();
     let feishu = channels.status(ChannelKind::Feishu);
     let qq = channels.status(ChannelKind::Qq);
+    let wecom = channels.status(ChannelKind::Wecom);
 
     let feishu_text = describe(&feishu);
     let qq_text = describe(&qq);
-    let combined = format!("{feishu_text}|{qq_text}");
+    let wecom_text = describe(&wecom);
+    let combined = format!("{feishu_text}|{qq_text}|{wecom_text}");
 
     {
         // 锁只用来比对与记录，set_text 那些系统调用放到锁外面
@@ -236,6 +257,14 @@ fn refresh(app: &AppHandle) {
 
     let _ = items.feishu_status.set_text(format!("飞书：{feishu_text}"));
     let _ = items.qq_status.set_text(format!("QQ：{qq_text}"));
+    let _ = items
+        .wecom_status
+        .set_text(format!("企业微信：{wecom_text}"));
+    let _ = items.wecom_toggle.set_text(if wecom.is_active() {
+        "停止企业微信"
+    } else {
+        "启动企业微信"
+    });
     let _ = items.feishu_toggle.set_text(if feishu.is_active() {
         "停止飞书"
     } else {
@@ -249,7 +278,11 @@ fn refresh(app: &AppHandle) {
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         // 错误原因只进 tooltip：菜单项塞不下，而 tooltip 本来就是给细节用的
-        let mut tip = format!("Avalon — 飞书：{feishu_text}；QQ：{qq_text}");
+        let mut tip =
+            format!("Avalon — 飞书：{feishu_text}；QQ：{qq_text}；企业微信：{wecom_text}");
+        if let ChannelStatus::Error { message } = &wecom {
+            tip.push_str(&format!("\n企业微信错误：{message}"));
+        }
         if let ChannelStatus::Error { message } = &feishu {
             tip.push_str(&format!("\n飞书错误：{message}"));
         }

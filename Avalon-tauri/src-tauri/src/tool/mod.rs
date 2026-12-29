@@ -80,6 +80,7 @@ impl ToolContext {
         let channel_kind = match origin.source {
             MessageSource::Feishu => "feishu",
             MessageSource::Qq => "qq",
+            MessageSource::Wecom => "wecom",
             MessageSource::Task => "scheduler",
             MessageSource::Desktop => "desktop",
         };
@@ -88,7 +89,7 @@ impl ToolContext {
         Self {
             channel: channel_kind.to_string(),
             session_key: "main".to_string(),
-            sender_id: origin.platform_sender().map(|raw| format!("{channel_kind}:{raw}")),
+            sender_id: origin.contact_id(),
             is_owner: origin.trust == TrustLevel::Owner,
             recall_origin: Some(origin.clone()),
             recall_session_id: None,
@@ -115,6 +116,12 @@ impl ToolContext {
             "qq" => self.recall_origin.as_ref().is_some_and(|origin| {
                 origin.source == MessageSource::Qq && origin.chat_type.as_deref() == Some("c2c")
             }),
+            "wecom" => self.recall_origin.as_ref().is_some_and(|origin| {
+                origin.source == MessageSource::Wecom
+                    && origin.chat_type.as_deref() == Some("single")
+                    && origin.bot_id.is_some()
+                    && origin.chat_id == origin.sender_id
+            }),
             _ => false,
         }
     }
@@ -122,7 +129,7 @@ impl ToolContext {
     /// 当前渠道前缀；桌面/后台任务没有
     pub fn channel_prefix(&self) -> Option<&str> {
         match self.channel.as_str() {
-            "feishu" | "qq" => Some(self.channel.as_str()),
+            "feishu" | "qq" | "wecom" => Some(self.channel.as_str()),
             _ => None,
         }
     }
@@ -137,7 +144,17 @@ pub(crate) fn check_current_owner(
         if let Some(channel) = ctx.channel_prefix() {
             let sender = ctx.sender_id.as_deref().unwrap_or_default();
             let raw = sender.strip_prefix(&format!("{channel}:")).unwrap_or(sender);
-            if !contacts.is_some_and(|store| store.is_owner(channel, raw)) {
+            let current_owner = contacts.is_some_and(|store| {
+                if channel == "wecom" {
+                    ctx.recall_origin.as_ref().is_some_and(|origin| {
+                        origin.source == MessageSource::Wecom
+                            && origin.contact_id().as_deref() == ctx.sender_id.as_deref()
+                            && origin.bot_id.as_deref().zip(origin.platform_sender())
+                                .is_some_and(|(bot, user)| store.is_wecom_owner(bot, user))
+                    })
+                } else { store.is_owner(channel, raw) }
+            });
+            if !current_owner {
                 return Err("权限不足: 本轮主人身份已失效，请由当前主人重新发起操作".into());
             }
         }
