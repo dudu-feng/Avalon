@@ -19,7 +19,7 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
-type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+pub(super) type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 type AuthorizationTicket = watch::Receiver<bool>;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +28,8 @@ pub(super) enum SendError {
     NotSent,
     #[error("企业微信已拒绝消息，错误码 {0}")]
     Rejected(i64),
+    #[error("企业微信素材上传失败或回执无效，附件未发送")]
+    Upload,
     #[error("等待企业微信刷新额度")]
     Throttled,
     #[error("企业微信消息送达未确认，请检查聊天记录，勿自动重发")]
@@ -38,7 +40,7 @@ pub(super) enum SendError {
 #[derive(Default)]
 pub(crate) struct Rates(Mutex<HashMap<String, VecDeque<Instant>>>);
 impl Rates {
-    fn reserve(&self, key: &str, final_frame: bool) -> Option<Duration> {
+    pub(super) fn reserve(&self, key: &str, final_frame: bool) -> Option<Duration> {
         let now = Instant::now();
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let q = all.entry(key.into()).or_default();
@@ -74,7 +76,7 @@ impl Rates {
 
 pub(super) struct Request {
     pub(super) frame: Value,
-    pub(super) reply: oneshot::Sender<Result<(), SendError>>,
+    pub(super) reply: oneshot::Sender<Result<Value, SendError>>,
     check: Check,
 }
 #[derive(Clone, Copy)]
@@ -84,7 +86,7 @@ enum Submission {
     Cancelled,
 }
 struct Pending {
-    reply: oneshot::Sender<Result<(), SendError>>,
+    reply: oneshot::Sender<Result<Value, SendError>>,
     submission: Arc<Mutex<Submission>>,
 }
 struct Outgoing {
@@ -133,7 +135,7 @@ async fn writer<S>(
 }
 /// 授权在读到回调时固定，排队期间重新绑定不能让旧消息取得新票据。
 pub(super) struct IncomingMessage {
-    pub frame: Value,
+    pub message: proto::Incoming,
     pub client: Client,
     pub authorization: Option<AuthorizationTicket>,
 }
@@ -154,9 +156,19 @@ impl Client {
         *self.live.borrow()
     }
     pub async fn send(&self, frame: Value, check: Check) -> Result<(), SendError> {
+        self.request(frame, check).await.map(|_| ())
+    }
+    pub(super) async fn request(&self, frame: Value, check: Check) -> Result<Value, SendError> {
         if !self.is_live() || check().is_err() {
             return Err(SendError::NotSent);
         }
+        // 等待方取消时，仍在排队的上传分片或消息不可继续写入连接。
+        let active = Arc::new(());
+        let pending = Arc::downgrade(&active);
+        let check: Check = Arc::new(move || {
+            anyhow::ensure!(pending.upgrade().is_some(), "本次发送已取消");
+            check()
+        });
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Request {
@@ -175,8 +187,8 @@ pub(super) struct Reply {
     pub client: Client,
     runtime: Arc<Runtime>,
     pub req_id: String,
-    user: String,
-    owner_required: bool,
+    route: proto::Route,
+    authorization_required: bool,
     revocation: Option<watch::Receiver<bool>>,
     expires: Instant,
 }
@@ -185,16 +197,16 @@ impl Reply {
         client: Client,
         runtime: Arc<Runtime>,
         req_id: String,
-        user: String,
-        owner_required: bool,
+        route: proto::Route,
+        authorization_required: bool,
     ) -> Self {
-        let revocation = owner_required.then(|| runtime.cancel_receiver());
+        let revocation = authorization_required.then(|| runtime.cancel_receiver());
         Self {
             client,
             runtime,
             req_id,
-            user,
-            owner_required,
+            route,
+            authorization_required,
             revocation,
             expires: Instant::now() + Duration::from_secs(24 * 3600),
         }
@@ -202,6 +214,55 @@ impl Reply {
     pub fn with_revocation(mut self, receiver: watch::Receiver<bool>) -> Self {
         self.revocation = Some(receiver);
         self
+    }
+    pub fn show_thinking(&self) -> bool {
+        self.authorization_required
+            && self.runtime.show_thinking.load(Ordering::Acquire)
+            && self
+                .runtime
+                .contacts
+                .is_wecom_owner(&self.runtime.config.bot_id, &self.route.user_id)
+    }
+    pub(super) async fn send_attachment(
+        &self,
+        file: &crate::file::DesktopAttachment,
+        bytes: &[u8],
+        enabled: Check,
+    ) -> Result<(), SendError> {
+        let reply = self.clone();
+        let check: Check = Arc::new(move || {
+            enabled()?;
+            reply.runtime.instance.ensure_current()?;
+            let ticket = reply
+                .revocation
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("缺少授权"))?;
+            reply.runtime.check_ticket(&reply.route, ticket)?;
+            anyhow::ensure!(
+                Instant::now() < reply.expires
+                    && reply
+                        .runtime
+                        .contacts
+                        .is_wecom_owner(&reply.runtime.config.bot_id, &reply.route.user_id),
+                "企微主人授权已失效"
+            );
+            Ok(())
+        });
+        let body = super::upload::upload(&self.client, file, bytes, check.clone()).await?;
+        if self
+            .runtime
+            .rates
+            .reserve(&self.route.key(&self.runtime.config.bot_id), true)
+            .is_some()
+        {
+            return Err(SendError::Throttled);
+        }
+        self.client
+            .send(
+                proto::command("aibot_respond_msg", &self.req_id, body),
+                check,
+            )
+            .await
     }
     pub async fn send(&self, body: Value, final_frame: bool) -> Result<(), SendError> {
         self.send_before(body, final_frame, self.expires).await
@@ -213,39 +274,47 @@ impl Reply {
         deadline: Instant,
     ) -> Result<(), SendError> {
         let runtime = self.runtime.clone();
-        let user = self.user.clone();
-        let owner = self.owner_required;
+        let route = self.route.clone();
+        let required = self.authorization_required;
         let generation = self.revocation.clone();
         let check: Check = Arc::new(move || {
             if Instant::now() >= deadline {
                 bail!("回复窗口已结束");
             }
             runtime.instance.ensure_current()?;
-            if owner {
-                if generation.as_ref().is_some_and(|g| *g.borrow()) {
-                    bail!("绑定已撤销");
-                }
-                runtime.authorize(&user)?;
+            if required {
+                let Some(ticket) = &generation else {
+                    bail!("企微缺少授权");
+                };
+                runtime.check_ticket(&route, ticket)?;
             }
             Ok(())
         });
+        let mut revoked = self.revocation.clone();
+        let key = self.route.key(&self.runtime.config.bot_id);
         loop {
             if check().is_err() || !self.client.is_live() || Instant::now() >= self.expires {
                 return Err(SendError::NotSent);
             }
-            let key = format!(
-                "{}:{}:{}",
-                self.runtime.config.bot_id.len(),
-                self.runtime.config.bot_id,
-                self.user
-            );
             match self.runtime.rates.reserve(&key, final_frame) {
                 None => break,
                 Some(_) if !final_frame => return Err(SendError::Throttled),
                 Some(delay) => {
                     let mut cancel = self.runtime.instance.cancelled();
                     let mut live = self.client.live.clone();
-                    tokio::select! { _=tokio::time::sleep(delay.min(deadline.min(self.expires).saturating_duration_since(Instant::now())))=>{}, _=cancel.changed()=>return Err(SendError::NotSent), _=live.changed()=>return Err(SendError::NotSent) }
+                    let wait = delay.min(
+                        deadline
+                            .min(self.expires)
+                            .saturating_duration_since(Instant::now()),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {},
+                        _ = cancel.changed() => return Err(SendError::NotSent),
+                        _ = live.changed() => return Err(SendError::NotSent),
+                        _ = async {
+                            if let Some(ticket) = &mut revoked { let _ = ticket.changed().await; }
+                        }, if self.revocation.is_some() => return Err(SendError::NotSent),
+                    }
                 }
             }
         }
@@ -392,11 +461,13 @@ where
         .instance
         .ensure_current()
         .map_err(|_| ConnectionError::Temporary)?;
-    runtime.online.store(true, Ordering::Release);
-    status.set(ChannelStatus::Running);
     let (tx, mut rx) = mpsc::channel::<Request>(32);
     let (alive, live) = watch::channel(true);
-    let client = Client { tx, live };
+    // 仅认证成功的 transport 持有强引用，旧连接退出无需清除新连接的槽位。
+    let client = Arc::new(Client { tx, live });
+    *runtime.client.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
+    runtime.online.store(true, Ordering::Release);
+    status.set(ChannelStatus::Running);
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut frozen = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -435,12 +506,12 @@ where
                             let Some(message)=proto::Incoming::parse(&frame,&runtime.config.bot_id) else {continue;};
                             let pairing=message.text.trim().starts_with("/bind ") && runtime.binding().code.is_some();
                             let authorization=if pairing { None } else {
-                                match runtime.capture_authorization(&message.user_id) {
+                                match runtime.capture_authorization(&message.route) {
                                     Ok(ticket)=>Some(ticket),
                                     Err(_)=>continue,
                                 }
                             };
-                            if incoming.try_send(IncomingMessage{frame,client:client.clone(),authorization}).is_err() {
+                            if incoming.try_send(IncomingMessage{message,client:(*client).clone(),authorization}).is_err() {
                             status.set(ChannelStatus::Error{message:"企业微信接收队列已满，未处理的消息请稍后重发，再手动连接".into()});
                             runtime.shutdown();
                             break Err(ConnectionError::Fatal("企业微信接收队列已满，未处理的消息请稍后重发，再手动连接"));
@@ -448,7 +519,7 @@ where
                         }
                     } else if let (Some(req),Some(code))=(frame["headers"]["req_id"].as_str(),frame["errcode"].as_i64()) {
                         if ping.as_ref().is_some_and(|(id,_)|id==req) {if code!=0 {break Err(ConnectionError::Temporary);}ping=None;}
-                        else if let Some(p)=pending.remove(req) {let _=p.reply.send(if code==0 {Ok(())}else{Err(SendError::Rejected(code))});}
+                        else if let Some(p)=pending.remove(req) {let _=p.reply.send(if code==0 {Ok(frame["body"].clone())}else{Err(SendError::Rejected(code))});}
                     }
                 }
                 Some(Ok(Message::Ping(p)))=>{if control_tx.try_send(Message::Pong(p)).is_err(){break Err(ConnectionError::Temporary);}},

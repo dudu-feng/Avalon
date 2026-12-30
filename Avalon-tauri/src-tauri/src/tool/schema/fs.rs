@@ -9,11 +9,21 @@ pub(crate) fn import_reply_image_def(sb: &Sandbox) -> ToolDef {
     ToolDef {
         name: "import_reply_image",
         description: format!(
-            "主人要求在当前对话发送工作区已有图片时，用 file_path 登记 PNG 或 JPEG（每份最多 10 MiB）。返回本轮 artifact_id，再调用 attach_file 将图片附到当前回复；桌面显示可点击的预览图，飞书发送原生图片。当前允许的工作区：{}",
+            "主人要求在当前对话发送工作区已有图片时，用 file_path 登记 PNG 或 JPEG（每份最多 10 MiB）。返回本轮 artifact_id，再调用 attach_file 将图片附到当前回复；桌面显示可点击的预览图，飞书和企业微信发送原生图片。当前允许的工作区：{}",
             sb.roots_hint()
         ),
         parameters: json!({"type":"object", "additionalProperties":false, "properties": {
             "file_path": {"type":"string", "description":"主人指定的工作区图片路径"}
+        }, "required":["file_path"]}),
+    }
+}
+
+pub(crate) fn import_reply_file_def(sb: &Sandbox) -> ToolDef {
+    ToolDef {
+        name: "import_reply_file",
+        description: format!("主人要求在当前企微对话发送工作区已有文件时，用 file_path 登记文档、图片或媒体，单份最多 10 MiB。再用返回的 artifact_id 调用 attach_file，勿重复主动发送。允许的工作区为{}", sb.roots_hint()),
+        parameters: json!({"type":"object", "additionalProperties":false, "properties": {
+            "file_path": {"type":"string", "description":"主人指定的工作区文件路径"}
         }, "required":["file_path"]}),
     }
 }

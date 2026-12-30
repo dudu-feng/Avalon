@@ -12,9 +12,10 @@ pub(crate) fn contact_tool_defs(is_owner: bool) -> Vec<ToolDef> {
     let mut defs = vec![
         ToolDef {
             name: "record_user",
-            description: "向通讯录记录一个新用户。只在遇到值得长期记住的新用户时调用。\
-                          已存在的用户会拒绝，请改用 update_user。id 建议直接用当前消息来源里的\
-                          sender_id（形如 feishu:ou_xxx / qq:xxx）；裸 id 会按当前渠道补前缀。\
+            description: "向通讯录记录一个新的普通用户，主人请用 get_owner_contact 查询，不重复登记。\
+                          只在遇到值得长期记住的新用户时调用；已存在的用户请改用 update_user。\
+                          id 使用消息来源的规范 id（feishu:ou_xxx / qq:xxx / wecom:{bot字节数}:{bot}:{userid}）；\
+                          裸 id 按当前渠道补全，企微还需当前消息的机器人范围，不要构造 wecom:裸userid。\
                           name 是显示名，profile 是用户画像（身份、关注点、沟通偏好等）。"
                 .to_string(),
             parameters: json!({
@@ -29,8 +30,8 @@ pub(crate) fn contact_tool_defs(is_owner: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "update_user",
-            description: "更新通讯录里已有用户的 name / profile。profile 是整体替换，不是追加；\
-                          要保留旧内容，先 get_user 读出再写完整画像。"
+            description: "更新通讯录里已有普通用户的 name / profile，不用于主人记录。\
+                          profile 是整体替换，不是追加；要保留旧内容，先 get_user 读出再写完整画像。"
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -44,7 +45,7 @@ pub(crate) fn contact_tool_defs(is_owner: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_user",
-            description: "查询通讯录里某个用户的详情（id、name、profile）。\
+            description: "查询通讯录里某个普通用户的详情（id、name、profile）；主人请用 get_owner_contact。\
                           优先用 id；name 只在主人上下文可用，重名时返回候选。\
                           非主人只能查询自己的记录。"
                 .to_string(),
@@ -61,7 +62,8 @@ pub(crate) fn contact_tool_defs(is_owner: bool) -> Vec<ToolDef> {
     if is_owner {
         defs.push(ToolDef {
             name: "list_users",
-            description: "列出通讯录里已记录的用户（id、name、画像摘要），支持按关键词过滤。\
+            description: "列出通讯录里已记录的普通用户（id、name、画像摘要），支持按关键词过滤。\
+                          不包含主人，空列表不代表未绑定主人；查主人请用 get_owner_contact。\
                           只用于主人查看，不会主动拉取群成员。"
                 .to_string(),
             parameters: json!({
@@ -74,8 +76,11 @@ pub(crate) fn contact_tool_defs(is_owner: bool) -> Vec<ToolDef> {
         });
         defs.push(ToolDef {
             name: "get_owner_contact",
-            description: "获取主人的通讯录详情。主人由渠道在首次私聊时自动记入通讯录，\
-                          只有 id 与昵称；主人画像由灵魂模块维护，这里不返回画像。"
+            description: "获取飞书、QQ、企业微信主人的规范 id 与已保存昵称；企业微信同时返回机器人范围。\
+                          主人单独存于通讯录，不出现在 list_users，也不应通过 record_user 重复登记。\
+                          企业微信需先用设置中的配对码完成私聊配对，昵称可在设置 → 通讯录更正；\
+                          昵称缺失时如实说明，不从其他渠道猜填，也不把机器人名称当作主人姓名。\
+                          主人画像由灵魂模块维护，渠道绑定不会自动填写灵魂条目。"
                 .to_string(),
             parameters: json!({ "type": "object", "properties": {} }),
         });

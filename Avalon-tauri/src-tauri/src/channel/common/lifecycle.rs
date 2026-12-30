@@ -71,6 +71,13 @@ pub(crate) struct Authorization {
     execution: Option<ExecutionAuthorization>,
 }
 impl Authorization {
+    /// 独立写任务不会继承调用方的 task-local，入队时固定源实例。
+    pub(crate) fn capture_source() -> Self {
+        Self {
+            instance: SOURCE_INSTANCE.try_with(Clone::clone).ok(),
+            execution: None,
+        }
+    }
     pub(crate) fn with_instance(mut self, instance: ChannelInstance) -> Self {
         self.instance = Some(instance);
         self

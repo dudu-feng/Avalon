@@ -4,7 +4,7 @@
 
 export type FileKind = 'image' | 'document' | 'audio' | 'video' | 'archive' | 'other';
 
-export type FileSource = 'upload' | 'feishu' | 'generated' | 'web' | 'clipboard' | 'edit';
+export type FileSource = 'upload' | 'feishu' | 'wecom' | 'generated' | 'web' | 'clipboard' | 'edit';
 
 /** 后端落盘结果。path / meta_path 均相对 file_root，统一用 / 分隔 */
 export interface StoredFile {

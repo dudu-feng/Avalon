@@ -214,6 +214,14 @@ fn markdown_card_content(text: &str) -> Result<String> {
     serde_json::to_string(&card).context("序列化正文卡片失败")
 }
 
+fn card_entity_content(card_id: &str) -> Result<String> {
+    serde_json::to_string(&json!({
+        "type": "card",
+        "data": { "card_id": card_id },
+    }))
+    .context("序列化卡片消息内容失败")
+}
+
 enum AttachmentTarget<'a> {
     Reply(&'a str),
     To { target: &'a Target, run_id: &'a str },
@@ -698,14 +706,15 @@ impl FeishuApi {
 
     /// 把已创建的卡片实体发到会话，返回 message_id
     pub async fn send_card(&self, chat_id: &str, card_id: &str) -> Result<String> {
-        let content = serde_json::to_string(&json!({
-            "type": "card",
-            "data": { "card_id": card_id },
-        }))
-        .context("序列化卡片消息内容失败")?;
-
+        let content = card_entity_content(card_id)?;
         self.send_message(&Target::Chat(chat_id.to_string()), "interactive", &content)
             .await
+    }
+
+    /// 把已创建的卡片实体作为对指定消息的回复发送，返回 message_id
+    pub async fn reply_card(&self, message_id: &str, card_id: &str) -> Result<String> {
+        let content = card_entity_content(card_id)?;
+        self.reply_message(message_id, "interactive", &content).await
     }
 
     /// 流式更新卡片中某个元素的内容（覆盖语义，传的是累积全文而非增量）。

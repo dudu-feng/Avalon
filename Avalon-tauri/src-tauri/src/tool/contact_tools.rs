@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use crate::channel::contact::{Contact, ContactStore};
+use crate::channel::contact::{Contact, ContactStore, OWNER_CHANNELS};
 
 use super::ToolContext;
 
@@ -208,12 +208,17 @@ pub fn list_users(args: &Value, store: &ContactStore, ctx: &ToolContext) -> Stri
     let users = store.list(query.as_deref(), limit);
     if users.is_empty() {
         return match query {
-            Some(q) => format!("通讯录: 没有匹配「{q}」的用户"),
-            None => "通讯录为空".to_string(),
+            Some(q) => format!(
+                "普通用户通讯录: 没有匹配「{q}」的用户。主人记录不在此列表，请用 get_owner_contact 查询。"
+            ),
+            None => "普通用户通讯录为空。主人记录不在此列表，请用 get_owner_contact 查询。".to_string(),
         };
     }
 
-    let mut lines = vec![format!("通讯录（共 {} 人）：", store.len())];
+    let mut lines = vec![format!(
+        "普通用户通讯录（共 {} 人，不含主人）：",
+        store.len()
+    )];
     for c in &users {
         let profile = if c.profile.trim().is_empty() {
             "暂无画像".to_string()
@@ -225,16 +230,22 @@ pub fn list_users(args: &Value, store: &ContactStore, ctx: &ToolContext) -> Stri
     lines.join("\n")
 }
 
-/// 获取主人的通讯录详情（仅主人）。两个渠道都有记录时都返回。
+/// 获取各渠道主人的通讯录详情（仅主人），企微额外返回已保存的机器人范围。
 ///
-/// 主人条目只有 id 与昵称；画像不在通讯录里，归灵魂模块的 profile 条目。
+/// 画像不在通讯录里，归灵魂模块的 profile 条目。
 pub fn get_owner_contact(store: &ContactStore, ctx: &ToolContext) -> String {
     if !ctx.is_owner {
         return "权限不足: 主人通讯录只对主人开放".to_string();
     }
 
     let mut lines = Vec::new();
-    for (channel, label) in [("feishu", "飞书"), ("qq", "QQ")] {
+    for channel in OWNER_CHANNELS {
+        let label = match channel {
+            "feishu" => "飞书",
+            "qq" => "QQ",
+            "wecom" => "企业微信",
+            _ => channel,
+        };
         match store.owner(channel) {
             Some(owner) => {
                 let name = if owner.name.trim().is_empty() {
@@ -242,15 +253,28 @@ pub fn get_owner_contact(store: &ContactStore, ctx: &ToolContext) -> String {
                 } else {
                     owner.name.clone()
                 };
+                let scope = if channel == "wecom" {
+                    owner
+                        .bot_id
+                        .as_ref()
+                        .map(|bot| format!("\n机器人范围：{bot}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 lines.push(format!(
-                    "主人（{label}）：{}，{name}\n画像：由灵魂模块维护（通讯录不存主人画像）",
+                    "主人（{label}）：{}，{name}{scope}\n画像：由灵魂模块维护（通讯录不存主人画像）",
                     owner.id
                 ));
             }
-            None => lines.push(format!(
-                "主人（{label}）：未记录\n\
-                 提示：主人首次私聊机器人后自动记录；也可在设置 → 通讯录里补填。"
-            )),
+            None => {
+                let hint = if channel == "wecom" {
+                    "在设置 → 渠道 → 企业微信获取配对码，再到机器人私聊完成配对；配对后可在设置 → 通讯录更正昵称。"
+                } else {
+                    "主人首次私聊机器人后自动记录；也可在设置 → 通讯录里补填。"
+                };
+                lines.push(format!("主人（{label}）：未记录\n提示：{hint}"));
+            }
         }
     }
 
@@ -397,6 +421,62 @@ mod tests {
         assert!(out.contains("主人（飞书）：未记录"));
         assert!(out.contains("主人（QQ）：未记录"));
         assert!(out.contains("自动记录"));
+        let wecom = out.split("主人（企业微信）：").nth(1).unwrap();
+        assert!(wecom.contains("未记录"));
+        assert!(wecom.contains("配对码"));
+        assert!(!wecom.contains("自动记录"));
+        assert!(!wecom.contains("补填"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn owner_contact_reads_saved_wecom_name_and_scope_after_reopen() {
+        let (s, path) = store();
+        s.record_owner("feishu", "ou_fixture", "飞书昵称").unwrap();
+        s.record_owner("qq", "fixture", "QQ昵称").unwrap();
+        let bot = "测试🤖:bot";
+        let user = "qq:fixture:user";
+        s.bind_wecom_owner(bot, user).unwrap();
+        s.update_wecom_owner(bot, user, "企微昵称").unwrap();
+        drop(s);
+
+        let reopened = ContactStore::new(path.clone());
+        let out = get_owner_contact(&reopened, &owner_ctx());
+        let id = crate::channel::contact::wecom_contact_id(bot, user).unwrap();
+        assert!(out.contains("主人（飞书）：feishu:ou_fixture，飞书昵称"));
+        assert!(out.contains("主人（QQ）：qq:fixture，QQ昵称"));
+        assert!(out.contains(&format!("主人（企业微信）：{id}，企微昵称")));
+        assert!(out.contains(&format!("机器人范围：{bot}")));
+        assert_eq!(reopened.len(), 0);
+
+        for args in [json!({}), json!({"query":"企微昵称"})] {
+            let ordinary = list_users(&args, &reopened, &owner_ctx());
+            assert!(ordinary.contains("普通用户"));
+            assert!(ordinary.contains("get_owner_contact"));
+            assert!(!ordinary.contains(&id));
+        }
+        let duplicate = record_user(
+            &json!({"id":id, "name":"企微昵称"}),
+            &reopened,
+            &owner_ctx(),
+        );
+        assert!(duplicate.contains("渠道主人"));
+        assert_eq!(reopened.len(), 0);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn owner_contact_does_not_infer_wecom_name_or_expose_it_to_non_owner() {
+        let (s, path) = store();
+        s.record_owner("qq", "fixture", "其他渠道昵称").unwrap();
+        s.bind_wecom_owner("fixture-bot", "fixture-user").unwrap();
+        let out = get_owner_contact(&s, &owner_ctx());
+        let wecom = out.split("主人（企业微信）：").nth(1).unwrap();
+        assert!(wecom.contains("昵称未记录"));
+        assert!(!wecom.contains("其他渠道昵称"));
+        let denied = get_owner_contact(&s, &user_ctx("ou_other"));
+        assert!(denied.starts_with("权限不足"));
+        assert!(!denied.contains("fixture-user"));
         cleanup(&path);
     }
 

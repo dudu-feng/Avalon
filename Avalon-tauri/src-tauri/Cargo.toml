@@ -64,6 +64,13 @@ mime_guess = "2"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
+# 企业微信附件下载解密、上传协议摘要和本地文档预览
+aes = "0.8"
+cbc = "0.1"
+md-5 = { version = "0.10", default-features = false }
+percent-encoding = "2"
+office_oxide = { version = "0.1.17", default-features = false }
+pdf_oxide = { version = "0.3.82", default-features = false }
 # 视觉：解码/缩放/重编码、EXIF 方向校正（重编码后不保留元数据）。
 # 只开实际支持的格式，避免默认特性把 avif/heif/exr 等重依赖也编进来
 image = { version = "0.25", default-features = false, features = [
@@ -81,6 +88,8 @@ ort = "2.0.0-rc.15"
 
 
 [dev-dependencies]
+# 在内存中构造最小 Office 测试文件。
+zip = { version = "9", default-features = false }
 # 企业微信长任务与丢回执测试使用虚拟时间，不等待真实超时。
 tokio = { version = "1", features = ["test-util"] }
 

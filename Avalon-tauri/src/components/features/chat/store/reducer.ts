@@ -20,6 +20,14 @@ export function publicRunError(raw?: string): string {
   const messages = [
     '模型请求失败，本轮登记的附件未发送',
     '模型请求失败，本轮回复未完成',
+    '模型请求失败，服务拒绝授权，请检查模型凭据和访问权限。',
+    '模型请求失败，服务响应超时。',
+    '模型请求失败，服务限流或额度不足。',
+    '模型请求失败，模型服务暂时异常。',
+    '模型请求失败，服务未接受请求。',
+    '模型请求失败，等待模型响应超时。',
+    '模型请求失败，无法连接模型服务。',
+    '模型请求失败，读取响应流时中断。',
     '模型工具调用未正常结束，本轮调用未执行，登记的附件未发送。',
     '模型回复未正常结束，本轮登记的附件未发送。',
     '模型回复未正常结束，以上是部分回复。',
@@ -104,6 +112,11 @@ export function mapHistoryMessages(msgs: HistoryMessage[], sessionId: string, ke
     } else if (m.role === 'assistant') {
       const delivery = m.origin?.desktop_delivery;
       const historyId = `${idPrefix}-${idx++}`;
+      // 纯工具调用已有独立卡片，回放与实时一致。仅有思考的消息仍需展示。
+      if (m.tool_calls?.length && !m.content.trim() && !m.reasoning_content?.trim()
+          && !delivery && m.origin?.run_status !== 'failed' && m.origin?.run_status !== 'stopped') {
+        continue;
+      }
       out.push({
         id: delivery?.message_id ?? historyId,
         role: 'assistant',
@@ -207,7 +220,7 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
     const stream = st.streaming;
     // 只有本轮真的产出了思考 / 正文才落成 assistant 消息；空气泡直接丢弃，
     // 否则时间线里会多出一条没有任何内容的 assistant 气泡
-    const hasContent = !!stream && (!!stream.content || !!stream.thought);
+    const hasContent = !!stream && (!!stream.content.trim() || !!stream.thought.trim());
     const messages = stream && hasContent
       ? [...st.messages, streamToMessage(stream, {})]
       : st.messages;
@@ -217,6 +230,8 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
         {
           id: nextId(store),
           role: 'tool',
+          // 后台用户消息在结束后才回填，首步直接调用工具时不能沿用上一轮来源。
+          origin: source === 'desktop' ? null : { source },
           tool: { id: ev.id, runId, toolName: ev.tool_name, arguments: ev.arguments, status: 'running' },
         },
       ],
@@ -310,27 +325,19 @@ export function applyEvent(store: ChatStore, ev: EngineEvent, source: MessageSou
       return;
     }
 
-    const stream = st.streaming;
-    if (!stream) {
-      // result.message 跨轮累计；工具已封口的正文不能再作为末轮重播。
-      if (st.messages.some((message) => message.role === 'tool' && message.tool.runId === runId) || !ev.result.message) {
-        setState(store, { streaming: null });
-        return;
+    let stream = st.streaming;
+    // 单次请求可能错过开头的增量。工具已封口的多步回复不能重播跨步累计值。
+    if ((!stream?.thought || !stream.content)
+        && !st.messages.some((message) => message.role === 'tool' && message.tool.runId === runId)) {
+      if (ev.result.thought || ev.result.message) {
+        stream = {
+          ...(stream ?? newStream(nextId(store), source)),
+          thought: stream?.thought || ev.result.thought,
+          content: stream?.content || ev.result.message,
+        };
       }
-      const fallback = newStream(nextId(store), source);
-      setState(store, {
-        messages: [
-          ...st.messages,
-          streamToMessage(fallback, { content: ev.result.message, usage: ev.result.usage }),
-        ],
-        streaming: null,
-      });
-      return;
     }
-    // 只提交「当前轮」的流式正文。result.message 是整个 ReAct 循环跨轮累加的正文，
-    // 前面的轮次已由 tool_call / round_start 提交过；再用它会重复渲染旧正文
-    // （最后一轮无正文时，甚至会落成一条与上一条完全相同的回复）。
-    if (!stream.content && !stream.thought) {
+    if (!stream || (!stream.content && !stream.thought)) {
       setState(store, { streaming: null });
       return;
     }

@@ -198,6 +198,7 @@ pub fn run() {
     // 渠道启动时才往里填 api。空句柄下工具会如实回答「渠道未运行」
     let feishu_handle = Arc::new(channel::FeishuHandle::new());
     let qq_handle = Arc::new(channel::QqHandle::new());
+    let wecom_handle = Arc::new(channel::wecom::WecomHandle::default());
     let mut tool_set = tool::ToolSet::new()
         .with_memory(memory_index.clone())
         .with_session(session_store.clone())
@@ -206,6 +207,7 @@ pub fn run() {
         .with_scheduler(task_store.clone())
         .with_feishu(feishu_handle.clone())
         .with_qq(qq_handle.clone())
+        .with_wecom(wecom_handle.clone())
         .with_soul(soul_registry.clone())
         .with_diary(diary_registry.clone())
         .with_skill(skill_registry.clone())
@@ -252,6 +254,7 @@ pub fn run() {
     let channels = Arc::new(channel::ChannelManager::new(
         feishu_handle,
         qq_handle,
+        wecom_handle,
         contact_store.clone(),
         heart.clone(),
     ));

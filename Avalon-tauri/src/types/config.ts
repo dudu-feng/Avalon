@@ -55,6 +55,8 @@ export interface FeishuConfig {
   app_secret: string;
   domain: string;
   group_require_mention: boolean;
+  /** 是否向触发者展示模型返回的思考与工具过程；不区分主人和非主人，默认关闭 */
+  show_thinking: boolean;
   allow_users: string[];
   session_mode: FeishuSessionMode;
   /**
@@ -90,6 +92,9 @@ export interface WecomConfig {
   enabled: boolean;
   bot_id: string;
   secret: string;
+  /** 是否展示模型返回的思考文本与公开工具进度；默认关闭 */
+  show_thinking: boolean;
+  reply_attachments: boolean;
 }
 
 /** 企业微信当前机器人范围内的主人绑定与一次性配对状态。 */

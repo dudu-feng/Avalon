@@ -8,7 +8,9 @@ mod desktop_delivery;
 mod store;
 mod types;
 
-pub(crate) use desktop_delivery::{delivery_locator, read_workspace_attachment, DesktopDeliveryRun};
+pub(crate) use desktop_delivery::{
+    delivery_locator, read_workspace_attachment, validate_channel_file, DesktopDeliveryRun,
+};
 pub use desktop_delivery::{
     DesktopAttachment, DesktopAttachmentKind, DesktopDelivery, DesktopDeliveryEvent,
 };

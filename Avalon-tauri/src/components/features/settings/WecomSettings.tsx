@@ -15,6 +15,10 @@ const ENABLED_OPTIONS = [
   { value: 'true', label: '启用（随应用自动连接）' },
   { value: 'false', label: '停用' },
 ];
+const THINKING_OPTIONS = [
+  { value: 'false', label: '关闭（默认）' },
+  { value: 'true', label: '开启' },
+];
 const POLL_MS = 3000;
 
 function describe(status: ChannelStatus | null): { label: string; variant: BadgeVariant } {
@@ -121,7 +125,7 @@ export function WecomSettings({ config, onChange, dirty }: WecomSettingsProps) {
 
   return (
     <>
-      <Card eyebrow="企业微信" title="连接状态" description="智能机器人 WebSocket 长连接，无需公网回调地址。当前仅支持已绑定主人的私聊文字与文字引用。">
+      <Card eyebrow="企业微信" title="连接状态" description="智能机器人 WebSocket 长连接，无需公网回调地址。私聊支持文字、引用、语音转写、图片和文件，群聊中可 @ 机器人提问。">
         <div className={styles.statusRow}>
           <Badge variant={variant}>{label}</Badge>
           <div className={styles.statusActions}>
@@ -136,7 +140,8 @@ export function WecomSettings({ config, onChange, dirty }: WecomSettingsProps) {
         {notice && <p className={styles.notice} role="status">{notice}</p>}
         {dirty && <p className={styles.hint}>有未保存的改动。连接与配对使用已保存的配置，请先点右上角「保存配置」。仍可停止当前连接或解绑主人。</p>}
         {!dirty && !canConnect && <p className={styles.hint}>请启用企业微信并填写 Bot ID 与 Secret，保存配置后连接。</p>}
-        {!dirty && active && <p className={styles.hint}>企业微信配置变更并保存后，若渠道在线会自动更新连接；配置未变更时「检查连接」不会主动重连。</p>}
+        {!dirty && active && <p className={styles.hint}>启用状态或凭据变更并保存后，若渠道在线会自动更新连接；修改思考展示或附件回复选项会直接生效，不中断连接。配置未变更时「检查连接」不会主动重连。</p>}
+        <p className={styles.hint}>私聊与群聊均可使用，群聊需 @ 机器人。群聊和成员私聊与桌面共享主会话，主人在群聊中保留主人身份，思考过程展示跟随设置。</p>
       </Card>
 
       <Card eyebrow="凭证" title="企业微信智能机器人" description="在企业微信智能机器人管理中取得 Bot ID 和 Secret。">
@@ -144,7 +149,11 @@ export function WecomSettings({ config, onChange, dirty }: WecomSettingsProps) {
           <Dropdown label="启用状态 enabled" options={ENABLED_OPTIONS} value={String(config.enabled)} onChange={value => onChange({ ...config, enabled: value === 'true' })} />
           <Input label="Bot ID bot_id" value={config.bot_id} onChange={event => onChange({ ...config, bot_id: event.currentTarget.value })} />
           <Input label="Secret secret" type="password" autoComplete="new-password" value={config.secret} onChange={event => onChange({ ...config, secret: event.currentTarget.value })} />
+          <Dropdown label="展示思考过程 show_thinking" options={THINKING_OPTIONS} value={String(config.show_thinking ?? false)} onChange={value => onChange({ ...config, show_thinking: value === 'true' })} />
+          <Dropdown label="回复附带图片和文件 reply_attachments" options={THINKING_OPTIONS} value={String(config.reply_attachments ?? false)} onChange={value => onChange({ ...config, reply_attachments: value === 'true' })} />
         </div>
+        <p className={styles.hint}>开启后，主人可在私聊或群聊中要求机器人随回复发送图片和文件。群内所有成员都能看到附件。每次最多 4 份，每份不超过 10 MiB。此开关不影响接收文件或主动发送。</p>
+        <p className={styles.hint}>展示思考过程默认关闭。开启后，已绑定主人在私聊和群聊中均按轮次展示模型返回的思考和工具调用状态。最多保留最近 8 轮，每轮最多 8 次调用，内容过长时省略较早的片段。工具记录不含参数和返回原文。关闭时仅显示通用等待提示和回复正文。</p>
         <p className={styles.hint}>密码框仅遮挡显示，本地配置文件与配置备份可能包含明文密钥，请妥善保管。</p>
       </Card>
 
@@ -170,9 +179,10 @@ export function WecomSettings({ config, onChange, dirty }: WecomSettingsProps) {
         ) : binding?.hadCode && !binding.value.bound ? (
           <p className={styles.hint} role="status">配对码已过期或已失效，请连接后重新生成配对码。</p>
         ) : !binding?.value.bound && <p className={styles.hint}>连接后点击「绑定主人」，生成 5 分钟有效的一次性配对码。</p>}
-        <p className={styles.hint}>解绑或更换主人请在此操作。企微主人不支持在通讯录中手工补填或更正。</p>
+        <p className={styles.hint}>已配对主人的昵称、账号可在下方通讯录中更正；解绑使用本面板的「解绑主人」。首次绑定请在此生成配对码，不能手工补填；旧机器人的主人记录需先解绑，再重新配对。</p>
+        <p className={styles.hint}>主人可以用工具指定成员或群聊主动发送文字、图片和文件，省略目标时发给已绑定的主人。目标会话需先给机器人发过消息。</p>
       </Card>
-      <ConfirmDialog open={confirmUnbind} title="解绑企业微信主人" description="解绑后将撤销当前主人的企微执行与回复权限。重新使用时需在桌面生成配对码并完成私聊配对。" confirmText="解绑主人" danger onCancel={() => setConfirmUnbind(false)} onConfirm={() => { setConfirmUnbind(false); void run('unbind'); }} />
+      <ConfirmDialog open={confirmUnbind} title="解绑企业微信主人" description="解绑后将停止当前企微对话，之后的消息按非主人处理。重新使用时需在桌面生成配对码并完成私聊配对。" confirmText="解绑主人" danger onCancel={() => setConfirmUnbind(false)} onConfirm={() => { setConfirmUnbind(false); void run('unbind'); }} />
     </>
   );
 }

@@ -113,6 +113,7 @@ pub enum ReplyTarget {
     },
     Wecom {
         bot_id: String,
+        chat_type: String,
         chat_id: String,
         message_id: String,
     },
@@ -151,22 +152,23 @@ impl RunContext {
         origin
     }
 
-    /// 企微 P0 不允许解绑后降为外部身份继续执行，也不能切换机器人或回复目标。
+    /// 排队前后按当前绑定和名单复核，回复必须指向原机器人、会话和回调消息。
     fn check_wecom_authorized(&self, config: &ConfigStore, contacts: &ContactStore) -> Result<()> {
-        if self.origin.source != MessageSource::Wecom { return Ok(()); }
+        if self.origin.source != MessageSource::Wecom {
+            return Ok(());
+        }
         let cfg = config.get();
         let origin = self.resolved_origin(contacts);
-        anyhow::ensure!(cfg.wecom.is_ready()
-            && origin.bot_id.as_deref() == Some(cfg.wecom.bot_id.as_str())
-            && origin.trust == TrustLevel::Owner
-            && origin.chat_type.as_deref() == Some("single")
-            && origin.chat_id == origin.sender_id
-            && origin.chat_id.as_ref().is_some_and(|id| !id.is_empty())
-            && origin.message_id.as_ref().is_some_and(|id| !id.trim().is_empty())
-            && matches!(&self.reply, ReplyTarget::Wecom { bot_id, chat_id, message_id }
-                if Some(bot_id) == origin.bot_id.as_ref() && Some(chat_id) == origin.chat_id.as_ref()
-                    && Some(message_id) == origin.message_id.as_ref()),
-            "企微本轮授权已失效，请由当前机器人已绑定的主人重新发起");
+        anyhow::ensure!(
+            matches!(&self.reply, ReplyTarget::Wecom { bot_id, chat_type, chat_id, message_id }
+            if bot_id == &cfg.wecom.bot_id && Some(bot_id) == origin.bot_id.as_ref()
+                && (self.origin.trust != TrustLevel::Owner || origin.trust == TrustLevel::Owner)
+                && Some(chat_type) == origin.chat_type.as_ref() && Some(chat_id) == origin.chat_id.as_ref()
+                && !message_id.trim().is_empty() && Some(message_id) == origin.message_id.as_ref()
+                && origin.sender_id.as_deref().is_some_and(|user| crate::channel::wecom::allowed(
+                    &cfg.wecom, chat_type, chat_id, user))),
+            "企微本轮授权已失效，请检查当前机器人和会话路由"
+        );
         Ok(())
     }
 
@@ -750,7 +752,10 @@ impl Engine {
                 };
                 if origin.trust != TrustLevel::Owner
                     || !(origin.source == MessageSource::Desktop
-                        || (matches!(origin.source, MessageSource::Feishu | MessageSource::Qq)
+                        || (matches!(
+                            origin.source,
+                            MessageSource::Feishu | MessageSource::Qq | MessageSource::Wecom
+                        )
                             && origin
                                 .extra
                                 .get("channel_delivery_at")
@@ -799,6 +804,11 @@ impl Engine {
         Ok((attachment, path, origin))
     }
 
+    pub(crate) fn wecom_attachment_enabled(&self, bot: &str) -> bool {
+        let cfg = self.config.get();
+        cfg.wecom.is_ready() && cfg.wecom.bot_id == bot && cfg.wecom.reply_attachments
+    }
+
     pub(crate) fn authorize_channel_attachment(
         &self,
         target: &crate::channel::delivery::Target,
@@ -811,11 +821,7 @@ impl Engine {
         {
             anyhow::bail!("附件目标不匹配、渠道不可用或已超过投递期限");
         }
-        crate::channel::delivery::verify_owner(
-            &origin,
-            self.contacts
-                .owner_open_id(origin.source.channel_prefix().unwrap_or_default()),
-        )?;
+        crate::channel::delivery::verify_current_owner(&origin, &self.contacts)?;
         Ok((file, path))
     }
 

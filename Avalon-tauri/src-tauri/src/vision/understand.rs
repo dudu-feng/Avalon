@@ -134,7 +134,7 @@ impl VisionService {
     ) -> Result<Observation> {
         let prepared = self.prepare(relative).await?;
         let sidecar = self.files.read_sidecar(relative)?;
-        self.observe_prepared(Some(relative), &prepared, sidecar.as_ref(), question)
+        self.observe_prepared(Some(relative), &prepared, sidecar.as_ref(), question, true)
             .await
     }
 
@@ -162,7 +162,7 @@ impl VisionService {
                 .await
                 .map_err(|e| anyhow::anyhow!("预处理任务失败: {e}"))??
         };
-        self.observe_prepared(None, &prepared, None, question).await
+        self.observe_prepared(None, &prepared, None, question, true).await
     }
 
     /// 用已预处理的结果生成观察；命中缓存时不再调用模型
@@ -172,6 +172,7 @@ impl VisionService {
         prepared: &PreparedImage,
         sidecar: Option<&Sidecar>,
         question: Option<&str>,
+        shared_cache: bool,
     ) -> Result<Observation> {
         // 预处理可能排队；撤销后连缓存观察也不能再向旧轮次返回。
         self.authorize_execution()?;
@@ -183,7 +184,7 @@ impl VisionService {
         let cache_name = observation_cache_name(prepared, &model, &cfg, question);
         let cache_path = self.files.cache_dir(CacheKind::Vlm).join(&cache_name);
 
-        if let Some(mut cached) = cache::read_json::<Observation>(&cache_path) {
+        if let Some(mut cached) = shared_cache.then(|| cache::read_json::<Observation>(&cache_path)).flatten() {
             if cached.schema == OBSERVATION_SCHEMA
                 && cached.prompt_version == OBSERVE_PROMPT_VERSION
             {
@@ -197,7 +198,7 @@ impl VisionService {
         }
 
         // 近重复复用：带问题的观察必须重新问模型，不能拿通用观察顶替
-        if !has_question {
+        if shared_cache && !has_question {
             if let Some((observation, cache_file)) = self.similar_observation(prepared, &model) {
                 if let (Some(relative), Some(_)) = (relative, sidecar) {
                     let cache_rel = self.files.cache_relative(CacheKind::Vlm, &cache_file);
@@ -240,6 +241,11 @@ impl VisionService {
             cached: false,
         };
 
+        if let Err(e) = self.usage.record_usage(&model.modelname, &usage) {
+            log::warn!(target: "usage", "记录视觉 token 用量失败: {e}");
+        }
+
+        if !shared_cache { return Ok(observation); }
         if let Err(e) = cache::write_json(&cache_path, &observation) {
             log::warn!(target: "vision", "写观察缓存失败: {e:#}");
         }
@@ -256,10 +262,6 @@ impl VisionService {
                 Some(self.files.cache_relative(CacheKind::Vlm, &cache_name))
             };
             self.update_image_sidecar(relative, prepared, cache_rel);
-        }
-
-        if let Err(e) = self.usage.record_usage(&model.modelname, &usage) {
-            log::warn!(target: "usage", "记录视觉 token 用量失败: {e}");
         }
 
         Ok(observation)
@@ -405,6 +407,7 @@ impl VisionService {
         text: &str,
         paths: &[String],
         inline: bool,
+        shared_cache: bool,
     ) -> Result<(Value, Vec<Attachment>)> {
         let cfg = self.vision_config();
         let mut attachments = Vec::new();
@@ -436,10 +439,12 @@ impl VisionService {
                     None
                 }
             };
-            let observation = if inline {
+            let observation = if inline && !shared_cache {
+                None
+            } else if inline {
                 if cfg.observe_mode == ObserveMode::Always {
                     match self
-                        .observe_prepared(Some(path), &prepared, sidecar.as_ref(), None)
+                        .observe_prepared(Some(path), &prepared, sidecar.as_ref(), None, shared_cache)
                         .await
                     {
                         Ok(o) => Some(o),
@@ -454,7 +459,7 @@ impl VisionService {
                 }
             } else {
                 match self
-                    .observe_prepared(Some(path), &prepared, sidecar.as_ref(), None)
+                    .observe_prepared(Some(path), &prepared, sidecar.as_ref(), None, shared_cache)
                     .await
                 {
                     Ok(o) => Some(o),

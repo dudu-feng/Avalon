@@ -23,6 +23,7 @@ pub mod skill_tools;
 pub mod soul_tools;
 pub mod vision_tools;
 pub mod web_tools;
+mod wecom_tools;
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -41,7 +42,7 @@ use crate::session::{MessageOrigin, MessageSource, TrustLevel};
 /// 通讯录工具靠它判断非主人只能操作自己；渠道发送类工具靠它判断是否暴露。
 #[derive(Clone)]
 pub struct ToolContext {
-    /// 当前渠道：feishu / qq / desktop / scheduler
+    /// 当前渠道：feishu / qq / wecom / desktop / scheduler
     pub channel: String,
     /// engine 的会话键（current/{key}.json），用于默认读取「当前会话」原文
     pub session_key: String,
@@ -102,8 +103,8 @@ impl ToolContext {
         self.is_owner && self.channel == "desktop"
     }
 
-    /// 私人记忆只允许主人桌面、后台任务或已确认的渠道私聊使用。
-    /// 外部来源缺失会话类型时拒绝，避免主人在群内触发私人资料回读。
+    /// 私人记忆只允许主人及已确认的渠道来源使用，不区分私聊或群聊。
+    /// 非主人、缺失来源或未知会话类型仍拒绝，避免伪造上下文回读私人资料。
     pub(crate) fn private_memory_allowed(&self) -> bool {
         if !self.is_owner {
             return false;
@@ -111,16 +112,38 @@ impl ToolContext {
         match self.channel.as_str() {
             "desktop" | "scheduler" => true,
             "feishu" => self.recall_origin.as_ref().is_some_and(|origin| {
-                origin.source == MessageSource::Feishu && origin.chat_type.as_deref() == Some("p2p")
+                origin.source == MessageSource::Feishu
+                    && match origin.chat_type.as_deref() {
+                        Some("p2p") => true,
+                        Some("group") => origin
+                            .chat_id
+                            .as_deref()
+                            .is_some_and(|chat| !chat.trim().is_empty()),
+                        _ => false,
+                    }
             }),
             "qq" => self.recall_origin.as_ref().is_some_and(|origin| {
-                origin.source == MessageSource::Qq && origin.chat_type.as_deref() == Some("c2c")
+                origin.source == MessageSource::Qq
+                    && match origin.chat_type.as_deref() {
+                        Some("c2c") => true,
+                        Some("group") => origin
+                            .chat_id
+                            .as_deref()
+                            .is_some_and(|chat| !chat.trim().is_empty()),
+                        _ => false,
+                    }
             }),
             "wecom" => self.recall_origin.as_ref().is_some_and(|origin| {
                 origin.source == MessageSource::Wecom
-                    && origin.chat_type.as_deref() == Some("single")
                     && origin.bot_id.is_some()
-                    && origin.chat_id == origin.sender_id
+                    && match origin.chat_type.as_deref() {
+                        Some("single") => origin.chat_id == origin.sender_id,
+                        Some("group") => origin
+                            .chat_id
+                            .as_deref()
+                            .is_some_and(|chat| !chat.trim().is_empty()),
+                        _ => false,
+                    }
             }),
             _ => false,
         }

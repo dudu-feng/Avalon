@@ -14,6 +14,8 @@ export interface OwnerContact {
   id: string;
   /** 昵称；飞书事件可能拿不到，允许为空 */
   name: string;
+  /** 企业微信主人所属的机器人范围；其他渠道不使用 */
+  bot_id?: string;
 }
 
 /** 读取异常时暂停绑定和写入，等待用户修复主文件并显式重读 */
@@ -23,7 +25,7 @@ export interface ContactStatus {
   pending_owner_channels?: string[];
 }
 
-/** 通讯录列表结果：owners 按渠道名（feishu / qq）索引 */
+/** 通讯录列表结果：owners 按渠道名（feishu / qq / wecom）索引 */
 export interface ContactList {
   total: number;
   users: Contact[];

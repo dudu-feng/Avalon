@@ -101,7 +101,7 @@ export type ReplyTarget =
   | { channel: 'desktop' }
   | { channel: 'feishu'; chat_id: string; message_id?: string | null }
   | { channel: 'qq'; chat_id: string; msg_idx?: string | null }
-  | { channel: 'wecom'; bot_id: string; chat_id: string; message_id: string }
+  | { channel: 'wecom'; bot_id: string; chat_type: 'single' | 'group'; chat_id: string; message_id: string }
   | { channel: 'none' };
 
 /** 一次 ReAct 执行的上下文（对齐后端 RunContext） */

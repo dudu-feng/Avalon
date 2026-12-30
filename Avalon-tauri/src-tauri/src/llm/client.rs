@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
@@ -52,6 +52,11 @@ pub(crate) enum FinishReason {
     #[default]
     Incomplete,
 }
+
+/// 仅保存状态码，不读取供应商错误正文。
+#[derive(Debug, thiserror::Error)]
+#[error("LLM 请求失败（HTTP {0}）")]
+pub(crate) struct ModelHttpStatus(pub u16);
 
 pub struct LlmClient {
     http: reqwest::Client,
@@ -122,7 +127,7 @@ impl LlmClient {
         let mut sse_buf = String::new();
         let mut stream = resp.bytes_stream();
 
-        while let Some(chunk) = stream.next().await {
+        'read: while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| error.without_url()).context("读取流失败")?;
             byte_buf.extend_from_slice(&chunk);
 
@@ -132,6 +137,14 @@ impl LlmClient {
                 byte_buf.drain(..end);
 
                 while let Some((event, rest)) = take_sse_event(&sse_buf) {
+                    // [DONE] 后不再等代理关闭 HTTP 流，仍由 finish_reason 判断回复是否完整。
+                    if event.lines().find_map(|line| line.trim().strip_prefix("data:"))
+                        .is_some_and(|data| data.trim() == "[DONE]")
+                    {
+                        sse_buf.clear();
+                        byte_buf.clear();
+                        break 'read;
+                    }
                     sse_buf = rest;
                     if let Some(delta) = sse_delta(&event, &mut finish_reason) {
                         apply_delta(
@@ -263,7 +276,7 @@ impl LlmClient {
 
         if !resp.status().is_success() {
             // 任意服务正文不能进入公开错误链或另一家模型的输入。
-            return Err(anyhow!("LLM 请求失败（HTTP {}）", resp.status().as_u16()));
+            return Err(ModelHttpStatus(resp.status().as_u16()).into());
         }
         Ok(resp)
     }
@@ -317,26 +330,18 @@ impl LlmClient {
 /// 用于在解码 UTF-8 之前切开：残缺事件可能以半个多字节字符结尾。
 fn last_sse_event_end(buf: &[u8]) -> Option<usize> {
     let lf = buf.windows(2).rposition(|w| w == b"\n\n").map(|i| i + 2);
-    let crlf = buf
-        .windows(4)
-        .rposition(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4);
+    let crlf = buf.windows(3).rposition(|w| w == b"\n\r\n").map(|i| i + 3);
     lf.max(crlf)
 }
 
 /// 从缓冲区提取一个完整 SSE 事件（以空行分隔），返回 (事件, 剩余)。
 pub(crate) fn take_sse_event(buf: &str) -> Option<(String, String)> {
-    if let Some(idx) = buf.find("\n\n") {
-        let event = buf[..idx].to_string();
-        let rest = buf[idx + 2..].to_string();
-        return Some((event, rest));
-    }
-    if let Some(idx) = buf.find("\r\n\r\n") {
-        let event = buf[..idx].to_string();
-        let rest = buf[idx + 4..].to_string();
-        return Some((event, rest));
-    }
-    None
+    // 同一块可能混用 CRLF 和 LF。按最早空行切开，避免把思考与后续工具帧合并。
+    let (idx, len) = [buf.find("\n\n").map(|i| (i, 2)), buf.find("\n\r\n").map(|i| (i, 3))]
+        .into_iter()
+        .flatten()
+        .min()?;
+    Some((buf[..idx].trim_end_matches('\r').to_string(), buf[idx + len..].to_string()))
 }
 
 /// 从 SSE 事件中提取 delta 对象（choices[0].delta，无则返回 None）。
@@ -381,14 +386,14 @@ pub(crate) fn apply_delta(
         }
     }
 
-    // 思考增量（DeepSeek reasoning_content，换其他模型可能缺省）
-    if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
-        if !r.is_empty() {
-            thought.push_str(r);
-            on_event(StreamEvent::ThoughtDelta {
-                delta: r.to_string(),
-            });
-        }
+    // 兼容两种文本字段，同帧同时提供时只取一份，不把结构化元数据当作文本。
+    if let Some(r) = ["reasoning_content", "reasoning"].into_iter().find_map(|key| {
+        delta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    }) {
+        thought.push_str(r);
+        on_event(StreamEvent::ThoughtDelta {
+            delta: r.to_string(),
+        });
     }
 
     // 工具调用增量（tool_calls 数组，按 index 累加；首片带 id/name，arguments 跨 chunk 拼接）

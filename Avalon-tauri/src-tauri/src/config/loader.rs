@@ -109,6 +109,7 @@ app_id = ""                               # cli_ 开头
 app_secret = ""                           # 敏感（支持环境变量 AVALON_FEISHU_APP_SECRET 覆盖）
 domain = "https://open.feishu.cn"         # Lark 国际版填 https://open.larksuite.com
 group_require_mention = true              # 群聊需 @ 机器人才响应
+show_thinking = false                     # 私聊与群聊均按开关展示思考与工具过程，不区分主人和非主人
 allow_users = []                          # open_id 白名单，留空 = 不限制
 # 主人 open_id 已迁入通讯录（设置 → 通讯录），由首次私聊自动记录
 # 渠道排队分组：isolated 按聊天排队，unified 按渠道排队。所有来源共享 main 会话。
@@ -155,12 +156,14 @@ access_token = ""                         # 支持环境变量 AVALON_QQ_ONEBOT_
 self_id = 0
 
 # ============================================================
-#  企业微信智能机器人（私聊需在桌面配对主人）
+#  企业微信智能机器人（主人需在桌面配对；群聊需 @ 机器人）
 # ============================================================
 [wecom]
 enabled = false
 bot_id = ""
 secret = ""                              # 支持环境变量 AVALON_WECOM_SECRET 覆盖
+show_thinking = false                     # 主人私聊与群聊跟随开关展示思考与工具进度
+reply_attachments = false                 # 允许主人在私聊和群聊中接收原生附件回复
 
 # ============================================================
 #  联网搜索（AnySearch）

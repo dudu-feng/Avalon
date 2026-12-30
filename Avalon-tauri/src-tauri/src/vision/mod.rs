@@ -10,6 +10,7 @@ mod cache;
 mod ocr;
 mod ocr_onnx;
 mod prepare;
+pub(crate) use prepare::decode_checked;
 pub(crate) mod plan;
 #[cfg(test)]
 mod review6_b;

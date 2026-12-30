@@ -1,4 +1,4 @@
-//! 主人私聊附件：目标校验与持久化的单次投递状态。
+//! 主人渠道附件：目标校验与持久化的单次投递状态。
 
 use std::{
     fs,
@@ -20,8 +20,20 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
-    Feishu { chat_id: String, message_id: String },
-    Qq { chat_id: String, message_id: String },
+    Feishu {
+        chat_id: String,
+        message_id: String,
+    },
+    Qq {
+        chat_id: String,
+        message_id: String,
+    },
+    Wecom {
+        bot_id: String,
+        chat_type: String,
+        chat_id: String,
+        message_id: String,
+    },
 }
 
 impl Target {
@@ -42,12 +54,35 @@ impl Target {
                 chat_id: chat_id.clone(),
                 message_id: message_id.clone(),
             }),
+            ReplyTarget::Wecom {
+                bot_id,
+                chat_type,
+                chat_id,
+                message_id,
+            } => Some(Self::Wecom {
+                bot_id: bot_id.clone(),
+                chat_type: chat_type.clone(),
+                chat_id: chat_id.clone(),
+                message_id: message_id.clone(),
+            }),
             _ => None,
         }
     }
 
     pub(crate) fn allowed(&self, cfg: &AppConfig, origin: &MessageOrigin) -> bool {
         let enabled = match self {
+            Self::Wecom {
+                bot_id,
+                chat_type,
+                chat_id,
+                ..
+            } => {
+                cfg.wecom.reply_attachments
+                    && &cfg.wecom.bot_id == bot_id
+                    && origin.platform_sender().is_some_and(|user| {
+                        super::wecom::allowed(&cfg.wecom, chat_type, chat_id, user)
+                    })
+            }
             Self::Feishu { .. } => cfg.feishu.enabled && cfg.feishu.reply_attachments,
             Self::Qq { .. } => {
                 cfg.qq.enabled
@@ -60,6 +95,29 @@ impl Target {
 
     pub(crate) fn matches_origin(&self, origin: &MessageOrigin) -> bool {
         let (source, chat_type, chat_id, message_id) = match self {
+            Self::Wecom {
+                bot_id,
+                chat_type,
+                chat_id,
+                message_id,
+            } => {
+                return origin.trust == TrustLevel::Owner
+                    && origin.source == MessageSource::Wecom
+                    && origin.bot_id.as_ref() == Some(bot_id)
+                    && !bot_id.trim().is_empty()
+                    && origin.chat_type.as_ref() == Some(chat_type)
+                    && origin.chat_id.as_ref() == Some(chat_id)
+                    && !chat_id.trim().is_empty()
+                    && origin.message_id.as_ref() == Some(message_id)
+                    && !message_id.trim().is_empty()
+                    && origin
+                        .platform_sender()
+                        .is_some_and(|user| match chat_type.as_str() {
+                            "single" => user == chat_id,
+                            "group" => true,
+                            _ => false,
+                        });
+            }
             Self::Feishu {
                 chat_id,
                 message_id,
@@ -83,6 +141,7 @@ impl Target {
             && origin.message_id.as_deref() == Some(message_id)
             && safe_id(chat_id)
             && match self {
+                Self::Wecom { .. } => false,
                 Self::Feishu { .. } => {
                     message_id
                         .strip_prefix("om_")
@@ -99,6 +158,7 @@ impl Target {
 
     pub(crate) fn accepts(&self, file: &DesktopAttachment) -> bool {
         match self {
+            Self::Wecom { .. } => (1..=10 * 1024 * 1024).contains(&file.size),
             Self::Feishu { .. } => {
                 file.kind != DesktopAttachmentKind::Image || file.size <= 10 * 1024 * 1024
             }
@@ -207,6 +267,20 @@ pub(crate) fn fail(engine: &Engine, target: &Target, id: &str) -> Outcome {
         Ok(false) => receipt.status(),
         Err(_) => Outcome::Unknown,
     }
+}
+
+pub(crate) fn verify_current_owner(
+    origin: &MessageOrigin,
+    contacts: &super::contact::ContactStore,
+) -> Result<()> {
+    let owner = match origin.source {
+        MessageSource::Wecom => origin
+            .bot_id
+            .as_deref()
+            .and_then(|bot| contacts.wecom_owner_user_id(bot)),
+        _ => contacts.owner_open_id(origin.source.channel_prefix().unwrap_or_default()),
+    };
+    verify_owner(origin, owner)
 }
 
 pub(crate) fn verify_owner(origin: &MessageOrigin, current_owner: Option<String>) -> Result<()> {

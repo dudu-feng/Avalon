@@ -573,7 +573,9 @@ pub fn render_origin_prefix(origin: &MessageOrigin, time: &str) -> String {
     if let Some(channel) = origin.source.channel_prefix() {
         match (origin.source, origin.chat_type.as_deref()) {
             (_, Some("group")) => parts.push("群聊".into()),
-            (MessageSource::Feishu, Some("p2p")) | (MessageSource::Qq, Some("c2c")) => {
+            (MessageSource::Feishu, Some("p2p"))
+            | (MessageSource::Qq, Some("c2c"))
+            | (MessageSource::Wecom, Some("single")) => {
                 parts.push("私聊".into());
             }
             _ => {}
@@ -582,7 +584,12 @@ pub fn render_origin_prefix(origin: &MessageOrigin, time: &str) -> String {
             .sender_id
             .as_deref()
             .or_else(|| origin.extra.get("sender").and_then(Value::as_str));
-        if let Some(id) = sender.and_then(|id| crate::channel::contact::raw_sender_id(channel, id))
+        if origin.source == MessageSource::Wecom {
+            if let Some(id) = origin.contact_id() {
+                parts.push(escape_untrusted(&id));
+            }
+        } else if let Some(id) =
+            sender.and_then(|id| crate::channel::contact::raw_sender_id(channel, id))
         {
             parts.push(format!("{channel}:{}", escape_untrusted(id)));
         }

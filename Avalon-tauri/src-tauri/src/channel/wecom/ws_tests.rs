@@ -5,6 +5,9 @@ use crate::{
     config::WecomConfig,
 };
 
+#[path = "push_tests.rs"]
+mod push_tests;
+
 struct Mock {
     runtime: Arc<Runtime>,
     received: mpsc::Receiver<Value>,
@@ -39,6 +42,8 @@ impl Mock {
                 enabled: true,
                 bot_id: "bot".into(),
                 secret: "synthetic_secret".into(),
+                show_thinking: true,
+                reply_attachments: true,
             },
             ChannelInstance::new(),
             contacts,
@@ -218,6 +223,8 @@ async fn write_backpressure_does_not_block_another_requests_success_receipt() {
             enabled: true,
             bot_id: "bot".into(),
             secret: "synthetic".into(),
+            show_thinking: false,
+            ..Default::default()
         },
         ChannelInstance::new(),
         contacts,
@@ -303,7 +310,11 @@ async fn buffered_callback_keeps_its_original_authorization_after_rebinding() {
     let code = m.runtime.pair().unwrap().code.unwrap();
     assert!(m.runtime.bind("user", &code).unwrap());
     assert!(*ticket.borrow());
-    assert!(!*m.runtime.capture_authorization("user").unwrap().borrow());
+    assert!(!*m
+        .runtime
+        .capture_authorization(&"user".into())
+        .unwrap()
+        .borrow());
     let reply = Reply::new(
         message.client,
         m.runtime.clone(),
@@ -324,7 +335,7 @@ async fn buffered_callback_keeps_its_original_authorization_after_rebinding() {
 async fn full_incoming_queue_stops_connection_and_revokes_buffered_work() {
     let mut m = Mock::new().await;
     m.auth().await;
-    let ticket = m.runtime.capture_authorization("user").unwrap();
+    let ticket = m.runtime.capture_authorization(&"user".into()).unwrap();
     // Mock 的业务队列容量为 32，故意不取出消息。
     for index in 0..33 {
         m.output
@@ -348,23 +359,31 @@ async fn full_incoming_queue_stops_connection_and_revokes_buffered_work() {
     assert!(!m.runtime.instance.is_current());
     assert!(*ticket.borrow());
     assert!(m.inbox.try_recv().is_ok());
-    assert!(m.runtime.capture_authorization("user").is_err());
+    assert!(m.runtime.capture_authorization(&"user".into()).is_err());
     m.server.abort();
     let _ = std::fs::remove_dir_all(m.root);
 }
 
 #[tokio::test]
-async fn unauthorized_callbacks_do_not_fill_the_business_queue() {
+async fn invalid_callbacks_do_not_fill_the_business_queue() {
     let mut m = Mock::new().await;
     m.auth().await;
     for index in 0..40 {
+        let mut body = json!({
+            "aibotid":"bot","msgid":format!("invalid_{index}"),
+            "chattype":"single","from":{"userid":"stranger"},
+            "msgtype":"text","text":{"content":"synthetic request"}
+        });
+        match index % 3 {
+            0 => body["aibotid"] = json!("other"),
+            1 => body["msgtype"] = json!("file"),
+            _ => body["chattype"] = json!("group"),
+        }
         m.output
             .send(json!({
                 "cmd":"aibot_msg_callback",
-                "headers":{"req_id":format!("other_{index}")},
-                "body":{"aibotid":"bot","msgid":format!("other_{index}"),
-                    "chattype":"single","from":{"userid":"stranger"},
-                    "msgtype":"text","text":{"content":"synthetic request"}}
+                "headers":{"req_id":format!("invalid_{index}")},
+                "body":body
             }))
             .await
             .unwrap();
@@ -381,7 +400,7 @@ async fn replacement_event_is_fatal_and_wrong_bot_cannot_replace_connection() {
     m.auth().await;
     m.output.send(json!({"cmd":"aibot_event_callback","body":{"aibotid":"other","event":{"eventtype":"disconnected_event"}}})).await.unwrap();
     let _ = m.callback().await;
-    let ticket = m.runtime.capture_authorization("user").unwrap();
+    let ticket = m.runtime.capture_authorization(&"user".into()).unwrap();
     m.output.send(json!({"cmd":"aibot_event_callback","body":{"aibotid":"bot","event":{"eventtype":"disconnected_event"}}})).await.unwrap();
     assert!(matches!(
         m.task.await.unwrap(),
@@ -389,7 +408,97 @@ async fn replacement_event_is_fatal_and_wrong_bot_cannot_replace_connection() {
     ));
     assert!(!m.runtime.instance.is_current());
     assert!(*ticket.borrow());
-    assert!(m.runtime.capture_authorization("user").is_err());
+    assert!(m.runtime.capture_authorization(&"user".into()).is_err());
     m.server.abort();
     let _ = std::fs::remove_dir_all(m.root);
+}
+
+#[tokio::test]
+async fn group_and_member_callbacks_are_accepted_and_follow_thinking_for_owner() {
+    let mut m = Mock::new().await;
+    m.auth().await;
+    for (user, kind, chat) in [
+        ("user", "group", "closed"),
+        ("outsider", "group", "room"),
+        ("outsider", "single", "outsider"),
+        ("user", "group", "room"),
+        ("member", "group", "room"),
+        ("member", "single", "member"),
+    ] {
+        let req = format!("{user}-{kind}-{chat}");
+        m.output
+            .send(
+                json!({"cmd":"aibot_msg_callback","headers":{"req_id":req},"body":{
+            "aibotid":"bot","msgid":req,"chattype":kind,"chatid":chat,"from":{"userid":user},
+            "msgtype":"text","text":{"content":"@机器人 合成消息"}}}),
+            )
+            .await
+            .unwrap();
+        let incoming = timeout(Duration::from_secs(3), m.inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.message.req_id, req);
+        assert_eq!(incoming.message.route.chat_id(), chat);
+        let reply = Reply::new(
+            incoming.client,
+            m.runtime.clone(),
+            req.clone(),
+            incoming.message.route,
+            true,
+        )
+        .with_revocation(incoming.authorization.unwrap());
+        let owner = user == "user";
+        // 主人群聊与私聊一样跟随展示开关，普通成员始终不展示。
+        assert_eq!(reply.show_thinking(), owner);
+        if owner {
+            m.runtime.show_thinking.store(false, Ordering::Release);
+            assert!(!reply.show_thinking());
+            m.runtime.show_thinking.store(true, Ordering::Release);
+            assert!(reply.show_thinking());
+        }
+        let sending = tokio::spawn(async move { reply.markdown("原会话回复").await });
+        let frame = m.received.recv().await.unwrap();
+        assert_eq!(frame["cmd"], "aibot_respond_msg");
+        assert_eq!(frame["headers"]["req_id"], req);
+        m.ack(&frame, 0).await;
+        sending.await.unwrap().unwrap();
+    }
+    m.close().await;
+}
+
+#[tokio::test]
+async fn group_quota_is_shared_between_senders_and_unbind_interrupts_wait() {
+    let mut m = Mock::new().await;
+    m.auth().await;
+    let _ = m.callback().await;
+    let route = |user: &str| proto::Route {
+        group: Some("room".into()),
+        user_id: user.into(),
+    };
+    for _ in 0..30 {
+        assert!(m
+            .runtime
+            .rates
+            .reserve(&route("user").key("bot"), true)
+            .is_none());
+    }
+    let (client, mut requests, _alive) = Client::test_channel();
+    let reply = Reply::new(
+        client,
+        m.runtime.clone(),
+        "callback".into(),
+        route("member"),
+        true,
+    );
+    let mut waiting = std::pin::pin!(reply.markdown("不应发出"));
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    assert!(requests.try_recv().is_err());
+    m.runtime.unbind().unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(1), waiting).await,
+        Ok(Err(SendError::NotSent))
+    ));
+    assert!(requests.try_recv().is_err());
+    m.close().await;
 }

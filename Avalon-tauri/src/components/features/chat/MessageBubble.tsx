@@ -39,7 +39,8 @@ function shortTime(time: string): string {
 /** 来源 + 信任 + 时间的元信息行（桌面也显示，保持统一时间线可溯源） */
 function MetaLine({ origin, time, sender }: { origin?: MessageOrigin | null; time?: string; sender?: string }) {
   const source = origin && displaySource(origin);
-  const label = source ? SOURCE_LABELS[source] : '';
+  const group = source === 'wecom' && origin?.chat_type === 'group';
+  const label = group ? '企业微信群聊' : source ? SOURCE_LABELS[source] : '';
   const isExternal = (source === 'feishu' || source === 'qq' || source === 'wecom')
     && origin?.trust !== undefined && origin.trust !== 'owner';
   if (!label && !isExternal && !time) return null;
@@ -49,6 +50,9 @@ function MetaLine({ origin, time, sender }: { origin?: MessageOrigin | null; tim
         <span className={styles.sourceBadge} data-source={source}>
           {label}
         </span>
+      )}
+      {group && sender && typeof origin?.chat_id === 'string' && (
+        <span className={styles.senderId} title={origin.chat_id}>群 {origin.chat_id}</span>
       )}
       {sender && <span className={styles.senderId} title={sender}>{sender}</span>}
       {isExternal && <span className={styles.externalBadge}>外部</span>}
@@ -175,17 +179,9 @@ function DeliveryImage({ attachment }: { attachment: DeliveryAttachment }) {
   );
 }
 
-function DeliveryAttachmentCard({ attachment, channel }: {
-  attachment: DeliveryAttachment;
-  channel?: 'feishu' | 'qq';
-}) {
-  const { id, name, caption, size } = attachment;
+function DeliveryStatus({ id }: { id: string }) {
   const [status, setStatus] = useState<AttachmentDeliveryStatus>();
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-
   useEffect(() => {
-    if (!channel) return;
     let active = true;
     let attempts = 0;
     let timer: number | undefined;
@@ -203,7 +199,18 @@ function DeliveryAttachmentCard({ attachment, channel }: {
     };
     void refresh();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [channel, id]);
+  }, [id]);
+
+  return <span className={styles.deliveryDetail}>{status ? DELIVERY_STATUS[status] : '正在查询投递状态'}</span>;
+}
+
+function DeliveryAttachmentCard({ attachment, external }: {
+  attachment: DeliveryAttachment;
+  external: boolean;
+}) {
+  const { id, name, caption, size } = attachment;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
   const save = async () => {
     setSaving(true);
@@ -223,7 +230,7 @@ function DeliveryAttachmentCard({ attachment, channel }: {
         <span className={styles.deliveryName}>{name}</span>
         <span className={styles.deliveryDetail}>{size.toLocaleString()} B</span>
         {caption && <span className={styles.deliveryDetail}>{caption}</span>}
-        {channel && status && <span className={styles.deliveryDetail}>{DELIVERY_STATUS[status]}</span>}
+        {external && <DeliveryStatus id={id} />}
         <Button
           size="sm"
           variant="secondary"
@@ -277,6 +284,8 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const isError = message.status === 'error';
   const isStreaming = message.status === 'streaming';
+  const source = message.origin?.source;
+  const external = source === 'feishu' || source === 'qq' || source === 'wecom';
 
   const rowClass = [styles.row, isUser ? styles.user : styles.assistant, isError && styles.error]
     .filter(Boolean)
@@ -326,21 +335,23 @@ function MessageBubbleImpl({ message }: MessageBubbleProps) {
     <div className={rowClass}>
       <MetaLine origin={message.origin} time={message.time} />
       <div className={styles.bubble}>
+        {isStreaming && !message.thought && !message.content && (
+          <span className={styles.timeText} role="status">正在等待模型响应…</span>
+        )}
         {message.thought && <ThinkingBlock thought={message.thought} />}
-        {(message.content || isStreaming) && (
+        {message.content && (
           <MarkdownContent streaming={isStreaming}>{message.content}</MarkdownContent>
         )}
         {isError && <p className={styles.text}>{publicRunError(message.error)}</p>}
         {!!message.deliveryAttachments?.length && (
           <div className={styles.attachmentGrid}>
             {message.deliveryAttachments.map((attachment) => attachment.kind === 'image' ? (
-              <DeliveryImage key={attachment.id} attachment={attachment} />
+              <div key={attachment.id} className={styles.deliveryInfo}>
+                <DeliveryImage attachment={attachment} />
+                {external && <DeliveryStatus id={attachment.id} />}
+              </div>
             ) : (
-              <DeliveryAttachmentCard
-                key={attachment.id}
-                attachment={attachment}
-                channel={message.origin?.source === 'feishu' || message.origin?.source === 'qq' ? message.origin.source : undefined}
-              />
+              <DeliveryAttachmentCard key={attachment.id} attachment={attachment} external={external} />
             ))}
           </div>
         )}

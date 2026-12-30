@@ -288,9 +288,18 @@ pub struct WecomConfig {
     pub enabled: bool,
     pub bot_id: String,
     pub secret: String,
+    /// 开启后向已绑定主人的企微私聊与群聊展示模型返回的思考及公开进度。
+    pub show_thinking: bool,
+    /// 允许已绑定主人在私聊和群聊中接收原生附件回复。
+    pub reply_attachments: bool,
 }
 
 impl WecomConfig {
+    /// 展示偏好可以热更新，不参与长连接身份比较。
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.enabled == other.enabled && self.bot_id == other.bot_id && self.secret == other.secret
+    }
+
     pub fn is_ready(&self) -> bool {
         self.enabled && !self.bot_id.trim().is_empty() && !self.secret.trim().is_empty()
     }
@@ -326,6 +335,8 @@ pub struct FeishuConfig {
     pub domain: String,
     /// 群聊是否必须 @ 机器人才响应。关掉会让群里每句话都触发一次 ReAct
     pub group_require_mention: bool,
+    /// 是否向触发者展示模型返回的思考与工具过程。不区分主人和非主人，默认关闭
+    pub show_thinking: bool,
     /// 允许对话的用户 open_id 白名单，空列表 = 不限制
     pub allow_users: Vec<String>,
     /// 旧版配置里的主人 open_id。主人已迁入通讯录（`owners.feishu`），
@@ -362,6 +373,7 @@ impl Default for FeishuConfig {
             domain: "https://open.feishu.cn".to_string(),
             reply_attachments: false,
             group_require_mention: true,
+            show_thinking: false,
             allow_users: Vec::new(),
             owner_open_id: String::new(),
             session_mode: FeishuSessionMode::Isolated,

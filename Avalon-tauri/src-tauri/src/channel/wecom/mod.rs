@@ -1,7 +1,12 @@
-//! 企业微信 P0：一个长连接机器人，只接受配对主人的私聊文字。
+//! 企业微信长连接。按机器人与发言人识别主人，按会话路由回复。
+mod document;
 mod handler;
+mod media;
 mod proto;
+mod push;
+pub(crate) use push::Target;
 mod stream;
+mod upload;
 mod ws;
 pub(crate) use ws::Rates;
 
@@ -35,11 +40,31 @@ struct Pairing {
     attempts: u8,
 }
 
+/// 读回调、实际发送与引擎排队使用同一路由校验。主人身份单独按联系人绑定复核。
+pub(crate) fn allowed(config: &WecomConfig, kind: &str, chat: &str, user: &str) -> bool {
+    if !config.is_ready() || !proto::valid_id(user) || !proto::valid_id(chat) {
+        return false;
+    }
+    match kind {
+        "single" => chat == user,
+        "group" => true,
+        _ => false,
+    }
+}
+
+/// 与渠道管理器共享当前实例。工具层只能通过已认证连接投递。
+#[derive(Default)]
+pub(crate) struct WecomHandle {
+    pub(super) runtime: Mutex<Option<Arc<Runtime>>>,
+}
+
 pub(crate) struct Runtime {
+    client: Mutex<std::sync::Weak<ws::Client>>,
     pub config: WecomConfig,
     pub instance: ChannelInstance,
     pub contacts: Arc<ContactStore>,
     pub online: AtomicBool,
+    pub show_thinking: AtomicBool,
     pairing: Mutex<Option<Pairing>>,
     runs: Mutex<watch::Sender<bool>>,
     pub rates: Arc<ws::Rates>,
@@ -56,10 +81,12 @@ impl Runtime {
     ) -> Arc<Self> {
         let (runs, _) = watch::channel(false);
         Arc::new(Self {
+            show_thinking: AtomicBool::new(config.show_thinking),
             config,
             instance,
             contacts,
             online: AtomicBool::new(false),
+            client: Mutex::default(),
             pairing: Mutex::new(None),
             runs: Mutex::new(runs),
             rates,
@@ -124,9 +151,50 @@ impl Runtime {
         result?;
         Ok(())
     }
-    pub fn capture_authorization(&self, user: &str) -> Result<watch::Receiver<bool>> {
+    pub fn update_owner(
+        &self,
+        user: &str,
+        name: &str,
+    ) -> Result<crate::channel::contact::OwnerContact> {
+        let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = self.contacts.owner("wecom");
+        let owner = self
+            .contacts
+            .update_wecom_owner(&self.config.bot_id, user, name)?;
+        if previous.as_ref().is_none_or(|old| old.id != owner.id) {
+            runs.send_replace(true);
+            *runs = watch::channel(false).0;
+            *pairing = None;
+        }
+        Ok(owner)
+    }
+    pub(super) fn reload_contacts(&self) -> Result<()> {
+        let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let owner_id = || self.contacts.owner("wecom").map(|o| (o.bot_id, o.id));
+        let before = owner_id();
+        let result = self.contacts.reload();
+        if result.is_err() || before != owner_id() {
+            runs.send_replace(true);
+            *runs = watch::channel(false).0;
+            *pairing = None;
+        }
+        result
+    }
+
+    fn check_ticket(&self, route: &proto::Route, ticket: &watch::Receiver<bool>) -> Result<()> {
+        // 更换主人时，旧主人可能仍在成员名单里，身份与代次必须一起复核。
+        let _runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if *ticket.borrow() {
+            bail!("企业微信授权已撤销");
+        }
+        self.authorize(route)
+    }
+
+    fn capture_authorization(&self, route: &proto::Route) -> Result<watch::Receiver<bool>> {
         let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        self.authorize(user)?;
+        self.authorize(route)?;
         Ok(runs.subscribe())
     }
     pub fn shutdown(&self) {
@@ -140,10 +208,10 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner())
             .subscribe()
     }
-    pub fn authorize(&self, user: &str) -> Result<()> {
+    fn authorize(&self, route: &proto::Route) -> Result<()> {
         self.instance.ensure_current()?;
-        if !self.contacts.is_wecom_owner(&self.config.bot_id, user) {
-            bail!("企业微信主人授权已失效");
+        if !allowed(&self.config, route.kind(), route.chat_id(), &route.user_id) {
+            bail!("企业微信授权已失效");
         }
         Ok(())
     }
@@ -186,6 +254,97 @@ pub(crate) async fn run(runtime: Arc<Runtime>, engine: Arc<Engine>, status: Arc<
 mod tests {
     use super::*;
     #[test]
+    fn routes_follow_connection_and_owner_changes_still_revoke_tickets() {
+        let root =
+            std::env::temp_dir().join(format!("avalon-wecom-access-{:x}", rand::random::<u128>()));
+        let path = root.join("contacts.json");
+        let contacts = Arc::new(ContactStore::new(path.clone()));
+        let mut cfg = WecomConfig {
+            enabled: true,
+            bot_id: "bot".into(),
+            secret: "fixture".into(),
+            ..Default::default()
+        };
+        contacts.bind_wecom_owner("bot", "owner").unwrap();
+        assert!(allowed(&cfg, "single", "owner", "owner"));
+        assert!(allowed(&cfg, "single", "member", "member"));
+        assert!(allowed(&cfg, "group", "room", "owner"));
+        assert!(allowed(&cfg, "group", "room", "member"));
+        assert!(!allowed(&cfg, "single", "room", "member"));
+        assert!(!allowed(&cfg, "group", "room", "bad user"));
+        assert!(!allowed(&cfg, "file", "room", "owner"));
+        cfg.enabled = false;
+        assert!(!allowed(&cfg, "single", "owner", "owner"));
+        cfg.enabled = true;
+        let runtime = Runtime::new(
+            cfg,
+            ChannelInstance::new(),
+            contacts,
+            Arc::new(ws::Rates::default()),
+        );
+        let route = "owner".into();
+        let member = "member".into();
+        let ticket = runtime.capture_authorization(&route).unwrap();
+        let member_ticket = runtime.capture_authorization(&member).unwrap();
+        let edited = ContactStore::new(path);
+        edited.update_wecom_owner("bot", "owner", "更名").unwrap();
+        runtime.reload_contacts().unwrap();
+        runtime.check_ticket(&route, &ticket).unwrap();
+        runtime.check_ticket(&member, &member_ticket).unwrap();
+        edited.update_wecom_owner("bot", "new", "新主人").unwrap();
+        runtime.reload_contacts().unwrap();
+        assert!(runtime.check_ticket(&route, &ticket).is_err());
+        assert!(runtime.check_ticket(&member, &member_ticket).is_err());
+        let fresh = runtime.capture_authorization(&member).unwrap();
+        assert!(runtime.check_ticket(&member, &fresh).is_ok());
+        runtime.unbind().unwrap();
+        assert!(runtime.check_ticket(&member, &fresh).is_err());
+        assert!(runtime.capture_authorization(&member).is_ok());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn contact_owner_changes_revoke_old_tickets_but_nickname_changes_do_not() {
+        let root =
+            std::env::temp_dir().join(format!("avalon-wecom-edit-{:x}", rand::random::<u128>()));
+        let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
+        contacts.bind_wecom_owner("bot", "old").unwrap();
+        let runtime = Runtime::new(
+            WecomConfig {
+                enabled: true,
+                bot_id: "bot".into(),
+                secret: "synthetic".into(),
+                show_thinking: false,
+                ..Default::default()
+            },
+            ChannelInstance::new(),
+            contacts,
+            Arc::new(ws::Rates::default()),
+        );
+        let old_ticket = runtime.capture_authorization(&"old".into()).unwrap();
+        let renamed = runtime.update_owner("old", "主人昵称").unwrap();
+        assert_eq!(renamed.name, "主人昵称");
+        assert!(!*old_ticket.borrow());
+        assert!(runtime.update_owner("invalid user", "昵称").is_err());
+        assert!(!*old_ticket.borrow());
+        runtime.update_owner("qq:new:opaque", "新主人").unwrap();
+        assert!(*old_ticket.borrow());
+        assert!(runtime.check_ticket(&"old".into(), &old_ticket).is_err());
+        let new_ticket = runtime
+            .capture_authorization(&"qq:new:opaque".into())
+            .unwrap();
+        runtime.update_owner("old", "主人昵称").unwrap();
+        assert!(*new_ticket.borrow());
+        assert!(*old_ticket.borrow());
+        let fresh_old = runtime.capture_authorization(&"old".into()).unwrap();
+        assert!(!*fresh_old.borrow());
+        runtime.show_thinking.store(true, Ordering::Release);
+        assert!(runtime.show_thinking.load(Ordering::Acquire));
+        assert!(runtime.instance.is_current());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pairing_is_scoped_single_use_and_revocable() {
         let root =
             std::env::temp_dir().join(format!("avalon-wecom-pair-{:x}", rand::random::<u128>()));
@@ -195,6 +354,8 @@ mod tests {
                 enabled: true,
                 bot_id: "bot".into(),
                 secret: "test".into(),
+                show_thinking: false,
+                ..Default::default()
             },
             ChannelInstance::new(),
             contacts.clone(),
@@ -206,14 +367,16 @@ mod tests {
         assert!(!r.bind("u", "wrong").unwrap());
         assert!(r.bind("u", &code).unwrap());
         assert!(!r.bind("v", &code).unwrap());
-        assert!(r.authorize("u").is_ok());
-        assert!(r.authorize("v").is_err());
+        assert!(r.authorize(&"u".into()).is_ok());
+        assert!(r.authorize(&"v".into()).is_ok());
         assert!(r.pair().is_err());
-        assert!(r.capture_authorization("v").is_err());
-        let mut cancel = r.capture_authorization("u").unwrap();
+        let mut cancel = r.capture_authorization(&"u".into()).unwrap();
+        let mut other = r.capture_authorization(&"v".into()).unwrap();
         r.unbind().unwrap();
         assert!(*cancel.borrow_and_update());
-        assert!(r.authorize("u").is_err());
+        assert!(*other.borrow_and_update());
+        assert!(r.check_ticket(&"u".into(), &cancel).is_err());
+        assert!(r.authorize(&"u".into()).is_ok());
         let next_code = r.pair().unwrap().code.unwrap();
         for _ in 0..5 {
             assert!(!r.bind("u", "bad").unwrap());
@@ -225,4 +388,54 @@ mod tests {
         assert!(r.binding().code.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+/// 引擎集成测试走正式回调入口，只替换网络对端。
+#[cfg(test)]
+pub(crate) async fn test_attachment_callback(
+    engine: Arc<Engine>,
+    config: WecomConfig,
+    contacts: Arc<ContactStore>,
+    frame: serde_json::Value,
+    lose_receipt: Option<&str>,
+) -> Vec<serde_json::Value> {
+    use serde_json::{json, Value};
+    let message = proto::Incoming::parse(&frame, &config.bot_id).unwrap();
+    let runtime = Runtime::new(
+        config,
+        ChannelInstance::new(),
+        contacts,
+        Arc::new(ws::Rates::default()),
+    );
+    let (client, mut requests, _live) = ws::Client::test_channel();
+    let authorization = Some(runtime.capture_authorization(&message.route).unwrap());
+    handler::receive(
+        runtime.clone(),
+        engine,
+        ws::IncomingMessage {
+            message,
+            client,
+            authorization,
+        },
+    )
+    .await;
+    let mut finished = runtime.tail.lock().unwrap().take().unwrap();
+    let mut frames = vec![];
+    loop {
+        tokio::select! {
+            _ = &mut finished => break,
+            Some(r) = requests.recv() => {
+                let body = match r.frame["cmd"].as_str().unwrap() {
+                    "aibot_upload_media_init" => Ok(json!({"upload_id":"upload"})),
+                    "aibot_upload_media_finish" => Ok(json!({"media_id":"media"})),
+                    "aibot_respond_msg" if lose_receipt.is_some_and(|kind| r.frame["body"]["msgtype"] == kind
+                        && (kind != "stream" || r.frame["body"]["stream"]["finish"] == true)) => Err(ws::SendError::Unknown),
+                    _ => Ok(Value::Null),
+                };
+                frames.push(r.frame);
+                r.reply.send(body).unwrap();
+            }
+        }
+    }
+    frames
 }

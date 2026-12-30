@@ -19,13 +19,17 @@ export function ChannelPanel({ config, update, dirty }: Props) {
   return (
     <>
       <FeishuSettings
-        config={config.feishu}
+        config={{ ...config.feishu, show_thinking: config.feishu?.show_thinking ?? false }}
         onChange={(next) => update('feishu', next)}
         dirty={dirty}
       />
       <QqSettings config={config.qq} onChange={(next) => update('qq', next)} dirty={dirty} />
       <WecomSettings
-        config={config.wecom ?? { enabled: false, bot_id: '', secret: '' }}
+        config={{
+          ...(config.wecom ?? { enabled: false, bot_id: '', secret: '' }),
+          show_thinking: config.wecom?.show_thinking ?? false,
+          reply_attachments: config.wecom?.reply_attachments ?? false,
+        }}
         onChange={(next) => update('wecom', next)}
         dirty={dirty}
       />

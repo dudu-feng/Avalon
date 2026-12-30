@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::channel::contact::ContactStore;
-use crate::channel::{FeishuHandle, QqHandle};
+use crate::channel::{wecom::WecomHandle, FeishuHandle, QqHandle};
 use crate::config::{ConfigStore, SearchMode};
 use crate::diary::DiaryRegistry;
 use crate::prompt::PromptAssembler;
@@ -33,7 +33,8 @@ use super::scheduler_tools;
 use super::schema::{
     contact_tool_defs, diary_tool_defs, feishu_tool_defs, history_tool_defs, memory_tool_def,
     ocr_tool_def, qq_tool_defs, read_memory_chunk_def, read_tool_result_def, scheduler_tool_defs,
-    skill_tool_defs, soul_tool_defs, tool_defs, vision_tool_def, web_tool_defs, ToolDef,
+    skill_tool_defs, soul_tool_defs, tool_defs, vision_tool_def, web_tool_defs, wecom_tool_defs,
+    ToolDef,
 };
 use super::skill_tools;
 use super::soul_tools;
@@ -63,6 +64,7 @@ pub struct ToolSet {
     feishu: Option<Arc<FeishuHandle>>,
     /// QQ 发送句柄（None 则不暴露 QQ 工具）
     qq: Option<Arc<QqHandle>>,
+    wecom: Option<Arc<WecomHandle>>,
     /// 灵魂注册表（None 则不暴露灵魂条目工具）
     soul: Option<Arc<SoulRegistry>>,
     /// 日记独立存储，不持有提示词组装器。
@@ -88,6 +90,7 @@ impl ToolSet {
             search: None,
             feishu: None,
             qq: None,
+            wecom: None,
             soul: None,
             diary: None,
             skill: None,
@@ -153,6 +156,11 @@ impl ToolSet {
         self
     }
 
+    pub(crate) fn with_wecom(mut self, wecom: Arc<WecomHandle>) -> Self {
+        self.wecom = Some(wecom);
+        self
+    }
+
     /// 注入日记，启用按需查阅与记录工具。
     pub fn with_diary(mut self, diary: Arc<DiaryRegistry>) -> Self {
         self.diary = Some(diary);
@@ -211,19 +219,18 @@ impl ToolSet {
         }
         let sandbox = self.sandbox();
         let mut defs = tool_defs(&sandbox);
-        if ctx.is_owner
-            && matches!(ctx.channel.as_str(), "desktop" | "feishu")
-            && ctx.desktop_delivery.is_some()
+        let channel_reply = ctx.is_owner
+            && ctx.desktop_delivery.as_ref().is_some_and(|run| run.reply_allowed());
+        if ctx.is_owner && ctx.desktop_delivery.is_some()
+            && (matches!(ctx.channel.as_str(), "desktop" | "feishu")
+                || (ctx.channel == "wecom" && channel_reply))
         {
             defs.push(super::schema::import_reply_image_def(&sandbox));
+            if ctx.channel == "wecom" {
+                defs.push(super::schema::import_reply_file_def(&sandbox));
+            }
         }
-        if ctx.desktop_delivery_allowed()
-            || (ctx.is_owner
-                && ctx
-                    .desktop_delivery
-                    .as_ref()
-                    .is_some_and(|run| run.reply_allowed()))
-        {
+        if ctx.desktop_delivery_allowed() || channel_reply {
             let reply_files = ctx.channel != "qq";
             defs.extend(
                 super::schema::desktop_delivery_defs()
@@ -254,6 +261,9 @@ impl ToolSet {
         }
         if self.qq.is_some() {
             defs.extend(qq_tool_defs());
+        }
+        if self.wecom.is_some() {
+            defs.extend(wecom_tool_defs());
         }
         if self.soul.is_some() && ctx.private_memory_allowed() {
             defs.extend(soul_tool_defs());
@@ -319,8 +329,24 @@ impl ToolSet {
         ctx: &ToolContext,
         name: &str,
         args: &Value,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> super::channel_send::SendResult {
         check_tool_permission(self.config.as_ref(), self.contacts.as_deref(), ctx, name)?;
+        if name == "wecom_send_to" {
+            let handle = self
+                .wecom
+                .as_ref()
+                .ok_or_else(|| "企业微信工具未配置".to_owned())?;
+            return super::wecom_tools::send_to(
+                args,
+                handle,
+                self.contacts.clone(),
+                ctx,
+                self.sandbox(),
+                cancel.cloned(),
+            )
+            .await;
+        }
         // 旧版通知只保留内容，始终发给通讯录主人。
         let legacy;
         let args = match name {
@@ -423,6 +449,7 @@ fn is_channel_send(name: &str) -> bool {
         name,
         "feishu_send_to"
             | "qq_send_to"
+            | "wecom_send_to"
             | "feishu_notify_owner"
             | "qq_notify_owner"
             | "feishu_send_attachment_to_owner"
@@ -436,7 +463,7 @@ fn check_tool_permission(
     name: &str,
 ) -> Result<(), String> {
     super::check_current_owner(ctx, contacts)?;
-    // 即使旧白名单或历史工具调用仍存在，私人记忆也不对群聊和未知来源开放。
+    // 即使旧白名单或历史工具调用仍存在，私人记忆也不对非主人和未知来源开放。
     if (diary_tools::is_diary_tool(name)
         || matches!(
             name,
@@ -444,7 +471,7 @@ fn check_tool_permission(
         ))
         && !ctx.private_memory_allowed()
     {
-        return Err("权限不足: 私人记忆仅对主人桌面、后台任务及确认的私聊开放".to_string());
+        return Err("权限不足: 私人记忆仅对已确认身份的主人开放".to_string());
     }
     // 实际执行时复核，非主人白名单只能放行 NonOwnerSafe 工具。
     if ctx.is_owner
@@ -494,7 +521,7 @@ impl ToolRegistry for ToolSet {
                 return None;
             }
             let started = std::time::Instant::now();
-            let result = self.send_channel(ctx, name, args).await;
+            let result = self.send_channel(ctx, name, args, Some(cancel)).await;
             let delivery_failure = result
                 .as_ref()
                 .err()
@@ -551,30 +578,40 @@ impl ToolRegistry for ToolSet {
     ) -> Result<String, String> {
         if is_channel_send(name) {
             return self
-                .send_channel(ctx, name, args)
+                .send_channel(ctx, name, args, None)
                 .await
                 .map_err(|error| error.message);
         }
         check_tool_permission(self.config.as_ref(), self.contacts.as_deref(), ctx, name)?;
-        if name == "import_reply_image" {
+        if matches!(name, "import_reply_image" | "import_reply_file") {
+            let workspace_file = name == "import_reply_file";
             let delivery = ctx
                 .desktop_delivery
                 .clone()
-                .filter(|_| ctx.is_owner && matches!(ctx.channel.as_str(), "desktop" | "feishu"))
-                .ok_or_else(|| {
-                    "当前会话未启用图片导入，请在桌面或已启用附件的飞书对话中使用".to_string()
-                })?;
+                .filter(|run| {
+                    ctx.is_owner && match ctx.channel.as_str() {
+                        "wecom" => run.reply_allowed(),
+                        "desktop" | "feishu" => !workspace_file,
+                        _ => false,
+                    }
+                })
+                .ok_or_else(|| "当前会话未启用该附件导入操作".to_string())?;
             let requested = args
                 .get("file_path")
                 .and_then(Value::as_str)
                 .filter(|path| !path.trim().is_empty())
-                .ok_or_else(|| "请提供图片的 file_path".to_string())?;
+                .ok_or_else(|| "请提供附件的 file_path".to_string())?;
             let path = self.sandbox().resolve(requested)?;
             let contacts = self.contacts.clone();
             let ctx = ctx.clone();
             return tokio::task::spawn_blocking(move || {
                 super::check_current_owner(&ctx, contacts.as_deref())?;
-                delivery.import_image(&path).map_err(|error| error.to_string())
+                if workspace_file {
+                    delivery.import_file(&path)
+                } else {
+                    delivery.import_image(&path)
+                }
+                .map_err(|error| error.to_string())
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -1084,7 +1121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 私人记忆在群聊未知外部来源和非主人白名单下均拒绝() {
+    async fn 私人记忆允许主人群聊且拒绝非主人未知来源和白名单() {
         let root =
             std::env::temp_dir().join(format!("avalon-diary-permission-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1131,11 +1168,12 @@ mod tests {
             ("feishu", crate::session::MessageSource::Feishu),
             ("qq", crate::session::MessageSource::Qq),
         ] {
-            for chat_type in [None, Some("group"), Some("unknown")] {
+            let sender = if channel == "feishu" { "feishu:ou_fixture" } else { "qq:fixture" };
+            for chat_type in [None, Some("unknown")] {
                 let origin = crate::session::MessageOrigin {
                     source,
                     trust: crate::session::TrustLevel::Owner,
-                    sender_id: Some(if channel == "feishu" { "feishu:ou_fixture" } else { "qq:fixture" }.into()),
+                    sender_id: Some(sender.into()),
                     chat_type: chat_type.map(str::to_string),
                     ..Default::default()
                 };
@@ -1143,21 +1181,27 @@ mod tests {
                 ctx.channel = channel.to_string();
                 denied.push(ctx);
             }
-            let origin = crate::session::MessageOrigin {
-                source,
-                trust: crate::session::TrustLevel::Owner,
-                sender_id: Some(if channel == "feishu" { "feishu:ou_fixture" } else { "qq:fixture" }.into()),
-                chat_type: Some(if channel == "feishu" { "p2p" } else { "c2c" }.into()),
-                ..Default::default()
-            };
-            let ctx = ToolContext::from_origin(&origin);
-            for name in &private {
-                assert!(tool_names(&set, &ctx).contains(&name.to_string()));
+            for chat_type in [
+                if channel == "feishu" { "p2p" } else { "c2c" },
+                "group",
+            ] {
+                let origin = crate::session::MessageOrigin {
+                    source,
+                    trust: crate::session::TrustLevel::Owner,
+                    sender_id: Some(sender.into()),
+                    chat_type: Some(chat_type.into()),
+                    chat_id: Some(if chat_type == "group" { "room" } else { sender }.into()),
+                    ..Default::default()
+                };
+                let ctx = ToolContext::from_origin(&origin);
+                for name in &private {
+                    assert!(tool_names(&set, &ctx).contains(&name.to_string()));
+                }
+                assert!(set
+                    .invoke_tool_result(&ctx, "list_diary_entries", &json!({}))
+                    .await
+                    .is_ok());
             }
-            assert!(set
-                .invoke_tool_result(&ctx, "list_diary_entries", &json!({}))
-                .await
-                .is_ok());
         }
         for ctx in denied {
             let names = tool_names(&set, &ctx);
@@ -1197,8 +1241,11 @@ mod tests {
     fn 注入句柄后暴露对应渠道工具() {
         let set = ToolSet::new()
             .with_feishu(Arc::new(FeishuHandle::new()))
-            .with_qq(Arc::new(QqHandle::new()));
+            .with_qq(Arc::new(QqHandle::new()))
+            .with_wecom(Arc::default());
         let names = tool_names(&set, &ToolContext::owner_desktop());
+        assert!(names.contains(&"wecom_send_to".to_string()));
+        assert!(!names.contains(&"wecom_notify_owner".to_string()));
         assert!(!names.contains(&"feishu_notify_owner".to_string()));
         assert!(!names.contains(&"feishu_send_attachment_to_owner".to_string()));
         assert!(names.contains(&"feishu_send_to".to_string()));
@@ -1207,6 +1254,102 @@ mod tests {
         // 主人信息改由通讯录 get_owner_contact 提供，渠道侧不再暴露查询工具
         assert!(!names.contains(&"feishu_get_owner".to_string()));
         assert!(!names.contains(&"qq_get_owner".to_string()));
+    }
+
+    #[tokio::test]
+    async fn wecom_owner_contact_tool_reads_saved_name_and_rechecks_binding() {
+        use crate::session::{MessageOrigin, MessageSource, TrustLevel};
+
+        let root = std::env::temp_dir().join(format!(
+            "avalon-wecom-owner-tool-{:032x}",
+            rand::random::<u128>()
+        ));
+        let path = root.join("contacts.json");
+        let bot = "fixture:机器人🤖";
+        let user = "qq:fixture:user";
+        let contacts = ContactStore::new(path.clone());
+        contacts.bind_wecom_owner(bot, user).unwrap();
+        contacts
+            .update_wecom_owner(bot, user, "工具可读昵称")
+            .unwrap();
+        drop(contacts);
+        let contacts = Arc::new(ContactStore::new(path));
+        assert_eq!(contacts.wecom_owner_user_id(bot).as_deref(), Some(user));
+        assert_eq!(contacts.wecom_owner_user_id("other"), None);
+        let set = ToolSet::new()
+            .with_contacts(contacts.clone())
+            .with_wecom(Arc::default());
+        let mut origin = MessageOrigin::new(MessageSource::Wecom, TrustLevel::Owner);
+        origin.bot_id = Some(bot.into());
+        origin.sender_id = Some(user.into());
+        origin.chat_id = Some(user.into());
+        origin.chat_type = Some("single".into());
+        let ctx = ToolContext::from_origin(&origin);
+        assert!(tool_names(&set, &ctx).contains(&"get_owner_contact".to_string()));
+        let out = set
+            .invoke_tool_result(&ctx, "get_owner_contact", &json!({}))
+            .await
+            .unwrap();
+        assert!(out.contains("工具可读昵称"));
+        assert!(out.contains(ctx.sender_id.as_deref().unwrap()));
+        assert!(out.contains(&format!("机器人范围：{bot}")));
+        let ordinary = set
+            .invoke_tool_result(&ctx, "list_users", &json!({}))
+            .await
+            .unwrap();
+        assert!(ordinary.contains("普通用户通讯录为空"));
+        assert!(ordinary.contains("get_owner_contact"));
+
+        let schema = set.get_tools_schema(&ctx);
+        let send = schema
+            .iter()
+            .find(|t| t["function"]["name"] == "wecom_send_to")
+            .unwrap();
+        let params = &send["function"]["parameters"];
+        assert_eq!(params["required"], json!([]));
+        assert_eq!(
+            params["properties"]["chat_type"]["enum"],
+            json!(["single", "group"])
+        );
+        assert_eq!(params["properties"]["attachments"]["maxItems"], 4);
+        assert!(params["properties"].get("quote_message_id").is_none());
+        let mut group = origin.clone();
+        group.chat_type = Some("group".into());
+        group.chat_id = Some("room".into());
+        let group = ToolContext::from_origin(&group);
+        let mut untrusted = origin;
+        untrusted.trust = TrustLevel::External;
+        let untrusted = ToolContext::from_origin(&untrusted);
+        assert!(group.private_memory_allowed());
+        assert!(tool_names(&set, &group).contains(&"wecom_send_to".to_string()));
+        assert!(set
+            .invoke_tool_result(&group, "get_owner_contact", &json!({}))
+            .await
+            .is_ok());
+        assert!(tool_names(&set, &untrusted).is_empty());
+        assert!(set
+            .invoke_tool_result(&untrusted, "wecom_send_to", &json!({"text":"不可发送"}))
+            .await
+            .unwrap_err()
+            .contains("权限不足"));
+        assert!(set
+            .invoke_tool_result(&untrusted, "get_owner_contact", &json!({}))
+            .await
+            .unwrap_err()
+            .contains("权限不足"));
+        contacts.unbind_wecom_owner().unwrap();
+        assert!(set
+            .invoke_tool_result(&ctx, "get_owner_contact", &json!({}))
+            .await
+            .unwrap_err()
+            .contains("权限不足"));
+        contacts.bind_wecom_owner("another-bot", user).unwrap();
+        assert!(set
+            .invoke_tool_result(&ctx, "get_owner_contact", &json!({}))
+            .await
+            .unwrap_err()
+            .contains("权限不足"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1240,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn 渠道发送工具都支持可选引用() {
+    fn feishu_and_qq_support_optional_quotes() {
         let set = ToolSet::new()
             .with_feishu(Arc::new(FeishuHandle::new()))
             .with_qq(Arc::new(QqHandle::new()));
@@ -1271,6 +1414,7 @@ mod tests {
         let names = tool_names(&ToolSet::new(), &ToolContext::owner_desktop());
         assert!(!names.iter().any(|n| n.starts_with("feishu_")));
         assert!(!names.iter().any(|n| n.starts_with("qq_")));
+        assert!(!names.iter().any(|n| n.starts_with("wecom_")));
     }
 
     #[test]
@@ -1320,6 +1464,11 @@ mod tests {
         assert!(names.contains(&"web_search".to_string()));
         // 危险工具即使写进白名单也不生效
         assert!(!names.contains(&"read_file".to_string()));
+        let member = crate::session::MessageOrigin::from_value(json!({
+            "source":"wecom", "trust":"external", "bot_id":"bot", "sender_id":"member",
+            "chat_type":"group", "chat_id":"room"
+        }));
+        assert_eq!(tool_names(&set, &ToolContext::from_origin(&member)), names);
     }
 
     #[test]

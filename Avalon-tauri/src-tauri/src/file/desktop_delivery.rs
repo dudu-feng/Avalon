@@ -83,7 +83,7 @@ impl DesktopDeliveryRun {
         })))
     }
 
-    pub(crate) fn from_channel_images(
+    pub(crate) fn from_channel_files(
         store: &FileStore,
         paths: &[String],
         source: FileSource,
@@ -95,8 +95,10 @@ impl DesktopDeliveryRun {
             .take(MAX_ATTACHMENTS)
             .filter(|path| seen.insert(path.as_str()))
             .filter_map(|path| upload_candidate(store, path, source).ok())
-            // 当前渠道不能回传的图片仍可主动发送到其他渠道。
-            .filter(|file| file.metadata.kind == DesktopAttachmentKind::Image)
+            // 企微还接收文件。即使关闭附件回复，主人仍可按本轮引用主动转发。
+            .filter(|file| {
+                source == FileSource::Wecom || file.metadata.kind == DesktopAttachmentKind::Image
+            })
             .collect();
         Self(Mutex::new(Draft {
             candidates,
@@ -147,6 +149,10 @@ impl DesktopDeliveryRun {
         ) {
             bail!("仅可导入 PNG 或 JPEG 图片");
         }
+        self.register(read_workspace_candidate(path)?)
+    }
+
+    pub(crate) fn import_file(&self, path: &std::path::Path) -> Result<String> {
         self.register(read_workspace_candidate(path)?)
     }
 
@@ -304,7 +310,7 @@ fn upload_candidate(store: &FileStore, path: &str, source: FileSource) -> Result
     }
     let name = match sidecar.original_name {
         Some(name) => name,
-        None if source == FileSource::Feishu || source == FileSource::Qq => {
+        None if matches!(source, FileSource::Feishu | FileSource::Qq | FileSource::Wecom) => {
             match sidecar.mime.as_str() {
                 "image/png" => "图片.png".to_owned(),
                 "image/jpeg" => "图片.jpg".to_owned(),
@@ -317,7 +323,7 @@ fn upload_candidate(store: &FileStore, path: &str, source: FileSource) -> Result
     std::fs::File::open(store.resolve(path)?)?
         .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let mut item = candidate(&name, bytes)?;
+    let mut item = candidate_with_formats(&name, bytes, source == FileSource::Wecom)?;
     item.input_path = Some(path.to_owned());
     Ok(item)
 }
@@ -340,6 +346,14 @@ fn validate_size(bytes: usize) -> Result<()> {
         bail!("交付文件须非空且不超过 10 MiB");
     }
     Ok(())
+}
+
+pub(crate) fn validate_channel_file(
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<(DesktopAttachment, Vec<u8>)> {
+    let item = candidate_with_formats(name, bytes, true)?;
+    Ok((item.metadata, item.bytes))
 }
 
 fn candidate(name: &str, bytes: Vec<u8>) -> Result<Candidate> {
@@ -421,7 +435,7 @@ fn candidate_with_formats(name: &str, bytes: Vec<u8>, expanded: bool) -> Result<
     })
 }
 
-// 主动发送可读取常见文档和媒体；输入附件仍沿用已有的格式范围。
+// 企微入站文件和工作区附件共用格式及内容校验。
 fn workspace_file_mime(ext: &str, detected: Option<&str>, bytes: &[u8]) -> Result<&'static str> {
     let mime = match ext {
         "json" => "application/json",
@@ -537,7 +551,7 @@ mod tests {
                     message_id: None,
                 })
                 .unwrap();
-            let run = DesktopDeliveryRun::from_channel_images(
+            let run = DesktopDeliveryRun::from_channel_files(
                 &store,
                 &[saved.path],
                 source,

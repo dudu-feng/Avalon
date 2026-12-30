@@ -29,6 +29,30 @@ const THUMB_QUALITY: u8 = 80;
 /// - 解码前先读头部尺寸，超过像素/单边上限直接拒绝，避免解压炸弹；
 /// - 重新编码不会写回 EXIF，GPS/相机信息在这一步自然丢失。
 pub fn prepare(bytes: &[u8], cfg: &VisionConfig) -> Result<PreparedImage> {
+    let (decoded, width, height) = decode_checked(bytes)?;
+    let orientation = read_orientation(bytes);
+    let oriented = apply_orientation(decoded, orientation);
+    let profile = ImageProfile {
+        width,
+        height,
+        source_bytes: bytes.len() as u64,
+    };
+
+    let (encoded, mime) = encode_within_budget(&oriented, cfg)?;
+    let thumbnail = make_thumbnail(&oriented)?;
+
+    Ok(PreparedImage {
+        bytes: encoded,
+        mime,
+        sha256: sha256_hex(bytes),
+        phash: dhash(&oriented),
+        profile,
+        thumbnail,
+    })
+}
+
+/// 渠道入库前也使用相同格式、像素和内存限制。
+pub(crate) fn decode_checked(bytes: &[u8]) -> Result<(DynamicImage, u32, u32)> {
     if bytes.is_empty() {
         bail!("图片内容为空");
     }
@@ -53,25 +77,7 @@ pub fn prepare(bytes: &[u8], cfg: &VisionConfig) -> Result<PreparedImage> {
     reader.limits(limits);
     let decoded = reader.decode().context("解码图片失败")?;
 
-    let orientation = read_orientation(bytes);
-    let oriented = apply_orientation(decoded, orientation);
-    let profile = ImageProfile {
-        width,
-        height,
-        source_bytes: bytes.len() as u64,
-    };
-
-    let (encoded, mime) = encode_within_budget(&oriented, cfg)?;
-    let thumbnail = make_thumbnail(&oriented)?;
-
-    Ok(PreparedImage {
-        bytes: encoded,
-        mime,
-        sha256: sha256_hex(bytes),
-        phash: dhash(&oriented),
-        profile,
-        thumbnail,
-    })
+    Ok((decoded, width, height))
 }
 
 /// 64 位差值哈希：灰度 → 9×8 → 比较每行相邻像素。

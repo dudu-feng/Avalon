@@ -25,6 +25,10 @@ const MENTION_OPTIONS = [
   { value: 'true', label: '必须 @ 机器人' },
   { value: 'false', label: '群内任何消息都响应' },
 ];
+const THINKING_OPTIONS = [
+  { value: 'false', label: '关闭（默认）' },
+  { value: 'true', label: '开启' },
+];
 const SESSION_MODES = [
   { value: 'isolated', label: '每个聊天单独排队' },
   { value: 'unified', label: '所有飞书聊天一起排队' },
@@ -236,6 +240,12 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
             onChange={(v) => patch('group_require_mention', v === 'true')}
           />
           <Dropdown
+            label="展示思考过程 show_thinking"
+            options={THINKING_OPTIONS}
+            value={String(config.show_thinking ?? false)}
+            onChange={(v) => patch('show_thinking', v === 'true')}
+          />
+          <Dropdown
             label="当前会话自动附件回复 reply_attachments"
             options={[{ value: 'false', label: '关闭' }, { value: 'true', label: '开启' }]}
             value={String(config.reply_attachments ?? false)}
@@ -261,6 +271,13 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
             onChange={(e) => patch('image_ack_text', e.currentTarget.value)}
           />
         </div>
+        <p className={styles.hint}>
+          展示思考过程默认关闭。开启后，私聊与群聊中的触发者都会看到模型返回的思考、工具调用和结果，
+          不区分主人与非主人；关闭时只发送回复正文和必要提示。修改后保存并重新连接飞书生效。
+        </p>
+        <p className={styles.hint}>
+          群聊中的回复会引用触发它的那条消息。
+        </p>
         <p className={styles.hint}>
           飞书尚未绑定主人时，请先用自己的账号私聊机器人。首位符合准入条件的私聊者会自动绑定，
           白名单留空时所有人均可通过准入。绑定后可在「设置 → 通讯录」核对、更正或补填。

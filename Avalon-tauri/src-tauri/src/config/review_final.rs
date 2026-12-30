@@ -224,15 +224,80 @@ fn wecom_old_config_is_disabled_and_validation_checks_only_enabled_credentials()
     let mut cfg: AppConfig = old.try_into().unwrap();
     assert_eq!(cfg.wecom, WecomConfig::default());
     assert!(!cfg.wecom.is_ready());
-    assert!(!loader::validate(&cfg).iter().any(|warning| warning.contains("企业微信")));
+    assert!(!loader::validate(&cfg)
+        .iter()
+        .any(|warning| warning.contains("企业微信")));
     cfg.wecom.enabled = true;
-    assert_eq!(loader::validate(&cfg).iter().filter(|warning| warning.contains("企业微信")).count(), 2);
+    assert_eq!(
+        loader::validate(&cfg)
+            .iter()
+            .filter(|warning| warning.contains("企业微信"))
+            .count(),
+        2
+    );
     cfg.wecom.bot_id = "bot".into();
     cfg.wecom.secret = " ".into();
     assert!(!cfg.wecom.is_ready());
     cfg.wecom.secret = "synthetic-secret".into();
     assert!(cfg.wecom.is_ready());
-    assert!(!loader::validate(&cfg).iter().any(|warning| warning.contains("企业微信")));
+    assert!(!loader::validate(&cfg)
+        .iter()
+        .any(|warning| warning.contains("企业微信")));
+}
+
+#[test]
+fn wecom_display_setting_defaults_off_round_trips_and_legacy_scope_fields_are_ignored() {
+    let old: WecomConfig = serde_json::from_value(serde_json::json!({
+        "enabled": true, "bot_id": "synthetic_bot", "secret": "synthetic_secret"
+    }))
+    .unwrap();
+    assert!(!old.show_thinking);
+    let legacy: WecomConfig = toml::from_str(
+        r#"
+enabled = true
+bot_id = "synthetic_bot"
+secret = "synthetic_secret"
+access_bot_id = "synthetic_bot"
+allowed_users = ["member"]
+allowed_groups = ["room"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(legacy, old);
+    let serialized = toml::to_string(&legacy).unwrap();
+    assert!(!serialized.contains("access_bot_id"));
+    assert!(!serialized.contains("allowed_users"));
+    assert!(!serialized.contains("allowed_groups"));
+    let mut next = old.clone();
+    next.show_thinking = true;
+    assert!(!old.reply_attachments);
+    next.reply_attachments = true;
+    assert!(old.same_connection(&next));
+    let restored: WecomConfig = toml::from_str(&toml::to_string(&next).unwrap()).unwrap();
+    assert!(restored.show_thinking && restored.reply_attachments);
+    next.bot_id.push_str("_other");
+    assert!(!old.same_connection(&next));
+    next = old.clone();
+    next.secret.push_str("_other");
+    assert!(!old.same_connection(&next));
+    next = old.clone();
+    next.enabled = false;
+    assert!(!old.same_connection(&next));
+}
+
+#[test]
+fn feishu_display_setting_defaults_off_and_round_trips() {
+    let old: FeishuConfig =
+        serde_json::from_value(serde_json::json!({"enabled": true, "app_id": "cli_fixture"}))
+            .unwrap();
+    assert!(!old.show_thinking);
+    let mut next = old.clone();
+    next.show_thinking = true;
+    let restored: FeishuConfig =
+        serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+    assert!(restored.show_thinking);
+    let serialized = toml::to_string(&restored).unwrap();
+    assert!(serialized.contains("show_thinking = true"));
 }
 
 #[test]
@@ -332,16 +397,29 @@ fn review_console_reload_unchanged_should_remain_ready() {
 fn auto_inbound_config_directory_is_discovered_without_settings_writes() {
     let f = Fixture::new();
     let legacy = crate::channel::common::inbound::InboundStore::new(&f.root);
-    assert!(legacy.claim("qq", "test-app", "private", "chat", "old").unwrap());
+    assert!(legacy
+        .claim("qq", "test-app", "private", "chat", "old")
+        .unwrap());
     let mut cfg = f.cfg.clone();
     cfg.qq.enabled = true;
     let store = ConfigStore::from_config(cfg);
     let data = store.get().data_root();
-    assert!(store.editable().runtime_status.unwrap().inbound_storage_error.is_none());
+    assert!(store
+        .editable()
+        .runtime_status
+        .unwrap()
+        .inbound_storage_error
+        .is_none());
     assert!(!data.join("channels").exists());
-    assert!(!store.inbound_store().claim("qq", "test-app", "private", "chat", "old").unwrap());
+    assert!(!store
+        .inbound_store()
+        .claim("qq", "test-app", "private", "chat", "old")
+        .unwrap());
     assert!(data.join("channels/inbound-layout-v2.json").is_file());
-    assert!(store.inbound_store().claim("qq", "test-app", "private", "chat", "new").unwrap());
+    assert!(store
+        .inbound_store()
+        .claim("qq", "test-app", "private", "chat", "new")
+        .unwrap());
     store.ensure_ready().unwrap();
 }
 
@@ -354,13 +432,21 @@ fn auto_inbound_storage_problem_stays_in_channel_status() {
     fs::write(&path, b"damaged").unwrap();
     let mut cfg = f.cfg.clone();
     cfg.qq.enabled = true;
-    let status = ConfigStore::from_config(cfg.clone()).editable().runtime_status.unwrap();
+    let status = ConfigStore::from_config(cfg.clone())
+        .editable()
+        .runtime_status
+        .unwrap();
     assert!(status.inbound_storage_error.unwrap().contains("损坏"));
     assert!(!status.recovery_required && status.message.is_empty());
     cfg.qq.enabled = false;
     cfg.feishu.enabled = false;
     let store = ConfigStore::from_config(cfg);
-    assert!(store.editable().runtime_status.unwrap().inbound_storage_error.is_none());
+    assert!(store
+        .editable()
+        .runtime_status
+        .unwrap()
+        .inbound_storage_error
+        .is_none());
     store.ensure_ready().unwrap();
     assert_eq!(fs::read(path).unwrap(), b"damaged");
 }

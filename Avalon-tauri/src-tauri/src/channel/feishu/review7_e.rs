@@ -177,7 +177,7 @@ async fn pump_events(site: &Site, events: Vec<EngineEvent>) -> PumpResult {
         tx.send(event).unwrap();
     }
     drop(tx);
-    pump(site.api.clone(), "oc_private".into(), rx).await
+    pump(site.api.clone(), "oc_private".into(), None, false, rx).await
 }
 
 fn text_posts(log: &[Request]) -> Vec<&Request> {

@@ -85,6 +85,8 @@ pub enum FileSource {
     Feishu,
     /// QQ 渠道下载
     Qq,
+    /// 企业微信渠道下载
+    Wecom,
     /// Agent 生成（绘图、表情包、桌宠素材）
     Generated,
     /// Agent 从网络下载
@@ -102,6 +104,7 @@ impl FileSource {
             Self::Upload => "up",
             Self::Feishu => "fs",
             Self::Qq => "qq",
+            Self::Wecom => "wx",
             Self::Generated => "gen",
             Self::Web => "web",
             Self::Clipboard => "clip",
@@ -116,6 +119,7 @@ impl FileSource {
             "upload" | "up" => Some(Self::Upload),
             "feishu" | "fs" => Some(Self::Feishu),
             "qq" => Some(Self::Qq),
+            "wecom" | "wx" => Some(Self::Wecom),
             "generated" | "gen" => Some(Self::Generated),
             "web" => Some(Self::Web),
             "clipboard" | "clip" => Some(Self::Clipboard),

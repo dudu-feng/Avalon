@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-use crate::channel::contact::ContactStore;
+use crate::channel::contact::{ContactStore, OwnerContact};
 use crate::config::{FeishuConfig, QqConfig, WecomConfig};
 use crate::engine::Engine;
 use crate::heart::{EventLevel, Heart, HeartEventKind};
@@ -197,7 +197,7 @@ pub struct ChannelManager {
     feishu: ChannelState,
     qq: ChannelState,
     wecom: ChannelState,
-    wecom_runtime: Mutex<Option<Arc<wecom::Runtime>>>,
+    wecom_handle: Arc<wecom::WecomHandle>,
     wecom_rates: Arc<wecom::Rates>,
     wecom_closing: Mutex<Option<Running>>,
     http: reqwest::Client,
@@ -213,6 +213,7 @@ impl ChannelManager {
     pub fn new(
         handle: Arc<FeishuHandle>,
         qq_handle: Arc<QqHandle>,
+        wecom_handle: Arc<wecom::WecomHandle>,
         contacts: Arc<ContactStore>,
         heart: Arc<Heart>,
     ) -> Self {
@@ -226,7 +227,7 @@ impl ChannelManager {
             feishu: ChannelState::new(ChannelKind::Feishu, heart.clone()),
             qq: ChannelState::new(ChannelKind::Qq, heart.clone()),
             wecom: ChannelState::new(ChannelKind::Wecom, heart),
-            wecom_runtime: Mutex::new(None),
+            wecom_handle,
             wecom_rates: Arc::new(Default::default()),
             wecom_closing: Mutex::new(None),
             http,
@@ -357,10 +358,19 @@ impl ChannelManager {
             .transition
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut slot = self.wecom_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .wecom_handle
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(runtime) = slot.as_ref() {
+            runtime
+                .show_thinking
+                .store(config.show_thinking, Ordering::Release);
+        }
         if slot
             .as_ref()
-            .is_some_and(|r| r.config == config && r.instance.is_current())
+            .is_some_and(|r| r.config.same_connection(&config) && r.instance.is_current())
             && self.wecom.status().is_active()
         {
             return Ok(());
@@ -423,7 +433,8 @@ impl ChannelManager {
 
     pub fn wecom_binding(&self, bot: &str) -> wecom::WecomBinding {
         if let Some(runtime) = self
-            .wecom_runtime
+            .wecom_handle
+            .runtime
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -443,17 +454,66 @@ impl ChannelManager {
         }
     }
     pub fn wecom_pair(&self, bot: &str) -> Result<wecom::WecomBinding, String> {
-        let slot = self.wecom_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = self
+            .wecom_handle
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let runtime = slot
             .as_ref()
             .filter(|r| r.config.bot_id == bot)
             .ok_or("请先保存配置并连接企业微信")?;
         runtime.pair().map_err(|e| e.to_string())
     }
+    pub fn wecom_show_thinking(&self, enabled: bool) {
+        if let Some(runtime) = self
+            .wecom_handle
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            runtime.show_thinking.store(enabled, Ordering::Release);
+        }
+    }
+
+    pub fn reload_contacts(&self) -> anyhow::Result<()> {
+        let slot = self
+            .wecom_handle
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(runtime) => runtime.reload_contacts(),
+            None => self.contacts.reload(),
+        }
+    }
+
+    pub fn wecom_update_owner(
+        &self,
+        bot: &str,
+        user: &str,
+        name: &str,
+    ) -> Result<OwnerContact, String> {
+        let slot = self
+            .wecom_handle
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(runtime) = slot.as_ref().filter(|r| r.config.bot_id == bot) {
+            runtime.update_owner(user, name).map_err(|e| e.to_string())
+        } else {
+            self.contacts
+                .update_wecom_owner(bot, user, name)
+                .map_err(|e| e.to_string())
+        }
+    }
+
     pub fn wecom_unbind(&self) -> Result<(), String> {
         // 先撤销现有运行，重新绑定相同用户也不能复用旧票据。
         if let Some(runtime) = self
-            .wecom_runtime
+            .wecom_handle
+            .runtime
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -492,7 +552,8 @@ impl ChannelManager {
         if kind != ChannelKind::Wecom {
             running.task.abort();
         } else if let Some(runtime) = self
-            .wecom_runtime
+            .wecom_handle
+            .runtime
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()

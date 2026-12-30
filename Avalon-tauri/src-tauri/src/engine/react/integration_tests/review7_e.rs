@@ -65,6 +65,124 @@ fn messages(log: &[Request]) -> Vec<&Request> {
         .collect()
 }
 
+fn group_event() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "header":{"event_type":"im.message.receive_v1","event_id":"event_group"},
+        "event":{
+            "sender":{"sender_type":"user","sender_id":{"open_id":"ou_owner"}},
+            "message":{
+                "message_id":"om_group_request","chat_id":"oc_group","chat_type":"group",
+                "message_type":"text","content":"{\"text\":\"@_user_1 synthetic group request\"}",
+                "mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"}}]
+            }
+        }
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn feishu_group_process_card_is_shown_to_non_owner_when_enabled() {
+    let site = Site::new().await;
+    let f = Fixture::new(&site.listener);
+    let e = engine(&f);
+    let mut cfg = f.config.get().feishu;
+    cfg.processing_reaction.clear();
+    cfg.queued_reaction.clear();
+    cfg.done_reaction.clear();
+    cfg.failed_reaction.clear();
+    cfg.group_require_mention = true;
+    cfg.show_thinking = true;
+    let h = MessageHandler::new(
+        e.clone(),
+        site.api.clone(),
+        cfg,
+        "ou_bot".into(),
+        f.contacts.clone(),
+    );
+    let event = serde_json::to_vec(&json!({
+        "header":{"event_type":"im.message.receive_v1","event_id":"event_group_guest"},
+        "event":{
+            "sender":{"sender_type":"user","sender_id":{"open_id":"ou_guest"}},
+            "message":{
+                "message_id":"om_group_request","chat_id":"oc_group","chat_type":"group",
+                "message_type":"text","content":"{\"text\":\"@_user_1 synthetic group request\"}",
+                "mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"}}]
+            }
+        }
+    }))
+    .unwrap();
+    assert!(!f.contacts.is_owner("feishu", "ou_guest"));
+    let (_, log) = site
+        .serve(h.handle(event), |request| {
+            if request.path.ends_with("completions") {
+                Reply::Model(
+                    json!({"reasoning_content":"guest thought","content":"guest reply"}),
+                    "stop",
+                )
+            } else {
+                good()
+            }
+        })
+        .await;
+    assert!(messages(&log).is_empty());
+    assert!(log
+        .iter()
+        .any(|request| request.path.ends_with("/cardkit/v1/cards")));
+    let replies: Vec<_> = log
+        .iter()
+        .filter(|r| r.path == "/open-apis/im/v1/messages/om_group_request/reply")
+        .collect();
+    assert_eq!(replies.len(), 2, "过程卡片与正文都引用同一条触发消息");
+    assert!(replies.iter().any(|request| request.body["content"]
+        .as_str()
+        .is_some_and(|content| content.contains("card_id"))));
+    assert!(replies.iter().any(|request| request.body["content"]
+        .as_str()
+        .is_some_and(|content| content.contains("guest reply"))));
+    assert_eq!(e.pending_count(), 0);
+}
+
+#[tokio::test]
+async fn feishu_group_reply_quotes_the_triggering_message() {
+    let site = Site::new().await;
+    let f = Fixture::new(&site.listener);
+    let e = engine(&f);
+    let mut cfg = f.config.get().feishu;
+    cfg.processing_reaction.clear();
+    cfg.queued_reaction.clear();
+    cfg.done_reaction.clear();
+    cfg.failed_reaction.clear();
+    cfg.group_require_mention = true;
+    cfg.show_thinking = false;
+    let h = MessageHandler::new(
+        e.clone(),
+        site.api.clone(),
+        cfg,
+        "ou_bot".into(),
+        f.contacts.clone(),
+    );
+    let (_, log) = site
+        .serve(h.handle(group_event()), |request| {
+            if request.path.ends_with("completions") {
+                Reply::Model(json!({"content":"group reply"}), "stop")
+            } else {
+                good()
+            }
+        })
+        .await;
+    assert!(messages(&log).is_empty(), "群聊不应再按 chat_id 直接发消息");
+    let replies: Vec<_> = log
+        .iter()
+        .filter(|r| r.path == "/open-apis/im/v1/messages/om_group_request/reply")
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0]
+        .body["content"]
+        .as_str()
+        .is_some_and(|content| content.contains("group reply")));
+    assert!(replies[0].body.get("receive_id").is_none());
+    assert_eq!(e.pending_count(), 0);
+}
+
 #[tokio::test]
 async fn feishu_empty_last_round_does_not_repeat_tool_round_text() {
     let site = Site::new().await;
@@ -209,6 +327,7 @@ async fn delivery_before_blocked_maintenance(compression: bool, unknown_receipt:
     let site = Site::new().await;
     let f = Fixture::with_config(&site.listener, |cfg| {
         cfg.feishu.enabled = true;
+        cfg.feishu.show_thinking = true;
         cfg.feishu.reply_attachments = true;
         cfg.models[0].context_window = Some(100_000);
         cfg.models[0].max_output_tokens = Some(512);

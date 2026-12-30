@@ -68,6 +68,11 @@ impl IncomingMessage {
         })
     }
 
+    /// 群聊回复引用对应的触发消息；私聊和无效消息 ID 继续按会话发送。
+    fn reply_anchor(&self) -> Option<&str> {
+        (self.is_group() && valid_message_id(&self.message_id)).then_some(self.message_id.as_str())
+    }
+
     /// 会话 key，直接决定 data/memory/session/current/<key>.json
     fn channel_key(&self, mode: FeishuSessionMode) -> String {
         match mode {
@@ -189,6 +194,13 @@ impl MessageHandler {
         self.slots.slot(channel)
     }
 
+    async fn reply_text(&self, msg: &IncomingMessage, text: &str) -> Result<String> {
+        match msg.reply_anchor() {
+            Some(message_id) => self.api.reply_text_to(message_id, text).await,
+            None => self.api.send_text(&msg.chat_id, text).await,
+        }
+    }
+
     /// 处理一条原始事件。内部吞掉所有错误，只打日志 —— 单条消息失败不该影响长连接
     pub async fn handle(&self, payload: Vec<u8>) {
         if let Err(e) = self.instance.scope(self.try_handle(payload)).await {
@@ -243,8 +255,7 @@ impl MessageHandler {
             // 图片资源在准入之后才下载：没资格的人不该触发网络请求
             "image" if msg.image_key.is_some() => {}
             _ => {
-                self.api
-                    .send_text(&msg.chat_id, "目前只能处理文本和图片消息哦。")
+                self.reply_text(&msg, "目前只能处理文本和图片消息哦。")
                     .await?;
                 return Ok(());
             }
@@ -283,8 +294,7 @@ impl MessageHandler {
             Ok(path) => path,
             Err(e) => {
                 log::warn!(target: "feishu", "图片下载失败: {e:#}");
-                self.api
-                    .send_text(&msg.chat_id, &format!("图片接收失败：{e:#}"))
+                self.reply_text(&msg, &format!("图片接收失败：{e:#}"))
                     .await?;
                 return Ok(());
             }
@@ -298,7 +308,7 @@ impl MessageHandler {
             .push(pending_key, path, Instant::now());
 
         if ask {
-            if let Err(e) = self.api.send_text(&msg.chat_id, ack).await {
+            if let Err(e) = self.reply_text(&msg, ack).await {
                 log::warn!(target: "feishu", "发送图片确认文本失败: {e:#}");
             }
         }
@@ -334,11 +344,7 @@ impl MessageHandler {
             // 优先只打表情：群里连发时逐条回「排队太多」会把会话刷爆。
             // 表情打不上（没权限）才退回发文本，否则用户就完全没有反馈了
             if !mark.set(&cfg.rejected_reaction).await {
-                self.api
-                    .send_text(
-                        &msg.chat_id,
-                        "我这边排队的消息有点多，等我忙完这几条再来吧。",
-                    )
+                self.reply_text(&msg, "我这边排队的消息有点多，等我忙完这几条再来吧。")
                     .await?;
             }
             return Ok(());
@@ -454,8 +460,14 @@ impl MessageHandler {
         let (tx, rx) = mpsc::unbounded_channel::<EngineEvent>();
         let (done_tx, mut done_rx) = mpsc::channel::<DesktopDelivery>(1);
         let mut done_tx = Some(done_tx);
-        let pump =
-            tauri::async_runtime::spawn(stream::pump(self.api.clone(), msg.chat_id.clone(), rx));
+        let reply_to = msg.reply_anchor().map(str::to_owned);
+        let pump = tauri::async_runtime::spawn(stream::pump(
+            self.api.clone(),
+            msg.chat_id.clone(),
+            reply_to,
+            self.config.show_thinking,
+            rx,
+        ));
 
         let run = self.engine.run_with_input_cancelled(
             input,
@@ -505,16 +517,13 @@ impl MessageHandler {
         }
 
         if let Err(e) = &run_result {
-            // 正文一条都没发出去的话，错误就只躺在折叠面板里没人看得见。
-            if !sent_any {
-                self.api
-                    .send_text(&msg.chat_id, &format!("处理出错了：{e}"))
-                    .await?;
+            // 正文一条都没发出去的话，错误就只躺在折叠面板里没人看得见；
+            // 关闭过程展示时没有面板，也要把错误发给用户。
+            if !sent_any || !self.config.show_thinking {
+                self.reply_text(&msg, &format!("处理出错了：{e}")).await?;
             }
         } else if empty_output {
-            self.api
-                .send_text(&msg.chat_id, "（这次没有产出内容）")
-                .await?;
+            self.reply_text(&msg, "（这次没有产出内容）").await?;
         }
         run_result?;
         if text.unknown > 0 {
@@ -699,6 +708,25 @@ mod pending_tests {
         assert_eq!(origin.chat_id.as_deref(), Some("oc_private"));
         assert_eq!(origin.chat_type.as_deref(), Some("p2p"));
         assert!(origin.extra.is_empty());
+    }
+
+    #[test]
+    fn group_replies_use_reply_anchor_only_for_valid_group_message_ids() {
+        assert_eq!(
+            incoming("oc_group", Some("group"), "om_original").reply_anchor(),
+            Some("om_original")
+        );
+        assert_eq!(
+            incoming("oc_private", Some("p2p"), "om_original").reply_anchor(),
+            None
+        );
+        assert_eq!(
+            incoming("oc_group", None, "om_original").reply_anchor(),
+            None
+        );
+        for id in ["", "om_", "om_../reply", "om_ whitespace"] {
+            assert_eq!(incoming("oc_group", Some("group"), id).reply_anchor(), None);
+        }
     }
 
     #[test]

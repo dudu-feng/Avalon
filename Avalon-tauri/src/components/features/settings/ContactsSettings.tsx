@@ -2,18 +2,24 @@ import { useEffect, useState } from 'react';
 import { Button, Card, ConfirmDialog, Input, Modal } from '../../ui';
 import { deleteContact, listContacts, reloadContacts, updateContact, updateOwner } from '../../../lib/contactApi';
 import type { Contact, ContactStatus, OwnerContact } from '../../../types/contact';
-import { getWecomBinding } from '../../../lib/channelApi';
-import type { WecomBinding } from '../../../types/config';
 import styles from './ContactsSettings.module.css';
 
 const PROFILE_MAX_CHARS = 4000;
 
-/** 主人区固定展示渠道；企微只读，由渠道面板执行配对。 */
+/** 主人区固定展示渠道；企业微信首次绑定由渠道面板配对。 */
 const OWNER_CHANNELS = [
   { key: 'feishu', label: '飞书' },
   { key: 'qq', label: 'QQ' },
   { key: 'wecom', label: '企业微信' },
 ] as const;
+
+function ownerAccountId(key: string, owner: OwnerContact): string {
+  if (key !== 'wecom') return owner.id.replace(/^(feishu|qq):/, '');
+  if (owner.bot_id === undefined) return owner.id;
+  // 长度是 UTF-8 字节数，Bot ID 和 userid 均可能包含冒号。
+  const prefix = `wecom:${new TextEncoder().encode(owner.bot_id).length}:${owner.bot_id}:`;
+  return owner.id.startsWith(prefix) ? owner.id.slice(prefix.length) : owner.id;
+}
 
 /**
  * 渠道通讯录管理：主人展示 / 更正，用户列表、搜索、编辑画像、删除。
@@ -25,7 +31,6 @@ const OWNER_CHANNELS = [
 export function ContactsSettings() {
   const [users, setUsers] = useState<Contact[]>([]);
   const [owners, setOwners] = useState<Record<string, OwnerContact>>({});
-  const [wecomBinding, setWecomBinding] = useState<WecomBinding | null>(null);
   const [total, setTotal] = useState(0);
   const [status, setStatus] = useState<ContactStatus | null>(null);
   const [recovering, setRecovering] = useState(false);
@@ -42,7 +47,7 @@ export function ContactsSettings() {
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState<Contact | null>(null);
 
-  const [editingOwner, setEditingOwner] = useState<{ key: string; label: string } | null>(null);
+  const [editingOwner, setEditingOwner] = useState<{ key: string; label: string; owner?: OwnerContact } | null>(null);
   const [draftOwnerId, setDraftOwnerId] = useState('');
   const [draftOwnerName, setDraftOwnerName] = useState('');
   const [savingOwner, setSavingOwner] = useState(false);
@@ -54,12 +59,8 @@ export function ContactsSettings() {
         setLoading(true);
         setError(null);
         try {
-          const [res, binding] = await Promise.all([
-            listContacts(query),
-            getWecomBinding().catch(() => null),
-          ]);
+          const res = await listContacts(query);
           if (!alive) return;
-          setWecomBinding(binding);
           setUsers(res.users);
           setOwners(res.owners ?? {});
           setTotal(res.total);
@@ -119,17 +120,17 @@ export function ContactsSettings() {
   }
 
   function openOwnerEdit(key: string, label: string, owner?: OwnerContact) {
-    if (key === 'wecom') return;
-    setEditingOwner({ key, label });
-    // 展示时带渠道前缀，编辑框里只放裸 id，避免用户手动前缀写错
-    setDraftOwnerId(owner ? owner.id.replace(/^(feishu|qq):/, '') : '');
+    if (key === 'wecom' && !owner) return;
+    setEditingOwner({ key, label, owner });
+    // 编辑框只放渠道账号，企微严格按记录中的机器人范围移除规范前缀。
+    setDraftOwnerId(owner ? ownerAccountId(key, owner) : '');
     setDraftOwnerName(owner?.name ?? '');
     setError(null);
     setNotice(null);
   }
 
   async function handleSaveOwner() {
-    if (!editingOwner || editingOwner.key === 'wecom' || !draftOwnerId.trim() || recoveryRequired) return;
+    if (!editingOwner || (editingOwner.key === 'wecom' && !editingOwner.owner) || !draftOwnerId.trim() || recoveryRequired) return;
     setSavingOwner(true);
     setError(null);
     setNotice(null);
@@ -194,9 +195,7 @@ export function ContactsSettings() {
           </Button>
         </div>
         {OWNER_CHANNELS.map(({ key, label }) => {
-          const owner = key === 'wecom'
-            ? wecomBinding?.bound ? { id: wecomBinding.owner_id ?? '暂不可用', name: '已绑定主人' } : undefined
-            : owners[key];
+          const owner = owners[key];
           return (
             <div key={key} className={styles.ownerRow}>
               <span className={styles.ownerLabel}>{label}</span>
@@ -204,29 +203,30 @@ export function ContactsSettings() {
                 {owner ? (
                   <>
                     <span className={styles.name}>{owner.name || '未获取昵称'}</span>
-                    <span className={styles.id}>{owner.id}</span>
+                    <span className={styles.id}>{key === 'wecom' ? `账号：${ownerAccountId(key, owner)}` : owner.id}</span>
+                    {key === 'wecom' && <span className={styles.id}>机器人范围：{owner.bot_id ?? '未记录'}</span>}
                   </>
                 ) : (
                   <span className={styles.ownerEmpty}>
                     {key === 'wecom'
-                      ? wecomBinding ? '未绑定 · 请到上方企业微信面板配对' : '绑定状态暂不可用 · 请到上方企业微信面板查看'
+                      ? '未绑定 · 请到上方企业微信面板获取配对码'
                       : recoveryRequired || status?.pending_owner_channels?.includes(key)
                         ? '待恢复 · 暂停其他身份首次绑定，请核对旧主人后重启或手动补填'
                         : '未绑定 · 请先用自己的账号私聊机器人'}
                   </span>
                 )}
               </div>
-              {key === 'wecom' ? (
-                <span className={styles.hint}>只读 · 请到上方企业微信面板解绑或配对</span>
-              ) : (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={recoveryRequired || loading || recovering}
-                  onClick={() => openOwnerEdit(key, label, owner)}
-                >
-                  {owner ? '更正' : '补填'}
-                </Button>
+              {(key !== 'wecom' || owner) && (
+                <div className={styles.actions}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={recoveryRequired || loading || recovering || savingOwner}
+                    onClick={() => openOwnerEdit(key, label, owner)}
+                  >
+                    {owner ? '更正' : '补填'}
+                  </Button>
+                </div>
               )}
             </div>
           );
@@ -234,7 +234,7 @@ export function ContactsSettings() {
         <p className={styles.hint}>
           {recoveryRequired
             ? '恢复完成前不会接受新的主人绑定，也不会覆盖原始通讯录。'
-            : '飞书与 QQ 分别绑定，首位符合准入条件的私聊者会自动绑定为主人。私聊后点击「刷新绑定」核对结果；账号有误时点「更正」，缺少绑定时可手动「补填」。企业微信仅通过上方渠道面板的一次性配对码绑定。'}
+            : '飞书与 QQ 分别绑定，首位符合准入条件的私聊者会自动绑定为主人。私聊后点击「刷新绑定」核对结果；账号有误时点「更正」，缺少绑定时可手动「补填」。企业微信首次绑定须到上方渠道面板获取一次性配对码；仅可更正当前已保存机器人的现有主人，机器人范围不可修改。旧机器人的记录请到上方企业微信面板解绑，再重新配对。'}
         </p>
       </div>
 
@@ -333,7 +333,9 @@ export function ContactsSettings() {
         open={Boolean(editingOwner)}
         onClose={() => !savingOwner && setEditingOwner(null)}
         title={editingOwner ? `更正${editingOwner.label}主人` : '更正主人'}
-        description="填写正确的渠道账号 ID 后保存。主人权限、默认主动推送和主人私聊附件回复都将使用更新后的账号。"
+        description={editingOwner?.key === 'wecom'
+          ? '仅可更正当前已保存机器人的现有主人账号和昵称，机器人范围不可修改。旧机器人的记录请到上方企业微信面板解绑后重新配对。保存后主人权限将使用更新后的账号。'
+          : '填写正确的渠道账号 ID 后保存。主人权限、默认主动推送和主人私聊附件回复都将使用更新后的账号。'}
         width={520}
         footer={
           <>
@@ -353,10 +355,13 @@ export function ContactsSettings() {
           </>
         }
       >
+        {editingOwner?.key === 'wecom' && (
+          <Input label="机器人范围 Bot ID（只读）" value={editingOwner.owner?.bot_id ?? ''} readOnly />
+        )}
         <Input
           label="主人 id"
           value={draftOwnerId}
-          placeholder="ou_xxx / openid"
+          placeholder={editingOwner?.key === 'wecom' ? 'userid' : 'ou_xxx / openid'}
           onChange={(e) => setDraftOwnerId(e.currentTarget.value)}
         />
         <Input

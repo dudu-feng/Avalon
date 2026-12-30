@@ -13,6 +13,7 @@ mod review7_c;
 mod review7_d;
 mod review7_e;
 mod review7_f;
+mod wecom;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -40,23 +41,29 @@ async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is
     let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"synthetic-bot",
         "chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}));
     let run = RunContext::new("wecom-local", origin.clone(), super::super::ReplyTarget::Wecom {
-        bot_id: "synthetic-bot".into(), chat_id: "user".into(), message_id: "msg".into(),
+        bot_id: "synthetic-bot".into(), chat_type: "single".into(), chat_id: "user".into(), message_id: "msg".into(),
     });
     let tools = FixtureTools::default();
     let (_stop, mut cancel) = watch::channel(false);
     let mut done = None;
-    let mut event = |event| if let EngineEvent::Done { result, .. } = event { done = Some(result.message); };
+    let mut thoughts = Vec::new();
+    let mut event = |event| match event {
+        EngineEvent::ThoughtDelta { delta } => thoughts.push(delta),
+        EngineEvent::Done { result, .. } => done = Some(result.message),
+        _ => {}
+    };
     let work = run_loop(UserInput::plain("合成问题"), &run, &f.config, &f.llm, &f.prompt,
         &tools, f.session.as_ref(), &f.usage, &f.vision, &f.contacts,
         &f.history_projection, &mut cancel, &mut event);
     let serve = async {
         for (delta, finish) in [
-            (json!({"content":"第一段", "tool_calls":[sse_tool_call(0,"first","read_file",json!({"path":"fast"}))]}), "tool_calls"),
+            (json!({"reasoning":"合成首段思考", "tool_calls":[sse_tool_call(0,"first","read_file",json!({"path":"fast"}))]}), "tool_calls"),
             (json!({"content":"第二段", "tool_calls":[sse_tool_call(0,"second","read_file",json!({"path":"fast"}))]}), "tool_calls"),
             (json!({"content":"最终正文"}), "stop"),
         ] {
             let (stream, request) = read_request(&provider).await;
             let wire = request.to_string();
+            assert!(!wire.contains("合成首段思考"));
             for private in ["req_id", "stream_id", "synthetic-secret-marker"] {
                 assert!(!wire.contains(private), "模型请求不能包含渠道私有字段");
             }
@@ -65,9 +72,13 @@ async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) }).await.unwrap();
     assert_eq!(result.unwrap(), RunOutcome::Completed);
-    assert_eq!(done.as_deref(), Some("第一段第二段最终正文"));
+    assert_eq!(done.as_deref(), Some("第二段最终正文"));
+    assert_eq!(thoughts, ["合成首段思考"]);
     let disk = f.on_disk();
     assert_eq!(disk.messages.len(), 6);
+    assert!(matches!(&disk.messages[1], Message::Assistant {
+        reasoning_content: Some(text), content, tool_calls: Some(_), ..
+    } if text == "合成首段思考" && content.is_empty()));
     let turn_wire = std::fs::read_to_string(f.config.get().session_path().join("current/main.json")).unwrap();
     assert!(!turn_wire.contains("req_id") && !turn_wire.contains("stream_id") && !turn_wire.contains("synthetic-secret-marker"));
     let target = || crate::session::RecallTarget::Arguments { tool_call_id: "first", run_id: Some("wecom-local") };
@@ -89,10 +100,10 @@ async fn wecom_queued_revocation_rejects_without_model_calls_or_downgraded_histo
             });
             f.contacts.bind_wecom_owner("synthetic-bot", "user").unwrap();
             let engine = review7_b::engine(&f);
-            let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"external",
+            let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner",
                 "bot_id":"synthetic-bot","chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}));
             let run = RunContext::new("wecom-revoked", origin, super::super::ReplyTarget::Wecom {
-                bot_id: "synthetic-bot".into(), chat_id: "user".into(), message_id: "msg".into(),
+                bot_id: "synthetic-bot".into(), chat_type: "single".into(), chat_id: "user".into(), message_id: "msg".into(),
             });
             let permit = engine.queue.acquire(0).await;
             let mut waiting = std::pin::pin!(engine.run_with_input(UserInput::plain("合成输入"), run.clone(), |_| {}));
@@ -660,6 +671,51 @@ async fn stream_read_timeout_preserves_partial_reply_and_failure_history() {
 }
 
 #[tokio::test]
+async fn model_stream_mixed_line_endings_preserve_first_thought_and_done_ends_read() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = Fixture::new(&provider);
+    let tools = FixtureTools::default();
+    let (_stop, mut cancel) = watch::channel(false);
+    let mut thoughts = Vec::new();
+    let run = f.run(&tools, &mut cancel, |event| {
+        if let EngineEvent::ThoughtDelta { delta } = event {
+            thoughts.push(delta);
+        }
+    });
+    let service = async {
+        let (mut stream, _) = read_request(&provider).await;
+        let frame = |delta: Value, finish: Value| json!({"choices":[{"delta":delta,"finish_reason":finish}]});
+        let role = frame(json!({"role":"assistant"}), Value::Null);
+        let thought = frame(json!({"reasoning_content":"首段", "reasoning":"重复字段"}), Value::Null);
+        let text = frame(json!({"content":"答复"}), json!("stop"));
+        let body = format!("data: {role}\r\n\r\ndata: {thought}\n\ndata: {text}\r\n\r\ndata: [DONE]\n\n");
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}");
+        stream.write_all(response.as_bytes()).await.unwrap();
+        // 保持连接，客户端必须识别协议终点，不能等待 EOF。
+        stream
+    };
+    let (outcome, _open) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run, service)
+    }).await.unwrap();
+    assert_eq!(outcome.unwrap(), RunOutcome::Completed);
+    assert_eq!(thoughts, ["首段"]);
+    assert!(matches!(&f.on_disk().messages[1], Message::Assistant {
+        content, reasoning_content: Some(t), ..
+    } if content == "答复" && t == "首段"));
+}
+
+#[test]
+fn model_request_failure_classes_are_public_and_drop_private_details() {
+    for (status, expected) in [(401, "授权"), (429, "限流"), (504, "超时"), (503, "异常"), (400, "未接受")] {
+        let error = anyhow::Error::new(crate::llm::client::ModelHttpStatus(status));
+        let (reason, code) = model_request_failure(&error);
+        assert_eq!(code, Some(status));
+        assert!(reason.contains(expected));
+        assert_eq!(MessageOrigin::public_run_error(&format!("{reason} private")), reason);
+    }
+}
+
+#[tokio::test]
 async fn first_response_disconnect_keeps_streamed_content_and_question() {
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = Fixture::new(&provider);
@@ -696,7 +752,7 @@ async fn first_response_disconnect_keeps_streamed_content_and_question() {
     assert!(
         matches!(&disk.messages[1],Message::Assistant {reasoning_content:Some(thought),..} if thought=="分析中")
     );
-    assert_failed_reply(&fixture, "尚未完成的回答", "模型请求失败");
+    assert_failed_reply(&fixture, "尚未完成的回答", "模型请求失败，读取响应流时中断");
 }
 
 #[tokio::test]
@@ -728,6 +784,7 @@ async fn failed_first_model_request_keeps_the_question_and_failure() {
     .unwrap();
     let diagnostic = format!("{:#}", result.unwrap_err());
     assert!(diagnostic.contains("LLM 请求失败（HTTP 500）"));
+    assert!(diagnostic.contains("模型服务暂时异常"));
     assert!(!diagnostic.contains("fixture initial failure"));
     let disk = fixture.on_disk();
     assert_eq!(disk.messages.len(), 2);

@@ -202,6 +202,7 @@ fn truncate(s: String, max: usize, suffix: &str) -> String {
 pub struct ProcessCard {
     api: FeishuApi,
     chat_id: String,
+    reply_to: Option<String>,
     open: Option<OpenCard>,
     failures: u32,
 }
@@ -227,9 +228,16 @@ impl ProcessCard {
         Self {
             api,
             chat_id,
+            reply_to: None,
             open: None,
             failures: 0,
         }
+    }
+
+    /// 群聊回复时把卡片作为对触发消息的回复发送，以引用原消息。
+    pub fn with_reply_to(mut self, reply_to: Option<String>) -> Self {
+        self.reply_to = reply_to;
+        self
     }
 
     /// 推一次累积全文。首次调用时才真正创建并发出卡片
@@ -255,7 +263,11 @@ impl ProcessCard {
             }
             CardSubmission::NotAttempted => {
                 // 同一资源只在明确未提交或被拒绝时允许有限重试。
-                match self.api.send_card(&self.chat_id, &card.card_id).await {
+                let sent = match self.reply_to.as_deref() {
+                    Some(message_id) => self.api.reply_card(message_id, &card.card_id).await,
+                    None => self.api.send_card(&self.chat_id, &card.card_id).await,
+                };
+                match sent {
                     Ok(_) => card.submission = CardSubmission::Confirmed,
                     Err(error) => {
                         if error.is::<Unconfirmed>() {
@@ -426,10 +438,12 @@ pub struct PumpResult {
 pub async fn pump(
     api: FeishuApi,
     chat_id: String,
+    reply_to: Option<String>,
+    show_thinking: bool,
     mut rx: mpsc::UnboundedReceiver<EngineEvent>,
 ) -> PumpResult {
     let mut renderer = ProcessRenderer::new();
-    let mut card = ProcessCard::new(api.clone(), chat_id.clone());
+    let mut card = ProcessCard::new(api.clone(), chat_id.clone()).with_reply_to(reply_to.clone());
     let mut message = String::new();
     let mut text = TextProgress::default();
     // Done.result.message 是所有轮次的原样拼接。仅使用已观察增量后的后缀兜底。
@@ -451,7 +465,7 @@ pub async fn pump(
                     // 调工具前、新一轮开始前，先把攒着的正文发出去 ——
                     // 「我先查一下」要出现在工具调用卡片之前，顺序才符合直觉
                     if matches!(ev, EngineEvent::ToolCall { .. } | EngineEvent::RoundStart) {
-                        text.record(flush(&api, &chat_id, &mut message).await);
+                        text.record(flush(&api, &chat_id, reply_to.as_deref(), &mut message).await);
                     }
 
                     match ev {
@@ -462,19 +476,27 @@ pub async fn pump(
                             message.push_str(&delta);
                         },
                         EngineEvent::ThoughtDelta { delta } => {
-                            renderer.push_thought(&delta);
-                            dirty = true;
+                            if show_thinking {
+                                renderer.push_thought(&delta);
+                                dirty = true;
+                            }
                         }
                         EngineEvent::ToolCall { id, tool_name, arguments } => {
-                            renderer.push_tool_call(id, tool_name, arguments);
-                            dirty = true;
+                            if show_thinking {
+                                renderer.push_tool_call(id, tool_name, arguments);
+                                dirty = true;
+                            }
                         }
                         EngineEvent::ToolResult { id, status, result, .. } => {
-                            dirty |= renderer.push_tool_result(&id, status, result);
+                            if show_thinking {
+                                dirty |= renderer.push_tool_result(&id, status, result);
+                            }
                         }
                         EngineEvent::Error { message: m, .. } => {
-                            renderer.push_error(&m);
-                            dirty = true;
+                            if show_thinking {
+                                renderer.push_error(&m);
+                                dirty = true;
+                            }
                         }
                         EngineEvent::Done { result, delivery: committed } => {
                             if message.trim().is_empty() {
@@ -513,8 +535,15 @@ pub async fn pump(
         }
     }
 
+    // 快速结束的轮次也要在开关开启时把已累积的过程推出去。
+    if dirty {
+        if let Err(e) = card.push(&renderer.render()).await {
+            log::warn!(target: "feishu", "过程卡片更新失败: {e:#}");
+        }
+    }
+
     // 最后一轮的正文
-    text.record(flush(&api, &chat_id, &mut message).await);
+    text.record(flush(&api, &chat_id, reply_to.as_deref(), &mut message).await);
 
     PumpResult {
         card,
@@ -527,13 +556,22 @@ pub async fn pump(
 }
 
 /// 清空本轮缓冲，保留确认、拒绝、未提交与回执未知的区别，不自动重发。
-async fn flush(api: &FeishuApi, chat_id: &str, buf: &mut String) -> TextOutcome {
+async fn flush(
+    api: &FeishuApi,
+    chat_id: &str,
+    reply_to: Option<&str>,
+    buf: &mut String,
+) -> TextOutcome {
     let text = buf.trim().to_string();
     buf.clear();
     if text.is_empty() {
         return TextOutcome::Empty;
     }
-    match api.send_markdown(chat_id, &text).await {
+    let sent = match reply_to {
+        Some(message_id) => api.reply_markdown_to(message_id, &text).await,
+        None => api.send_markdown(chat_id, &text).await,
+    };
+    match sent {
         Ok(_) => TextOutcome::Confirmed,
         Err(error) => {
             log::error!(target: "feishu", "正文消息发送失败: {error:#}");
@@ -560,6 +598,142 @@ mod tests {
     use crate::llm::ChatResult;
     use std::sync::Arc;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn group_replies_quote_source_while_private_chat_keeps_chat_send() {
+        use super::review7_e::{good, Site};
+        for (reply_to, expected) in [
+            (
+                Some("om_group_request"),
+                "/open-apis/im/v1/messages/om_group_request/reply",
+            ),
+            (None, "/open-apis/im/v1/messages?receive_id_type=chat_id"),
+        ] {
+            let site = Site::new().await;
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(EngineEvent::Done {
+                result: ChatResult {
+                    message: "group body".into(),
+                    thought: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    model: String::new(),
+                },
+                delivery: None,
+            })
+            .unwrap();
+            drop(tx);
+            let (result, log) = site
+                .serve(
+                    pump(
+                        site.api.clone(),
+                        "oc_chat".into(),
+                        reply_to.map(str::to_owned),
+                        false,
+                        rx,
+                    ),
+                    |_| good(),
+                )
+                .await;
+            assert!(result.sent_any);
+            let posts: Vec<_> = log
+                .iter()
+                .filter(|request| request.path.contains("/im/v1/messages"))
+                .collect();
+            assert_eq!(posts.len(), 1);
+            assert!(posts[0].path.starts_with(expected), "{}", posts[0].path);
+            if reply_to.is_some() {
+                assert!(posts[0].body.get("receive_id").is_none());
+            } else {
+                assert!(!posts[0].path.contains("/reply"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_card_and_tool_output_follow_show_thinking_for_every_triggerer() {
+        use super::review7_e::{good, Site};
+        for show_thinking in [false, true] {
+            let site = Site::new().await;
+            let (tx, rx) = mpsc::unbounded_channel();
+            for event in [
+                EngineEvent::RoundStart,
+                EngineEvent::ThoughtDelta {
+                    delta: "fixture thought".into(),
+                },
+                EngineEvent::ToolCall {
+                    id: "call".into(),
+                    tool_name: "web_search".into(),
+                    arguments: json!({"query": "fixture"}),
+                },
+                EngineEvent::ToolResult {
+                    id: "call".into(),
+                    tool_name: "web_search".into(),
+                    success: true,
+                    result: "fixture result".into(),
+                    artifact: None,
+                    session_id: None,
+                    duration_ms: Some(1),
+                    queue_ms: 0,
+                    status: ToolExecutionStatus::Success,
+                },
+                EngineEvent::Done {
+                    result: ChatResult {
+                        message: "final body".into(),
+                        thought: "fixture thought".into(),
+                        tool_calls: Vec::new(),
+                        usage: Default::default(),
+                        model: String::new(),
+                    },
+                    delivery: None,
+                },
+            ] {
+                tx.send(event).unwrap();
+            }
+            drop(tx);
+            let (renderer_empty, log) = site
+                .serve(
+                    async {
+                        let result = pump(
+                            site.api.clone(),
+                            "oc_group".into(),
+                            Some("om_group_request".into()),
+                            show_thinking,
+                            rx,
+                        )
+                        .await;
+                        let renderer_empty = result.renderer.is_empty();
+                        let content = result.renderer.render();
+                        result.card.finish(&content).await.unwrap();
+                        renderer_empty
+                    },
+                    |_| good(),
+                )
+                .await;
+            assert_eq!(renderer_empty, !show_thinking);
+            let card_requests: Vec<_> = log
+                .iter()
+                .filter(|request| request.path.contains("/cardkit/v1/cards"))
+                .collect();
+            if show_thinking {
+                assert!(card_requests.len() >= 3, "应创建、更新并折叠过程卡片");
+                assert!(log.iter().any(|request| {
+                    request.path == "/open-apis/im/v1/messages/om_group_request/reply"
+                        && request.body["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains("card_id"))
+                }));
+            } else {
+                assert!(card_requests.is_empty());
+            }
+            let replies: Vec<_> = log
+                .iter()
+                .filter(|request| request.path == "/open-apis/im/v1/messages/om_group_request/reply")
+                .collect();
+            assert_eq!(replies.len(), if show_thinking { 2 } else { 1 });
+            assert!(replies.iter().all(|request| !request.path.contains("/messages?")));
+        }
+    }
 
     #[tokio::test]
     async fn attachment_only_done_returns_metadata_without_sending_stale_text() {
@@ -597,7 +771,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            pump(FeishuApi::new(http, &base, token), "oc_private".into(), rx),
+            pump(FeishuApi::new(http, &base, token), "oc_private".into(), None, false, rx),
         )
         .await
         .expect("没有最终正文，pump 不应访问监听地址");
