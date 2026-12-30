@@ -429,8 +429,8 @@ impl CompressedChunk {
         }
         let mut facts: Vec<_> = nonblank(&self.facts).map(str::to_owned).collect();
         facts.extend(nonblank(&self.decisions).map(|d| format!("已决定：{d}")));
+        // 12 个的上限只用于新摘要生成，迁移和后续写回都保留历史关键词。
         let keywords: Vec<_> = nonblank(&self.keywords).collect();
-        anyhow::ensure!(keywords.len() <= 12, "旧关键词超过 12 个，不能无损精简");
         let title: String = title.chars().take(30).collect();
         let mut value = serde_json::json!({
             "schema_version": 3, "chunk": self.chunk, "title": title.trim_end(),

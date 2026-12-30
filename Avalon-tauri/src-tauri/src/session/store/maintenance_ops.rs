@@ -668,6 +668,15 @@ mod tests {
     fn checks_then_publishes_only_changed_originals_and_repeats_without_writes() {
         let f = Fixture::new();
         let main = f.store.current_file();
+        // 旧普通块可能超过新摘要的 12 个关键词限额，主文件和外置块都要无损迁移。
+        let keywords = json!((1..=15).map(|n| format!("旧专名{n}")).collect::<Vec<_>>());
+        let mut session = read(&main);
+        session["compressed"][0]["keywords"] = keywords.clone();
+        write(&main, session);
+        let archived = f.history.join("chunks/1.json");
+        let mut chunk = read(&archived);
+        chunk["keywords"] = keywords.clone();
+        write(&archived, chunk);
         let originals = [
             main.clone(),
             f.history.join("index.json"),
@@ -732,6 +741,8 @@ mod tests {
         );
         let chunk = read(&f.history.join("chunks/1.json"));
         assert_eq!(chunk["schema_version"], 3);
+        assert_eq!(chunk["keywords"], keywords);
+        assert_eq!(after["compressed"][0]["keywords"], keywords);
         assert_eq!(chunk["summary"][0], "摘要".repeat(1200));
         assert_eq!(chunk["summary"][1], "验证结果");
         assert!(chunk.get("source_message_ids").is_none());
@@ -753,6 +764,10 @@ mod tests {
         assert!(repeat.errors.is_empty(), "{:?}", repeat.errors);
         assert_eq!(repeat.changed, 0);
         assert_eq!(repeat.chunks, 2);
+
+        let loaded = f.store.read_current().unwrap();
+        f.store.write_current(&loaded).unwrap();
+        assert_eq!(read(&main)["compressed"][0]["keywords"], keywords);
     }
 
     #[test]
