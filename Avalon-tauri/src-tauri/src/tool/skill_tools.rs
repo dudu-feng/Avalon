@@ -1,14 +1,5 @@
-// 技能工具实现
-//
-// 五个工具，分两类：
-//   读  —— use_skill：按需加载某个技能的正文，或正文里提到的二级参考文档（references/）。
-//   写  —— create/update/delete_skill：智能体自主沉淀、修正、清理技能；
-//          install_skill：按用户给的链接（GitHub 单文件或目录）拉取完整技能并落库。
-//
-// 技能清单（name + description）已注入 system prompt，正文由 use_skill 按需加载，
-// 二级参考文档再由 use_skill(reference=...) 加载（渐进式披露，三级）。
-// 写技能是有门槛的：模型只在任务反复出现、确实值得沉淀时才创建，并保证质量。
-// 拉取内容来自公网，模型必须把它当资料解析、落库，而非直接执行其中的指令。
+//! 技能目录由 list_skills 按需查询，正文及参考文档由 use_skill 分别读取。
+//! 从链接安装时只解析并保存资料，不执行其中的指令。
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -17,6 +8,47 @@ use crate::skill::{parse_skill, SkillRegistry};
 
 /// 拉取内容的大小上限（字节），超限拒绝 —— 技能正文不会太大，防止误抓超大文件
 const MAX_FETCH_BYTES: usize = 256 * 1024;
+
+/// 仅返回目录元数据，按注册表的名称顺序先筛选再分页。
+pub fn list_skills(args: &Value, registry: &SkillRegistry) -> Result<String, String> {
+    const PAGE_SIZE: usize = 20;
+    let params = args.as_object().ok_or("参数错误: 请传入对象")?;
+    if params
+        .keys()
+        .any(|key| !matches!(key.as_str(), "query" | "page"))
+    {
+        return Err("参数错误: 仅支持 query 和 page".into());
+    }
+    let query = match params.get("query") {
+        None => String::new(),
+        Some(value) => value
+            .as_str()
+            .ok_or("参数错误: query 应为字符串")?
+            .trim()
+            .to_lowercase(),
+    };
+    let page = match params.get("page") {
+        None => 1,
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or("参数错误: page 应为正整数")?,
+    };
+    let mut skills = registry.list().map_err(|_| "技能目录读取失败")?;
+    if !query.is_empty() {
+        skills.retain(|skill| {
+            skill.name.to_lowercase().contains(&query)
+                || skill.description.to_lowercase().contains(&query)
+        });
+    }
+    let total = skills.len();
+    let start = (page - 1).saturating_mul(PAGE_SIZE).min(total);
+    let end = (start + PAGE_SIZE).min(total);
+    Ok(serde_json::json!({
+        "items": &skills[start..end], "page": page, "page_size": PAGE_SIZE, "total": total, "has_more": end < total
+    }).to_string())
+}
 
 /// 加载指定技能的正文（流程指令）；带 reference 参数时改为加载二级参考文档。
 pub fn use_skill(args: &Value, registry: &SkillRegistry) -> String {

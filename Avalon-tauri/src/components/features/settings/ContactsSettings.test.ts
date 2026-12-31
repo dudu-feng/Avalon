@@ -195,3 +195,28 @@ it('待恢复时禁止编辑删除并展示原件路径与重新读取入口', a
   expect(reloadContacts).toHaveBeenCalledTimes(1);
   expect(listContacts).toHaveBeenCalledTimes(2);
 });
+
+it.each([{ remark: '补充说明' }, { remark: '' }, { name: '新名称' }])('自动代称只提交修改字段 %o', async fields => {
+  const name = '用户-20261230-01';
+  vi.mocked(listContacts).mockResolvedValue({ ...base, users: [contact('ou_bob', name, '旧备注')] });
+  const row = walk(await mounted()).find(node => node?.type === 'li' && text(node).includes(name));
+  button(row, '编辑').props.onClick();
+  const view = render();
+  expect(button(view, '保存').props.disabled).toBe(true);
+  input(view, '名称 name').props.onChange({ currentTarget: { value: ` ${name} ` } });
+  expect(button(render(), '保存').props.disabled).toBe(true);
+  if (fields.name) input(view, '名称 name').props.onChange({ currentTarget: { value: fields.name } });
+  else walk(view).find(node => node?.type === 'textarea').props.onChange({ currentTarget: { value: fields.remark } });
+  button(render(), '保存').props.onClick(); await flushHooks();
+  expect(updateContact).toHaveBeenCalledExactlyOnceWith('feishu', 'user', 'ou_bob', fields);
+});
+
+it('保存失败时在编辑弹窗内保留草稿和错误提示', async () => {
+  vi.mocked(updateContact).mockRejectedValueOnce(new Error('名称不可用'));
+  button(await mounted(), '编辑').props.onClick();
+  input(render(), '名称 name').props.onChange({ currentTarget: { value: '待修正' } });
+  button(render(), '保存').props.onClick(); await flushHooks();
+  const modal = walk(render()).find(node => node?.type === 'modal' && node.props.open);
+  expect(text(walk(modal).find(node => node?.props?.role === 'alert'))).toContain('名称不可用');
+  expect(input(modal, '名称 name').props.value).toBe('待修正');
+});

@@ -10,7 +10,7 @@
 //
 // 设计要点：
 //   - name 取目录名作为唯一标识；frontmatter 的 name 字段在安装时作为命名依据。
-//   - 渐进式披露（两级）：system prompt 只注入「name + description」清单（一句话/个）；
+//   - list_skills 按需返回名称和简述。
 //     正文由 use_skill 加载；正文里提到的参考文档由 use_skill(reference=...) 再按需加载。
 //   - 技能由 agent 按需使用，也可自主沉淀（create/update/delete）或从链接安装（install）。
 

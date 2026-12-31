@@ -291,9 +291,9 @@ impl SoulRegistry {
             .collect())
     }
 
-    /// 读取单条条目 + 正文
+    /// 桌面和智能体共用的管理详情入口，不读取隐藏条目的正文。
     pub fn get(&self, id: &str) -> Result<SoulEntryDetail> {
-        let entries = self.list()?;
+        let entries = self.list_visible()?;
         let entry = entries
             .into_iter()
             .find(|e| e.id == id)
@@ -587,42 +587,56 @@ impl SoulRegistry {
         Ok(SoulMutation::new(updated, true, true))
     }
 
-    /// 组装注入片段：按 order 排序、跳过 disabled，统一渲染为 `## {title}\n{content}`
+    /// 先放隐藏基本设定，再按类别组装可见条目。各组保留注册表顺序。
     pub fn assemble(&self) -> Result<Vec<String>> {
         let entries = self.list()?;
-        let mut parts = Vec::new();
-        for e in entries.into_iter().filter(|e| e.enabled) {
-            // 单条正文缺失只跳过该条：不能让一个误删的 .md 拖垮整段 system prompt
-            match self.read_content(&e.content_file) {
-                Ok(content) => {
-                    if e.kind == EntryKind::System {
-                        parts.push(format!("## {}\n{}", e.title, content));
-                    } else {
-                        let body = if e.kind == EntryKind::Seed && is_seed_placeholder(&content) {
-                            "（尚未填写）"
-                        } else {
-                            &content
-                        };
-                        parts.push(format!(
-                            "## {} [{}] [{}]\n{}",
-                            e.title,
-                            e.id,
-                            if e.agent_editable {
-                                "可编辑"
-                            } else {
-                                "只读"
-                            },
-                            body
-                        ));
-                    }
+        // 核心始终启用。注册表尚未初始化或原件缺失时用内置原文，不重写文件。
+        let basic = entries
+            .iter()
+            .find(|e| e.kind == EntryKind::System && e.id == "system-basic")
+            .and_then(|e| self.read_content(&e.content_file).ok())
+            .filter(|body| !body.trim().is_empty())
+            .unwrap_or_else(|| SYSTEM_BASIC_CONTENT.to_owned());
+        let mut parts = vec![
+            "## 灵魂人格".to_string(),
+            format!("### {SYSTEM_BASIC_TITLE}\n{basic}"),
+        ];
+        let mut profiles = Vec::new();
+        for e in entries
+            .into_iter()
+            .filter(|e| e.kind != EntryKind::System && e.enabled)
+        {
+            let content = match self.read_content(&e.content_file) {
+                Ok(content) => content,
+                Err(err) => {
+                    log::warn!(target: "soul", "跳过无法读取的灵魂条目「{}」（{}）: {err:#}", e.title, e.content_file);
+                    continue;
                 }
-                Err(err) => log::warn!(
-                    target: "soul",
-                    "跳过无法读取的灵魂条目「{}」（{}）: {err:#}",
-                    e.title,
-                    e.content_file
-                ),
-            }
+            };
+            let body = if e.kind == EntryKind::Seed && is_seed_placeholder(&content) {
+                "（尚未填写）"
+            } else {
+                &content
+            };
+            let target = match e.category {
+                EntryCategory::Soul => &mut parts,
+                EntryCategory::Profile => &mut profiles,
+            };
+            target.push(format!(
+                "### {} [{}] [{}]\n{}",
+                e.title,
+                e.id,
+                if e.agent_editable {
+                    "可编辑"
+                } else {
+                    "只读"
+                },
+                body
+            ));
+        }
+        if !profiles.is_empty() {
+            parts.push("## 主人画像".to_string());
+            parts.extend(profiles);
         }
         Ok(parts)
     }
@@ -987,8 +1001,9 @@ mod tests {
         let r = temp_registry("assemble");
         r.init().unwrap();
         let parts = r.assemble().unwrap();
-        assert!(parts[0].starts_with("## 基本设定"));
-        assert!(parts.iter().any(|p| p.contains("## 身份")));
+        assert_eq!(parts[0], "## 灵魂人格");
+        assert!(parts[1].starts_with("### 基本设定"));
+        assert!(parts.iter().any(|p| p.starts_with("### 身份")));
     }
 
     #[test]
@@ -999,6 +1014,15 @@ mod tests {
         let visible = r.list_visible().unwrap();
         assert!(visible.iter().all(|e| e.kind != EntryKind::System));
         assert_eq!(all.len() - 1, visible.len());
+        let id = "system-basic";
+        assert!(r.get(id).is_err());
+        assert!(r.update(id, Some("替换"), Some("替换")).is_err());
+        assert!(r.set_enabled(id, false).is_err());
+        assert!(r.set_agent_editable(id, true).is_err());
+        assert!(r.delete(id).is_err());
+        assert!(r.edit_by_agent(id, "Avalon", "替换").is_err());
+        assert!(r.append_by_agent(id, "替换").is_err());
+        assert!(r.assemble().unwrap()[1].ends_with(SYSTEM_BASIC_CONTENT));
     }
 
     #[test]
@@ -1011,12 +1035,16 @@ mod tests {
         let e = r.set_enabled(&seed.id, false).unwrap().value;
         assert!(!e.enabled);
         let parts = r.assemble().unwrap();
-        assert!(!parts.iter().any(|p| p.starts_with(&format!("## {title}"))));
+        assert!(!parts
+            .iter()
+            .any(|p| p.starts_with(&format!("### {title} "))));
 
         let e = r.set_enabled(&seed.id, true).unwrap().value;
         assert!(e.enabled);
         let parts = r.assemble().unwrap();
-        assert!(parts.iter().any(|p| p.starts_with(&format!("## {title}"))));
+        assert!(parts
+            .iter()
+            .any(|p| p.starts_with(&format!("### {title} "))));
 
         let system_id = r
             .list()
@@ -1180,7 +1208,9 @@ mod tests {
         let seed = &r.list_visible().unwrap()[0];
         let before = r.get(&seed.id).unwrap().content;
         let prompt = r.assemble().unwrap().join("\n");
-        assert!(prompt.starts_with(&format!("## {SYSTEM_BASIC_TITLE}\n{SYSTEM_BASIC_CONTENT}")));
+        assert!(prompt.starts_with(&format!(
+            "## 灵魂人格\n### {SYSTEM_BASIC_TITLE}\n{SYSTEM_BASIC_CONTENT}"
+        )));
         assert!(prompt.contains(&format!("[{}] [可编辑]\n（尚未填写）", seed.id)));
         assert!(!prompt.contains(&before));
         assert_eq!(r.get(&seed.id).unwrap().content, before);

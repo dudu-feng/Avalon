@@ -399,7 +399,13 @@ pub fn validate(root: &Path) -> Result<VerifiedBackup> {
     verify_backup(root, false)
 }
 
-/// 原始块可随本次清单一起查阅，但不放宽任何恢复路径限制。
+/// 数据根目录内的通讯录原件路径。
+pub(super) const CONTACTS_FILE: &str = "channel/contacts.json";
+
+fn is_contact_archive(files: &[BackupFile]) -> bool {
+    matches!(files, [file] if file.relative == Path::new(CONTACTS_FILE))
+}
+
 fn verify_backup(root: &Path, for_listing: bool) -> Result<VerifiedBackup> {
     if !root
         .file_name()
@@ -455,7 +461,11 @@ fn verify_backup(root: &Path, for_listing: bool) -> Result<VerifiedBackup> {
     for file in &files {
         ensure_safe_path(root, &file.relative)?;
         verify_file(&root.join(&file.relative), file)?;
-        if for_listing && manifested && is_raw_original(&file.relative) {
+        // 通讯录原件仅供查阅，必须是有完整清单的独立备份。
+        if for_listing
+            && manifested
+            && (is_raw_original(&file.relative) || is_contact_archive(&files))
+        {
             continue;
         }
         validate_structure(&file.relative, &fs::read(root.join(&file.relative))?)?;
@@ -502,6 +512,7 @@ pub struct BackupUsage {
     pub files: usize,
     pub bytes: u64,
     pub modified: Option<SystemTime>,
+    contact_archive: bool,
 }
 
 /// 列表仅展示当前完整性/结构预检通过的非空备份。
@@ -516,6 +527,7 @@ pub fn list(root: &Path) -> Vec<BackupUsage> {
             Some(BackupUsage {
                 run_id: entry.file_name().to_string_lossy().into_owned(),
                 files: verified.files.len(),
+                contact_archive: is_contact_archive(&verified.files),
                 bytes: verified.files.iter().map(|file| file.bytes).sum(),
                 modified: entry.metadata().ok().and_then(|m| m.modified().ok()),
             })
@@ -572,7 +584,11 @@ pub fn prune(root: &Path, keep: usize, max_age_days: i64, protect: &str) -> Prun
         .and_then(|days| days.checked_mul(24 * 60 * 60))
         .and_then(|secs| SystemTime::now().checked_sub(Duration::from_secs(secs)));
     let mut report = PruneReport::default();
-    for (index, entry) in list(root).into_iter().enumerate() {
+    for (index, entry) in list(root)
+        .into_iter()
+        .filter(|entry| !entry.contact_archive)
+        .enumerate()
+    {
         if index < keep.max(1) || entry.run_id == protect {
             continue;
         }
@@ -584,7 +600,9 @@ pub fn prune(root: &Path, keep: usize, max_age_days: i64, protect: &str) -> Prun
             continue;
         }
         let path = root.join(&entry.run_id);
-        if !verify_backup(&path, true).is_ok_and(|backup| backup.manifested) {
+        if !verify_backup(&path, true)
+            .is_ok_and(|backup| backup.manifested && !is_contact_archive(&backup.files))
+        {
             continue;
         }
         match fs::remove_dir_all(&path) {

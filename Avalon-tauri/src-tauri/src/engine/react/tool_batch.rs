@@ -275,12 +275,7 @@ fn milliseconds(duration: Duration) -> u64 {
 fn may_have_side_effect(name: &str) -> bool {
     matches!(
         name,
-        "write_file"
-            | "delete_file"
-            | "run_shell_command"
-            | "record_user"
-            | "update_user"
-            | "install_skill"
+        "write_file" | "delete_file" | "run_shell_command" | "install_skill"
     ) || ["create_", "update_", "delete_", "set_", "feishu_", "qq_"]
         .iter()
         .any(|prefix| name.starts_with(prefix))

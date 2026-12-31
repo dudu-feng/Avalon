@@ -69,7 +69,7 @@ pub struct ToolSet {
     soul: Option<Arc<SoulRegistry>>,
     /// 日记独立存储，不持有提示词组装器。
     diary: Option<Arc<DiaryRegistry>>,
-    /// 技能注册表（None 则不暴露 use_skill 工具）
+    /// 技能注册表（未配置时不暴露技能工具）
     skill: Option<Arc<SkillRegistry>>,
     /// 提示词组装器（条目变更后 refresh 缓存，下一轮对话生效）
     prompt: Option<Arc<PromptAssembler>>,
@@ -173,7 +173,7 @@ impl ToolSet {
         self
     }
 
-    /// 注入技能注册表，启用 use_skill 工具（技能清单已由 PromptAssembler 注入 system prompt）
+    /// 注入技能注册表，启用技能查询、加载和管理工具
     pub fn with_skill(mut self, skill: Arc<SkillRegistry>) -> Self {
         self.skill = Some(skill);
         self
@@ -781,6 +781,9 @@ impl ToolRegistry for ToolSet {
                 Some(s) => soul_tools::list_soul_entries(s),
                 None => "灵魂注册表未配置".to_string(),
             },
+            "list_skills" => {
+                skill_tools::list_skills(args, self.skill.as_deref().ok_or("技能未配置")?)?
+            }
             "use_skill" => match &self.skill {
                 Some(s) => skill_tools::use_skill(args, s),
                 None => "技能未配置".to_string(),
@@ -935,6 +938,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_discovery_is_paged_owner_only_and_outside_stable_context() {
+        let root = std::env::temp_dir().join(format!(
+            "avalon-list-skills-{:032x}",
+            rand::random::<u128>()
+        ));
+        let skills = Arc::new(SkillRegistry::new(root.join("skills")));
+        let soul = Arc::new(SoulRegistry::new(root.join("prompt")));
+        soul.init().unwrap();
+        let prompt = Arc::new(PromptAssembler::new(soul.clone()));
+        let mut cfg = crate::config::default_config();
+        cfg.tools.non_owner_allowlist = vec!["list_skills".into(), "use_skill".into()];
+        let set = ToolSet::new()
+            .with_skill(skills.clone())
+            .with_soul(soul)
+            .with_prompt(prompt.clone())
+            .with_config(ConfigStore::from_config(cfg));
+        let owner = ToolContext::owner_desktop();
+        let guest = ToolContext {
+            is_owner: false,
+            ..owner.clone()
+        };
+        let schema = set.get_tools_schema(&owner);
+        let stable = prompt.assemble_stable_prompt().unwrap();
+        assert!(!tool_names(&ToolSet::new(), &owner)
+            .iter()
+            .any(|n| n == "list_skills"));
+        for name in ["list_skills", "use_skill"] {
+            assert!(tool_names(&set, &owner).iter().any(|n| n == name));
+            assert!(!tool_names(&set, &guest).iter().any(|n| n == name));
+        }
+        skills.create("another", "其他用途", "正文").unwrap();
+        for i in 0..21 {
+            skills
+                .create(&format!("demo-{i:02}"), "校对文稿", "流程正文")
+                .unwrap();
+        }
+        assert_eq!(schema, set.get_tools_schema(&owner));
+        assert_eq!(stable, prompt.assemble_stable_prompt().unwrap());
+        let known = json!({"name":"demo-01"});
+        assert!(set
+            .invoke_tool_result(&owner, "use_skill", &known)
+            .await
+            .unwrap()
+            .contains("流程正文"));
+        for (name, args) in [("use_skill", known), ("list_skills", json!({}))] {
+            assert!(set.invoke_tool_result(&guest, name, &args).await.is_err());
+        }
+        for (query, page, size) in [("校对", 1, 20), ("DEMO", 2, 1), ("校对", 3, 0)] {
+            let raw = set
+                .invoke_tool_result(&owner, "list_skills", &json!({"query":query, "page":page}))
+                .await
+                .unwrap();
+            let result: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(result["total"], 21);
+            assert_eq!(result["has_more"], page == 1);
+            assert_eq!(result["items"].as_array().unwrap().len(), size);
+            if page == 2 {
+                assert_eq!(
+                    result["items"][0],
+                    json!({"name":"demo-20", "description":"校对文稿"})
+                );
+            }
+            assert!(!raw.contains("流程正文"));
+        }
+        for args in [
+            json!({"page":0}),
+            json!({"page":1.5}),
+            json!({"query":false}),
+            json!({"name":"demo"}),
+        ] {
+            assert!(set
+                .invoke_tool_result(&owner, "list_skills", &args)
+                .await
+                .is_err());
+        }
+        skills.delete("demo-01").unwrap();
+        assert_eq!(schema, set.get_tools_schema(&owner));
+        assert_eq!(stable, prompt.assemble_stable_prompt().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn 核心局部工具接通权限缓存且旧工具不可执行() {
         let root = std::env::temp_dir().join(format!("avalon-soul-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -954,6 +1039,15 @@ mod tests {
         let owner = ToolContext::owner_desktop();
         let mut guest = owner.clone();
         guest.is_owner = false;
+        let visible = set
+            .invoke_tool_result(&owner, "list_soul_entries", &json!({}))
+            .await
+            .unwrap();
+        assert!(!visible.contains("system-basic"));
+        assert!(set
+            .invoke_tool_result(&owner, "get_soul_entry", &json!({"id":"system-basic"}))
+            .await
+            .is_err());
         let names = tool_names(&set, &owner);
         assert!(names.contains(&"edit_soul_entry".to_string()));
         assert!(names.contains(&"append_soul_entry".to_string()));

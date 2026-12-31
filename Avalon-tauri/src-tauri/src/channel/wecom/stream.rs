@@ -238,10 +238,10 @@ fn tool_label(name: &str) -> &'static str {
         "read_session_history" => "读取历史会话",
         "read_tool_result" => "读取工具结果",
         "get_owner_contact" => "查询主人信息",
-        "list_users" => "查询通讯录",
+        "query_contacts" | "list_users" => "查询通讯录",
         "get_user" => "查询联系人",
         "record_user" => "登记联系人",
-        "update_user" => "更新联系人",
+        "update_contact" | "update_user" => "更新联系人",
         "read_file" => "读取文件",
         "write_file" => "写入文件",
         "delete_file" => "删除文件",
@@ -251,6 +251,7 @@ fn tool_label(name: &str) -> &'static str {
         "read_web_page" => "读取网页",
         "view_image" => "查看图片",
         "ocr_image" => "识别图片文字",
+        "list_skills" => "查询技能",
         "use_skill" => "使用技能",
         "create_skill" => "创建技能",
         "update_skill" => "更新技能",
@@ -652,7 +653,7 @@ mod tests {
             let (tx, rx) = watch::channel(Render::default());
             tx.send_modify(|r| {
                 r.apply(&EngineEvent::RoundStart);
-                r.apply(&call("private-id", "list_users"));
+                r.apply(&call("private-id", "query_contacts"));
                 r.apply(&result("private-id", ToolExecutionStatus::Success));
                 r.apply(&EngineEvent::RoundStart);
                 r.apply(&EngineEvent::ThoughtDelta {

@@ -248,6 +248,10 @@ impl ContactNames {
         chat_id: Option<&str>,
         sender_id: Option<&str>,
     ) -> (Option<String>, Option<String>) {
+        // 消息缺失机器人身份时，不能套用桌面查询的当前范围。
+        if channel.trim() == "wecom" && bot_id.is_none() {
+            return (None, None);
+        }
         let Some(scope) = read_scope(&self.data, channel, bot_id) else {
             return (None, None);
         };
@@ -510,7 +514,9 @@ impl ContactStore {
         ChannelView {
             channel: channel.trim().to_string(),
             bot_id: if channel.trim() == "wecom" {
-                data.wecom.bot_id.clone()
+                bot_id
+                    .map(str::to_owned)
+                    .or_else(|| data.wecom.bot_id.clone())
             } else {
                 None
             },
@@ -791,9 +797,16 @@ impl ContactStore {
 
     /// 将旧版主文件转换为 v2 并原子替换；调用方负责先备份。
     /// 已是当前结构时返回 changed=false，不重写文件。
-    pub(crate) fn convert_legacy(&self, fallback_bot: Option<&str>) -> Result<migrate::Converted> {
+    pub(crate) fn convert_legacy(
+        &self,
+        fallback_bot: Option<&str>,
+        original: &[u8],
+    ) -> Result<migrate::Converted> {
         let mut data = self.lock();
         let bytes = std::fs::read(&self.path).context("读取通讯录主文件失败")?;
+        if bytes != original {
+            return Err(anyhow!("通讯录与备份原件不一致，已停止转换，请重新检查"));
+        }
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).context("通讯录主文件无法解析")?;
         let Some(version) = detect_legacy_version(&value) else {

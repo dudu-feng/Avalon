@@ -1280,6 +1280,10 @@ async fn stopping_desktop_delivery_keeps_the_selected_upload_without_publishing_
     );
     let mock_provider = async {
         let (stream, request) = read_request(&provider).await;
+        assert_eq!(
+            request["messages"][0]["content"],
+            fixture.prompt.assemble_stable_prompt().unwrap()
+        );
         let user = request["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
             .unwrap();
@@ -1535,6 +1539,9 @@ async fn request_preflight_compresses_only_history_and_rebuilds_the_tool_tail_on
     let mock_provider = async {
         let (stream, request) = read_request(&provider).await;
         assert_eq!(request["stream"], true);
+        let stable = fixture.prompt.assemble_stable_prompt().unwrap();
+        assert_eq!(request["messages"][0]["content"], stable);
+        assert_eq!(request["messages"][1]["role"], "user");
         let args = json!({"path": "fast", "padding": "y".repeat(24_500)}).to_string();
         respond_sse(
             stream,
@@ -1562,6 +1569,11 @@ async fn request_preflight_compresses_only_history_and_rebuilds_the_tool_tail_on
             .map(|m| m["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, ["system", "system", "user", "assistant", "tool"]);
+        assert_eq!(messages[0]["content"], stable);
+        assert!(messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Original round"));
         assert_eq!(messages.last().unwrap()["tool_call_id"], "fast");
         let disk = fixture.on_disk();
         assert_eq!(disk.compress_round, 1);
@@ -1642,7 +1654,7 @@ async fn context_usage_estimates_after_compression_until_new_model_usage_arrives
     assert_eq!(after.threshold, before.threshold);
     assert!(after.used_tokens < before.used_tokens);
     let mut baseline = vec![json!({"role": "system", "content":
-        request_system_prompt(&fixture.prompt, cfg.vision.enabled).unwrap()
+        fixture.prompt.assemble_stable_prompt().unwrap()
     })];
     let budget = ContextBudget::from_config(cfg.active_model_config(), &cfg.session_memory);
     let memory = render_memory_block_with_budget(

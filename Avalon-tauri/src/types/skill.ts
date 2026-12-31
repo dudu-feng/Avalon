@@ -1,7 +1,7 @@
 // 技能（Skill）类型
 //
 // 技能是「可复用的流程知识包」，按需加载，不常驻 system prompt。
-// system prompt 只注入 name + description 清单，正文由 agent 用 use_skill 工具按需读取。
+// 智能体通过 list_skills 查询名称和简述，用 use_skill 加载正文。
 
 /** 技能索引项（SKILL.md 的 frontmatter，不含正文） */
 export interface Skill {

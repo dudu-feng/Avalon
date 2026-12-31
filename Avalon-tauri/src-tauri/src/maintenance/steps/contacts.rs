@@ -55,26 +55,52 @@ pub fn apply(ctx: &MaintenanceCtx<'_>, sink: &ProgressSink<'_>) -> Result<StepAp
         crate::channel::contact::LegacyInspect::Legacy { .. } => {}
     }
     let backup = ctx.backup.context("转换通讯录结构需要备份")?;
-    let path = store.path().to_path_buf();
-    {
+    let cancelled = || {
+        ctx.cancel
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    if cancelled() {
+        return Ok(StepApply {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    let archive = {
         let mut writer = backup.borrow_mut();
         writer.reserve_unique()?;
         let id = writer.path().file_name().context("备份目录缺少标识")?;
         sink.backup_id
             .get_or_init(|| id.to_string_lossy().into_owned());
         sink.emit(ProgressPhase::Backup, 0, 1, "备份通讯录原件");
-        writer.backup(&path)?;
+        writer.backup(store.path())?;
         writer.publish()?;
-    }
+        writer
+            .path()
+            .join(crate::maintenance::backup::CONTACTS_FILE)
+    };
     sink.emit(ProgressPhase::Apply, 0, 1, "转换通讯录结构");
+    if cancelled() {
+        return Ok(StepApply {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    let original = std::fs::read(archive).context("读取通讯录备份原件失败")?;
     let fallback = ctx.config.get().wecom.bot_id.clone();
-    let converted = store.convert_legacy(Some(&fallback))?;
+    let converted = store.convert_legacy(Some(&fallback), &original)?;
     sink.emit(ProgressPhase::Verify, 1, 1, "核对通讯录转换结果");
     Ok(StepApply {
         processed: 1,
         changed: usize::from(converted.changed),
         skipped: 0,
-        errors: Vec::new(),
+        errors: if matches!(
+            store.legacy_inspect(),
+            crate::channel::contact::LegacyInspect::Current
+        ) {
+            Vec::new()
+        } else {
+            vec!["通讯录已写入，但未能核实新版文件，请检查主文件与备份原件".into()]
+        },
         cancelled: false,
     })
 }

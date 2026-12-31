@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../../types/config';
 import { ConfigRecoveryPanel } from './ConfigRecoveryPanel';
+import { CONTACTS, STRUCTURE } from '../../../types/maintenance';
 import { MaintenancePanel } from './MaintenancePanel';
 
 function renderRecovery(
@@ -74,4 +75,16 @@ it('数据维护初始动作包含会话与通讯录，记录默认收起', () =
   expect(html.match(/<button\b/g)).toHaveLength(5);
   for (const label of ['重建向量记忆库', '检查会话结构', '重构会话结构', '检查通讯录结构', '转换通讯录结构', '备份与记录']) expect(html).toContain(label);
   expect(html).not.toMatch(/<details[^>]* open|体检|推荐组合|高级操作|待处理/);
+});
+
+it.each([CONTACTS, STRUCTURE])('检查结果只显示在对应的维护卡片 %s', action => {
+  const html = renderToStaticMarkup(createElement(MaintenancePanel, {
+    dirty: false, maintenance: {
+      busy: null, backups: [], runs: [], loadHistory: vi.fn(),
+      check: { action_ids: [action], items: 0, notes: ['专项检查结果'] },
+    } as never,
+  }));
+  expect(html.match(/专项检查结果/g)).toHaveLength(1);
+  expect(html).toContain(action === CONTACTS ? '无需转换。专项检查结果' : '无需重构。专项检查结果');
+  expect(html.indexOf('专项检查结果') < html.indexOf('检查会话结构')).toBe(action === CONTACTS);
 });

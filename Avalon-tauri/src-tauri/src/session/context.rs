@@ -740,7 +740,7 @@ fn escape_source_value(raw: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '·' | '（' | '）' | '(' | ')' | '，' | ',' => {
+            '[' | ']' | '·' | '（' | '）' | '(' | ')' | '，' | ',' => {
                 out.push('\\');
                 out.push(c);
             }
@@ -851,6 +851,7 @@ mod tests {
 
     #[test]
     fn source_values_escape_structure_and_control_characters() {
+        assert_eq!(escape_source_value("]["), r"\]\[");
         assert_eq!(
             escape_source_value("a\\b\n\r\t\u{0}\u{2028}\u{2029}&<>·（）()，,中"),
             "a\\\\b\\n\\r\\t\\u{0}\\u2028\\u2029&amp;&lt;&gt;\\·\\（\\）\\(\\)\\，\\,中"
@@ -967,6 +968,11 @@ mod tests {
         assert_eq!(
             render_origin_prefix_with_names(&wecom, "", Some(&names)),
             "[企业微信 · 群聊 · chat_id=grp（企微群） · sender_id=zhangsan（企微张三，非主人）]"
+        );
+        wecom.bot_id = None;
+        assert_eq!(
+            render_origin_prefix_with_names(&wecom, "", Some(&names)),
+            "[企业微信 · 群聊 · chat_id=grp · sender_id=zhangsan（非主人）]"
         );
         wecom.bot_id = Some("bot_b".into());
         wecom.trust = TrustLevel::Unknown;

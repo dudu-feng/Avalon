@@ -63,12 +63,12 @@ fn old_markdown_keeps_exact_original_for_both_documents() {
             assert!(contains_original(&f.soul.prompt_dir, text.as_bytes()));
             if text == "## 正文\noldmarker" {
                 assert!(first.is_ok());
-                assert!(f
+                assert!(f.soul.list_visible().unwrap().iter().any(|e| f
                     .soul
-                    .list()
+                    .get(&e.id)
                     .unwrap()
-                    .iter()
-                    .any(|e| f.soul.get(&e.id).unwrap().content == "oldmarker"));
+                    .content
+                    == "oldmarker"));
             }
         }
     }
@@ -184,11 +184,19 @@ fn inline_upgrade_reuses_identical_content_and_preserves_old_permissions() {
     fs::write(dir.join("seed.md"), "种子正文").unwrap();
     f.soul.init().unwrap();
     f.soul.init().unwrap();
-    for (id, editable, body) in [
-        ("system-basic", false, "系统正文"),
-        ("seed", true, "种子正文"),
-        ("user", true, "用户正文"),
-    ] {
+    // 从迁移结果核对隐藏条目，管理接口不可读取其详情。
+    let core = f
+        .soul
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.id == "system-basic")
+        .unwrap();
+    assert!(!core.enabled && !core.agent_editable);
+    assert_eq!(f.soul.read_content(&core.content_file).unwrap(), "系统正文");
+    assert!(f.soul.get(&core.id).is_err());
+    assert!(f.soul.assemble().unwrap()[1].ends_with("系统正文"));
+    for (id, editable, body) in [("seed", true, "种子正文"), ("user", true, "用户正文")] {
         let got = f.soul.get(id).unwrap();
         assert_eq!(got.content, body);
         assert_eq!(got.entry.agent_editable, editable);

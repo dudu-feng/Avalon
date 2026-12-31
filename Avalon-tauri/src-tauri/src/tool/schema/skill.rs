@@ -4,19 +4,27 @@ use serde_json::json;
 
 use super::ToolDef;
 
-/// 技能工具定义（仅注入 SkillRegistry 时暴露，5 个）
+/// 技能工具定义（仅注入 SkillRegistry 时暴露）
 pub(crate) fn skill_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
+            name: "list_skills",
+            description: "按需查找已安装技能的名称和用途，适用于寻找可复用流程或创建前查重。".to_string(),
+            parameters: json!({
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "query":{"type":"string", "description":"按名称或简述匹配关键词，不区分大小写"},
+                    "page":{"type":"integer", "minimum":1, "default":1, "description":"每页 20 条，按技能名排序"}
+                }
+            }),
+        },
+        ToolDef {
             name: "use_skill",
-            description: "加载指定技能的流程指令。技能清单（name + description）见系统提示词里的「可用技能」段；\
-                          当任务匹配某个技能时，先调用本工具获取其详细步骤，再按步骤执行。\
-                          正文末尾会列出该技能的参考文档（references），需要时再带 reference 参数逐份读取"
-                .to_string(),
+            description: "按名称加载技能步骤。需要查找名称时使用 list_skills。按需用 reference 读取正文列出的参考文档。".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "技能名（「可用技能」清单里的 name）"},
+                    "name": {"type": "string", "description": "已安装技能的准确名称。"},
                     "reference": {"type": "string", "description": "可选：要加载的二级参考文档相对路径（如 auth.md 或 sub/advanced.md），省略则返回技能正文"}
                 },
                 "required": ["name"]
@@ -24,10 +32,7 @@ pub(crate) fn skill_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "create_skill",
-            description: "沉淀一个新技能（可复用流程知识）。写技能有门槛：仅当某类任务反复出现、\
-                          且步骤可复用、确实值得沉淀时才创建；创建前先对照系统提示词里的「可用技能」清单查重。\
-                          name 只能含字母/数字/-/_，description 一句话说明何时用，content 为可执行的流程步骤"
-                .to_string(),
+            description: "将重复出现且可复用的流程保存为技能。创建前检查已有技能，避免重复。".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

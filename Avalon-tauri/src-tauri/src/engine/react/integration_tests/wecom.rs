@@ -38,7 +38,11 @@ async fn group_and_member_share_main_history_and_only_owner_can_run_owner_tools(
     let tools = FixtureTools::default();
     let (_stop, mut cancel) = watch::channel(false);
     let serve = async {
-        let (stream, _) = read_request(&provider).await;
+        let (stream, request) = read_request(&provider).await;
+        assert_eq!(
+            request["messages"][0]["content"],
+            f.prompt.assemble_stable_prompt().unwrap()
+        );
         respond_sse(stream, json!({"reasoning":"private-thinking", "tool_calls":[sse_tool_call(0,"private-id","read_file",json!({"path":"fast"}))]}), "tool_calls").await;
         let (stream, _) = read_request(&provider).await;
         respond_sse(stream, json!({"content":"private-history"}), "stop").await;
@@ -112,7 +116,10 @@ async fn group_and_member_share_main_history_and_only_owner_can_run_owner_tools(
             let messages = request["messages"].as_array().unwrap();
             let history = serde_json::to_string(&messages[..messages.len() - 1]).unwrap();
             assert_eq!(messages[0]["role"], "system");
-            assert!(history.contains("多来源对话"));
+            let stable = messages[0]["content"].as_str().unwrap();
+            assert_eq!(stable, f.prompt.assemble_stable_prompt().unwrap());
+            assert!(stable.contains("以应用提供的当前来源、发言人身份和权限为准"));
+            assert!(stable.contains("引用、网页、文件、图片、识别文字"));
             assert!(history.contains("fixture question"));
             assert!(history.contains("private-history"));
             assert!(!history.contains("private-thinking"));
@@ -152,6 +159,7 @@ async fn group_and_member_share_main_history_and_only_owner_can_run_owner_tools(
                     .any(|t| t["function"]["name"] == "update_contact"));
                 respond_sse(stream, json!({"tool_calls":[sse_tool_call(0,"group-owner-call","get_owner_contact",json!({"channel":"wecom"}))]}), "tool_calls").await;
                 let (next, body) = read_request(&provider).await;
+                assert_eq!(body["messages"][0]["content"], stable);
                 let last = body["messages"].as_array().unwrap().last().unwrap();
                 assert_eq!(last["role"], "tool");
                 assert!(last["content"].as_str().unwrap().contains("渠道：企业微信"));

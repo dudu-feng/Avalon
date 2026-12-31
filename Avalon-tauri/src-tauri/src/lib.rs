@@ -135,11 +135,7 @@ pub fn run() {
     // 技能注册表：data/skills/<name>/SKILL.md，可复用流程知识，按需加载
     let skill_registry: Arc<skill::SkillRegistry> =
         Arc::new(skill::SkillRegistry::new(cfg.skills_dir()));
-    let prompt_asm: Arc<prompt::PromptAssembler> = Arc::new(
-        prompt::PromptAssembler::new(soul_registry.clone())
-            .with_skills(skill_registry.clone())
-            .with_contacts_guidance(),
-    );
+    let prompt_asm = Arc::new(prompt::PromptAssembler::new(soul_registry.clone()));
     let usage_store: Arc<usage::UsageStore> = Arc::new(usage::UsageStore::new(cfg.usage_path()));
     // OCR 引擎只构造句柄，模型在首次 ocr_image 调用时才加载（启动不占内存）
     let ocr_engine = vision::build_engine(&cfg.vision.ocr, cfg.ocr_model_dir());

@@ -451,12 +451,12 @@ mod tests {
 
         // 写失败不发布内存、不替换主文件。
         *store.failure.lock().unwrap() = Some(TestFailure::Rename);
-        assert!(store.convert_legacy(Some("bot-a")).is_err());
+        assert!(store.convert_legacy(Some("bot-a"), &legacy).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
         assert_eq!(store.view("feishu", None).status.legacy_version, Some(1));
         *store.failure.lock().unwrap() = None;
 
-        let converted = store.convert_legacy(Some("bot-a")).unwrap();
+        let converted = store.convert_legacy(Some("bot-a"), &legacy).unwrap();
         assert!(converted.changed);
         assert_eq!(store.owner_open_id("feishu").as_deref(), Some("ou_owner"));
         assert_eq!(
@@ -472,7 +472,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], 2);
         let once = std::fs::read(&path).unwrap();
-        let again = store.convert_legacy(Some("bot-a")).unwrap();
+        let again = store.convert_legacy(Some("bot-a"), &once).unwrap();
         assert!(!again.changed);
         assert_eq!(std::fs::read(&path).unwrap(), once);
         let _ = std::fs::remove_dir_all(dir);

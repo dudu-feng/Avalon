@@ -118,7 +118,14 @@ impl MaintenanceService {
     {
         let step = registry::resolve(&request.action_ids)?;
         if step.needs_backup && request.backup == Some(false) {
-            bail!("重构会话结构必须先备份");
+            bail!(
+                "{}必须先备份",
+                if step.id == registry::CONTACTS {
+                    "转换通讯录"
+                } else {
+                    "重构会话结构"
+                }
+            );
         }
         self.run_step(step, on_progress).await
     }

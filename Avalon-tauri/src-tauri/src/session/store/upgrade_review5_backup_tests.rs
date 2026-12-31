@@ -46,6 +46,128 @@ fn req(action: &str) -> RunMaintenanceRequest {
         backup: Some(true),
     }
 }
+fn legacy_contacts(s: &FileSessionStore) -> (PathBuf, Vec<u8>) {
+    let path = s.config.get().channel_contacts_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1, "owners": {"feishu": {"id": "feishu:ou_owner", "name": ""}},
+        "users": [{"id":"feishu:ou_1", "name":"", "profile":"负责校对"}]
+    }))
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    (path, bytes)
+}
+
+#[tokio::test]
+async fn contacts_conversion_archives_exact_original_and_is_idempotent() {
+    use crate::channel::contact::ContactStore;
+    use crate::maintenance::{backup, registry::CONTACTS};
+    let f = Fixture::new();
+    let s = Arc::new(open(&f, Emb(None)).0);
+    let (path, bytes) = legacy_contacts(&s);
+    let contacts = Arc::new(ContactStore::new(path.clone()));
+    let svc = Arc::new(MaintenanceService::new(
+        s.config.clone(),
+        s.clone(),
+        s.vector.clone(),
+        make_engine(&f, s.clone()),
+        contacts.clone(),
+    ));
+    let plan = svc.plan(&[CONTACTS.into()], None).unwrap();
+    assert!(plan.can_run && plan.will_backup);
+    assert_eq!(
+        (plan.files, plan.items, plan.bytes),
+        (1, 2, bytes.len() as u64)
+    );
+    let mut refuse = req(CONTACTS);
+    refuse.backup = Some(false);
+    assert!(svc.run(refuse, |_| {}).await.is_err());
+    assert!(svc.backups().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(contacts.view("feishu", None).status.legacy_version, Some(1));
+    let report = svc.run(req(CONTACTS), |_| {}).await.unwrap();
+    assert_eq!(report.status, RunStatus::Ok);
+    assert_eq!(report.steps[0].changed, 1);
+    let dir = Path::new(report.backup_path.as_ref().unwrap());
+    let archive = dir.join("channel/contacts.json");
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    assert_eq!(svc.backups()[0].run_id, report.run_id);
+    assert!(backup::validate(dir).is_err());
+    assert_eq!(
+        contacts.owner_open_id("feishu").as_deref(),
+        Some("ou_owner")
+    );
+    contacts.reload().unwrap();
+    let view = contacts.view("feishu", None);
+    assert!(view.bound && view.owner_private.is_none());
+    assert_eq!(view.users[0].remark, "负责校对");
+    assert!(view.users[0].name.starts_with("用户-"));
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["version"],
+        2
+    );
+    assert!(!svc.plan(&[CONTACTS.into()], None).unwrap().can_run);
+    let again = svc.run(req(CONTACTS), |_| {}).await.unwrap();
+    assert!(again.backup_path.is_none());
+    assert_eq!(again.steps[0].changed, 0);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(svc.history(10).len(), 1);
+    assert_eq!(svc.backups().len(), 1);
+    old(&s);
+    svc.run(req(BACK), |_| {}).await.unwrap();
+    backup::prune(dir.parent().unwrap(), 1, 0, "");
+    assert_eq!(svc.backups().len(), 2);
+    fs::write(&archive, b"{}").unwrap();
+    assert!(!svc
+        .backups()
+        .iter()
+        .any(|entry| entry.run_id == report.run_id));
+}
+
+#[tokio::test]
+async fn contacts_conversion_stops_on_cancel_or_changed_source() {
+    use crate::maintenance::{registry::CONTACTS, types::ProgressPhase};
+    for cancel in [true, false] {
+        let f = Fixture::new();
+        let s = Arc::new(open(&f, Emb(None)).0);
+        let (path, original) = legacy_contacts(&s);
+        let svc = service(&f, &s);
+        let control = svc.clone();
+        let source = path.clone();
+        let mut replacement = original.clone();
+        replacement.push(b' ');
+        let expected = if cancel { &original } else { &replacement };
+        let changed = replacement.clone();
+        let report = svc
+            .run(req(CONTACTS), move |event| {
+                if event.phase == ProgressPhase::Apply {
+                    if cancel {
+                        assert!(control.cancel_current());
+                    } else {
+                        fs::write(&source, &changed).unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            report.status,
+            if cancel {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Failed
+            }
+        );
+        assert_eq!(&fs::read(path).unwrap(), expected);
+        assert_eq!(
+            fs::read(Path::new(&report.backup_path.unwrap()).join("channel/contacts.json"))
+                .unwrap(),
+            original
+        );
+    }
+}
+
 fn old(s: &FileSessionStore) {
     let mut d = s.read_current().unwrap();
     d.compress_round = 1;

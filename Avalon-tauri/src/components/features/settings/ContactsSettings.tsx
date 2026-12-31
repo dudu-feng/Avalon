@@ -126,7 +126,7 @@ export function ContactsSettings() {
       || contact.remark.toLowerCase().includes(needle))
     : all;
   const editingDirty = Boolean(editing && (
-    draftName !== editing.contact.name || draftRemark !== editing.contact.remark
+    draftName.trim() !== editing.contact.name || draftRemark !== editing.contact.remark
   ));
 
   function switchChannel(next: string) {
@@ -149,6 +149,7 @@ export function ContactsSettings() {
 
   function requestCloseEdit() {
     if (saving) return;
+    setError(null);
     if (editingDirty) {
       setConfirmDiscard(true);
       return;
@@ -157,7 +158,7 @@ export function ContactsSettings() {
   }
 
   async function handleSave() {
-    if (!editing || blocked || saving) return;
+    if (!editing || !editingDirty || blocked || saving) return;
     const name = draftName.trim();
     if (!name) return;
     setSaving(true);
@@ -165,8 +166,8 @@ export function ContactsSettings() {
     setNotice(null);
     try {
       const updated = await updateContact(channel, editing.kind, editing.contact.id, {
-        name,
-        remark: draftRemark,
+        ...(name !== editing.contact.name && { name }),
+        ...(draftRemark !== editing.contact.remark && { remark: draftRemark }),
       });
       setView(prev => (prev ? replaceContact(prev, editing.kind, updated) : prev));
       setEditing(null);
@@ -274,7 +275,7 @@ export function ContactsSettings() {
         {loading && view && ' · 正在更新…'}
       </p>
 
-      {error && <p className={styles.error}>{error}</p>}
+      {!editing && error && <p className={styles.error}>{error}</p>}
       {notice && <p className={styles.notice}>{notice}</p>}
 
       {!blocked && kind === 'user' && !view?.owner_user && (
@@ -354,12 +355,13 @@ export function ContactsSettings() {
             <Button variant="secondary" onClick={requestCloseEdit} disabled={saving}>
               取消
             </Button>
-            <Button onClick={() => void handleSave()} disabled={saving || blocked || !draftName.trim()}>
+            <Button onClick={() => void handleSave()} disabled={saving || blocked || !editingDirty || !draftName.trim()}>
               {saving ? '保存中…' : '保存'}
             </Button>
           </>
         }
       >
+        {error && <p role="alert" className={styles.error}>{error}</p>}
         <p className={styles.fieldLabel}>
           渠道：{channelLabel} · 类型：{KIND_LABEL[editing?.kind ?? kind]}
           {editing?.isOwner ? (editing.kind === 'user' ? '（主人）' : '（主人私聊）') : ''}

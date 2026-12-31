@@ -911,6 +911,15 @@ fn names_snapshot_resolves_by_channel_and_wecom_bot() {
         names.resolve("qq", None, Some("group"), Some("oc_g"), Some("ou_m")),
         (None, None)
     );
+    // 桌面默认查询与缺失机器人身份的消息使用不同的范围规则。
+    assert_eq!(store.view("wecom", None).bot_id.as_deref(), Some("bot_a"));
+    let other = store.view("wecom", Some("bot_b"));
+    assert_eq!(other.bot_id.as_deref(), Some("bot_b"));
+    assert!(other.groups.is_empty() && other.users.is_empty());
+    assert_eq!(
+        names.resolve("wecom", None, Some("group"), Some("wg"), Some("wm")),
+        (None, None)
+    );
     // 企微 bot 范围隔离
     assert_eq!(
         names.resolve(

@@ -63,7 +63,7 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
       const message = {
         ok: action === VECTOR ? `已将 ${count} 条会话记忆重新向量化并入库。`
           : action === CONTACTS
-            ? (count ? `已转换为新版通讯录结构（本次处理 ${count} 条记录）。原件已备份留档，可在「通讯录」中查看。` : '通讯录没有需要转换的内容。')
+            ? (count ? '通讯录已转换，原件已备份留档。可在「渠道」中查看新版通讯录。' : '通讯录没有需要转换的内容。')
             : count ? `已转换 ${count} 项。原件已备份，可按需重建向量记忆库。` : '会话结构没有变化，无需重构。',
         cancelled: `已取消，已完成的 ${count} 项变更保留。`,
         failed: action === VECTOR ? '向量重建失败，请查看原因。'
@@ -103,7 +103,7 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
         description: (structure
           ? `${plan.notes.join(' ')}。将先备份需要改写的文件，保留原始消息和无法无损转换的内容。`
           : contacts
-            ? `${plan.notes.join(' ')}。将先备份通讯录原件，再转换并覆盖为当前结构。备份只用于留档查阅，不提供恢复操作。`
+            ? `${plan.notes.join(' ')} 备份只用于留档查阅，不提供恢复操作。`
             : `${plan.items ? '将从当前及归档会话重新生成向量，成功后替换原索引。' : '没有可向量化的记忆，继续将用空索引替换原索引。'}聊天记录保持不变。${plan.notes.join(' ')}`)
           + ' 请在对话和排队消息结束后执行。',
         confirmText: structure ? '备份并重构' : contacts ? '备份并转换' : '确认重建',

@@ -71,7 +71,7 @@ it('确认转换通讯录后提示原件留档且不提供恢复', async () => {
   confirm.mock.calls[0][0].action(); await flushHooks();
   expect(restoreWithSessionRefresh).not.toHaveBeenCalled();
   expect(render().result?.message).toContain('原件已备份留档');
-  expect(render().result?.message).not.toContain('恢复');
+  expect(render().result?.message).not.toMatch(/恢复|1 条记录/);
 });
 
 it('结构无变化或向量来源缺失时不进入执行确认', async () => {

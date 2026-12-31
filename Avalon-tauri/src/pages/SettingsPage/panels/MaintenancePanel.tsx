@@ -34,7 +34,7 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
           <ProgressBar value={!buildingIndex && progress?.total ? progress.processed / progress.total * 100 : undefined} />
           <div className={styles.maintain}>
             {buildingIndex ? '正在重新向量化并构建索引…' : progress ? `${progress.current} ${progress.total ? `${progress.processed}/${progress.total}` : ''}`
-              : executing ? '正在处理，请稍候…' : '正在检查会话数据…'}
+              : executing ? '正在处理，请稍候…' : action === CONTACTS ? '正在检查通讯录…' : '正在检查会话数据…'}
             {executing && !buildingIndex && <Button size="sm" variant="ghost" disabled={cancelling} onClick={cancelRun}>
               {cancelling ? '正在取消…' : '取消操作'}
             </Button>}
@@ -47,13 +47,14 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
         {result.message}<Errors errors={result.errors} />
       </div>
     );
-    if (action === STRUCTURE && check) return (
+    if (!check?.action_ids.includes(action)) return null;
+    if (action === STRUCTURE) return (
       <div className={styles.maintenanceFeedback} role="status">
         {check.state === 'blocked' ? '检查发现问题，已保留原件，无法重构。' : !check.items ? '无需重构。' : ''}
         {check.notes.join(' ')}
       </div>
     );
-    if (action === CONTACTS && check) return (
+    if (action === CONTACTS) return (
       <div className={styles.maintenanceFeedback} role="status">
         {check.state === 'blocked' ? '检查发现问题，无法转换通讯录；原件保持不变。' : !check.items ? '无需转换。' : ''}
         {check.notes.join(' ')}
@@ -64,7 +65,7 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
 
   return (
     <>
-      {dirty && <p className={styles.hint}>请先保存配置，再执行维护操作。检查会话结构仍可使用。</p>}
+      {dirty && <p className={styles.hint}>请先保存配置，再执行维护操作。仍可检查会话和通讯录结构。</p>}
       <Card title="向量记忆库" description="用当前和已归档会话的记忆重新生成向量。成功后替换原索引，聊天记录和原始记忆保持不变。">
         <div className={styles.maintenanceActions}>
           <Button variant="secondary" disabled={disabled} onClick={() => void prepare(VECTOR)}>重建向量记忆库</Button>
@@ -84,6 +85,8 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
           <Button variant="secondary" disabled={disabled} onClick={() => void prepare(STRUCTURE)}>重构会话结构</Button>
         </div>
         {feedback(STRUCTURE)}
+      </Card>
+      <Card title="维护记录">
         <details className={styles.maintenanceHistory} onToggle={event => void loadHistory(event.currentTarget.open)}>
           <summary>备份与记录</summary>
           {loadingHistory ? <p role="status">正在读取…</p> : historyError ? <p role="alert">{historyError}</p> : (

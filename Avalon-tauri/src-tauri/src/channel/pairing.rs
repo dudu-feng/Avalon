@@ -72,9 +72,15 @@ impl ChannelPairing {
 
     /// 忽略平台与连通性检查，直接生成新码；调用方负责确认在线与未绑定。
     pub fn issue(&self) -> ChannelBinding {
-        let code = format!("{:08}", rand::rng().random_range(0..100_000_000u32));
+        let mut slot = self.lock();
+        let code = loop {
+            let next = format!("{:08}", rand::rng().random_range(0..100_000_000u32));
+            if !slot.as_ref().is_some_and(|old| old.code == next) {
+                break next;
+            }
+        };
         let until = Instant::now() + Duration::from_secs(CODE_TTL_SECS);
-        *self.lock() = Some(Code {
+        *slot = Some(Code {
             code: code.clone(),
             until,
             attempts: 0,
@@ -179,24 +185,14 @@ mod tests {
             }),
             Err(PairingError::Invalid)
         );
-        if first == second {
-            // 极小概率同码：重新生成一次以保证测试语义
-            let second = pairing.issue().code.unwrap();
-            assert!(pairing
-                .bind(&second, || {
-                    called.store(true, Ordering::SeqCst);
-                    Ok(())
-                })
-                .is_ok());
-        } else {
-            assert!(!called.load(Ordering::SeqCst));
-            assert!(pairing
-                .bind(&second, || {
-                    called.store(true, Ordering::SeqCst);
-                    Ok(())
-                })
-                .is_ok());
-        }
+        assert_ne!(first, second);
+        assert!(!called.load(Ordering::SeqCst));
+        pairing
+            .bind(&second, || {
+                called.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
         assert!(called.load(Ordering::SeqCst));
         assert_eq!(
             pairing.bind(&second, || {
