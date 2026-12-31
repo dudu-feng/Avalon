@@ -78,7 +78,11 @@ impl Site {
                 }
                 let mut body = vec![0; n];
                 r.read_exact(&mut body).await.unwrap();
-                let value: Value = serde_json::from_slice(&body).unwrap();
+                let value = if body.is_empty() {
+                    Value::Null // 图片下载 GET
+                } else {
+                    serde_json::from_slice(&body).unwrap()
+                };
                 let socket = r.into_inner();
                 let reply = if path.contains("token") {
                     Reply::Json(
@@ -90,6 +94,17 @@ impl Site {
                     reply
                 };
                 match reply {
+                    Reply::Png => {
+                        let mut png = std::io::Cursor::new(Vec::new());
+                        image::DynamicImage::new_rgb8(2, 2)
+                            .write_to(&mut png, image::ImageFormat::Png)
+                            .unwrap();
+                        let mut socket = socket;
+                        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.get_ref().len());
+                        socket.write_all(header.as_bytes()).await.unwrap();
+                        socket.write_all(png.get_ref()).await.unwrap();
+                        socket.shutdown().await.unwrap();
+                    }
                     Reply::Model(delta, reason) => respond_sse(socket, delta, reason).await,
                     Reply::Json(v) => {
                         respond(socket, "200 OK", "application/json", &v.to_string()).await
@@ -105,7 +120,10 @@ impl Site {
         (result, seen)
     }
 }
+mod gateway;
+
 enum Reply {
+    Png,
     Model(Value, &'static str),
     Json(Value),
 }

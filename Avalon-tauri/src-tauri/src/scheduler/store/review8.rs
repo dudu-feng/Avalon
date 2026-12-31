@@ -43,6 +43,19 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn stale_claim_cannot_start_or_settle_a_different_run() {
+    let f = Fixture::new();
+    let (mut stale, index) = f.store.claim_run(&f.task.id, None).unwrap().unwrap();
+    stale.runs[index].id = "previous-run".into();
+    assert!(f.store.can_start(&stale, index).is_err());
+    assert!(f
+        .store
+        .finish_claimed(&stale, index, RunStatus::Stopped)
+        .is_err());
+    assert_eq!(f.saved().runs[index].status, RunStatus::Running);
+}
+
+#[test]
 fn scheduler_review8_tool_omission_preserves_notification_after_reopen() {
     let f = Fixture::new();
     assert!(update_scheduled_task(&f.args(), &f.store).contains("已更新"));
@@ -354,12 +367,12 @@ fn scheduler_review8_revision_preserves_current_delivery_guards_and_submitted_re
     args["expected_revision"] = json!(0);
     assert!(update_scheduled_task(&args, &f.store).contains("已更新"));
     assert!(
-        f.store.check_execution(&claimed, index, true).is_ok(),
+        f.store.check_notification(&claimed, index).is_ok(),
         "仅改名、省略通知应保留已登记通知"
     );
     f.store.toggle(&f.task.id, false).unwrap();
     assert!(
-        f.store.check_execution(&claimed, index, true).is_ok(),
+        f.store.check_notification(&claimed, index).is_ok(),
         "停用未来计划不撤销本轮通知"
     );
     f.store
@@ -369,7 +382,7 @@ fn scheduler_review8_revision_preserves_current_delivery_guards_and_submitted_re
     args["notify_target"] = json!("new-user");
     assert!(update_scheduled_task(&args, &f.store).contains("已更新"));
     assert!(
-        f.store.check_execution(&claimed, index, true).is_err(),
+        f.store.check_notification(&claimed, index).is_err(),
         "目标变化必须撤销尚未提交的发送许可"
     );
     f.store

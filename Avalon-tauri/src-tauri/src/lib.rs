@@ -10,6 +10,7 @@ mod dream;
 mod embedding;
 mod engine;
 mod file;
+mod gateway;
 mod heart;
 mod llm;
 mod logging;
@@ -237,12 +238,12 @@ pub fn run() {
         contact_store.clone(),
     ));
 
-    // 供 setup 里启动心跳循环（manage 会 move 原句柄，这里提前 clone）
-    let scheduler_engine = engine.clone();
+    // 桌面和定时任务分别持有自己的入口，共享同一 Engine。
+    let gateway = gateway::MessageGateway::new(engine.clone());
+    let task_ingress = gateway.task();
     let scheduler_store = task_store.clone();
     let engine_handle = engine.clone();
 
-    // 渠道对接层：与 scheduler 一样，拿 engine 句柄在后台驱动 ReAct
     // 定时任务通知复用同一组渠道句柄与通讯录（ChannelManager::new 会 move 原句柄）
     let scheduler_feishu = feishu_handle.clone();
     let scheduler_qq = qq_handle.clone();
@@ -285,6 +286,7 @@ pub fn run() {
         .manage(dream::WorkerState::default())
         .manage(llm)
         .manage(engine)
+        .manage(gateway.desktop())
         .manage(usage_store.clone())
         .manage(vision_service.clone())
         .manage(task_store)
@@ -453,7 +455,7 @@ pub fn run() {
                 log::error!(target: "scheduler", "保存中断任务失败: {error:#}");
             }
             let scheduler = Arc::new(scheduler::Scheduler::new(
-                scheduler_engine,
+                task_ingress,
                 scheduler_store,
                 app.handle().clone(),
                 notifier,

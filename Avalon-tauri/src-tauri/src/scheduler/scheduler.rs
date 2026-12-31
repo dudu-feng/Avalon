@@ -1,13 +1,13 @@
 // 心跳只负责登记；执行主体与桌面事件分开，测试复用正式路径。
 use super::{RunStatus, ScheduledTask, TaskNotifier, TaskStore};
-use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, RunOutcome, UserInput};
+use crate::engine::{EngineEvent, RunOutcome};
+use crate::gateway::TaskIngress;
 use crate::heart::{EventLevel, Heart, HeartEventKind};
-use crate::session::MessageOrigin;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 
 pub struct Scheduler {
-    engine: Arc<Engine>,
+    ingress: TaskIngress,
     store: Arc<TaskStore>,
     app: AppHandle,
     notifier: Arc<dyn TaskNotifier>,
@@ -15,14 +15,14 @@ pub struct Scheduler {
 }
 impl Scheduler {
     pub fn new(
-        engine: Arc<Engine>,
+        ingress: TaskIngress,
         store: Arc<TaskStore>,
         app: AppHandle,
         notifier: Arc<dyn TaskNotifier>,
         heart: Arc<Heart>,
     ) -> Self {
         Self {
-            engine,
+            ingress,
             store,
             app,
             notifier,
@@ -31,10 +31,7 @@ impl Scheduler {
     }
     pub fn check_due(&self) {
         for task in self.store.due_tasks() {
-            if self.engine.pending_count() > 0 {
-                continue;
-            }
-            match self.store.claim_run(&task.id, None) {
+            match claim_due(&self.ingress, &self.store, &task.id) {
                 Ok(Some((claimed, index))) => self.spawn_run(claimed, index),
                 Ok(None) => {}
                 Err(error) => {
@@ -53,7 +50,7 @@ impl Scheduler {
     }
     fn spawn_run(&self, task: ScheduledTask, index: usize) {
         let _ = self.app.emit("task-run-updated", &task.id);
-        let engine = self.engine.clone();
+        let ingress = self.ingress.clone();
         let store = self.store.clone();
         let app = self.app.clone();
         let notifier = self.notifier.clone();
@@ -69,7 +66,7 @@ impl Scheduler {
                     name: task.name.clone(),
                 },
             );
-            let result = execute_claimed(engine, store, notifier, &task, index).await;
+            let result = execute_claimed(ingress, store, notifier, &task, index).await;
             match result {
                 Ok(status) => {
                     heart.publish(
@@ -97,34 +94,45 @@ impl Scheduler {
     }
 }
 
+/// 仅自动触发在领取前检查忙闲。手动重试仍按原执行记录直接领取。
+pub(crate) fn claim_due(
+    ingress: &TaskIngress,
+    store: &TaskStore,
+    task_id: &str,
+) -> anyhow::Result<Option<(ScheduledTask, usize)>> {
+    if ingress.has_pending() {
+        return Ok(None);
+    }
+    store.claim_run(task_id, None)
+}
+
 pub(crate) async fn execute_claimed(
-    engine: Arc<Engine>,
+    ingress: TaskIngress,
     store: Arc<TaskStore>,
     notifier: Arc<dyn TaskNotifier>,
     task: &ScheduledTask,
     index: usize,
 ) -> anyhow::Result<RunStatus> {
-    if store.check_execution(task, index, false).is_err() {
+    if !store.can_start(task, index)? {
         store.finish_claimed(task, index, RunStatus::Stopped)?;
         return Ok(RunStatus::Stopped);
     }
-    if let Err(error) = engine.init_session().await {
+    if let Err(error) = ingress.prepare_main().await {
         store.finish_claimed(task, index, RunStatus::Failed)?;
         return Err(error);
     }
-    let run = RunContext::new(
-        Engine::new_run_id("task"),
-        MessageOrigin::task_owner(Some(task.id.clone()), None),
-        ReplyTarget::None,
-    );
-    let input = UserInput::plain(&task.prompt);
     let mut text = String::new();
-    let result = engine
-        .run_with_input(input, run, |event| {
-            if let EngineEvent::Done { result, .. } = event {
-                text = result.message;
-            }
-        })
+    let result = ingress
+        .submit(
+            &task.id,
+            &task.prompt,
+            || store.can_start(task, index),
+            |event| {
+                if let EngineEvent::Done { result, .. } = event {
+                    text = result.message;
+                }
+            },
+        )
         .await;
     let status = match result {
         Ok(RunOutcome::Completed) => RunStatus::Succeeded,
@@ -143,7 +151,7 @@ pub(crate) async fn execute_claimed(
             let store = store.clone();
             let task = task.clone();
             Arc::new(move || {
-                store.check_execution(&task, index, true).map_err(|error| {
+                store.check_notification(&task, index).map_err(|error| {
                     error.context(crate::channel::common::lifecycle::AuthorizationCancelled)
                 })
             })

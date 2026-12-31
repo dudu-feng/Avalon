@@ -2,7 +2,7 @@
 //
 // 职责：组装系统提示词、驱动 ReAct 双层循环、发射中间事件、编排工具调用与会话持久化。
 // Engine struct 聚合依赖（config/llm/prompt/tools/session），放 Arc<Engine> 进 Tauri State，
-// 供 command / scheduler（定时任务）/ channel（飞书、QQ）共享同一句柄（决策 D1）。
+// 消息网关、渠道和会话控制共享同一引擎与全局单写者队列。
 // 依赖反转：engine 依赖 tool/session 的 trait，不 import 具体实现。
 
 #![allow(dead_code)]
@@ -54,6 +54,9 @@ async fn until_stopped<T>(
         result = work => Some(result),
     }
 }
+
+/// 取到写许可后才复核本次委托。false 表示委托已撤销，错误表示无法核验。
+pub(crate) type StartCheck<'a> = Option<&'a (dyn Fn() -> Result<bool> + Sync)>;
 
 /// 一次用户输入。
 ///
@@ -389,7 +392,7 @@ impl Engine {
         mut cancel: watch::Receiver<bool>,
         on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<RunOutcome> {
-        self.run_with_input_inner(input, run, on_event, Some(&mut cancel))
+        self.run_main(input, run, on_event, Some(&mut cancel), None)
             .await
     }
 
@@ -422,22 +425,24 @@ impl Engine {
         )
     }
 
-    /// 跑一次完整 ReAct 循环，进入全局单写者队列，事件同时广播到前端。
-    pub async fn run_with_input(
+    #[cfg(test)]
+    pub(crate) async fn run_with_input(
         &self,
         input: UserInput<'_>,
         run: RunContext,
         on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<RunOutcome> {
-        self.run_with_input_inner(input, run, on_event, None).await
+        self.run_main(input, run, on_event, None, None).await
     }
 
-    async fn run_with_input_inner(
+    /// 所有主会话运行共用登记、取消、排队和收尾路径。
+    pub(crate) async fn run_main(
         &self,
         input: UserInput<'_>,
         run: RunContext,
         on_event: impl FnMut(EngineEvent) + Send,
         external: Option<&mut watch::Receiver<bool>>,
+        can_start: StartCheck<'_>,
     ) -> Result<RunOutcome> {
         let run_id = run.run_id.clone();
         let source = source_label(run.origin.source);
@@ -470,7 +475,7 @@ impl Engine {
         }
 
         // ReAct future 包含较大的模型/工具状态；两个入口共用堆上的同一份执行。
-        let mut execute = Box::pin(self.execute(input, &run, cancel, on_event));
+        let mut execute = Box::pin(self.execute(input, &run, cancel, can_start, on_event));
         let result = if let Some(external) = external {
             // 本轮已完成登记，外部取消不会在 stop sender 尚未注册时丢失。
             tokio::select! {
@@ -528,6 +533,7 @@ impl Engine {
         input: UserInput<'_>,
         run: &RunContext,
         mut cancel: watch::Receiver<bool>,
+        can_start: StartCheck<'_>,
         on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<RunOutcome> {
         let mut on_event = on_event;
@@ -593,21 +599,29 @@ impl Engine {
         run.check_wecom_authorized(&self.config, &self.contacts)?;
         let mut queued = run.clone();
         queued.origin = run.resolved_origin(&self.contacts);
-        let Some(_permit) = until_stopped(&mut cancel, self.queue.acquire(queued.priority())).await
-        else {
-            // 原等待票据已移除。先告知前端，再经单写者队列补记停止历史。
-            emit(EngineEvent::Stopped);
-            let _history_permit = self.queue.acquire(0).await;
-            self.config.ensure_ready()?;
-            self.check_expected_session(run)?;
-            run.check_wecom_authorized(&self.config, &self.contacts)?;
-            let origin = run.resolved_origin(&self.contacts);
-            return react::save_stopped_input(&input, &origin, &self.vision, self.session.as_ref());
-        };
+        let (_permit, stopped) =
+            match until_stopped(&mut cancel, self.queue.acquire(queued.priority())).await {
+                Some(permit) => (permit, false),
+                None => {
+                    // 原等待票据已移除。先告知前端，再经单写者队列补记停止历史。
+                    emit(EngineEvent::Stopped);
+                    (self.queue.acquire(0).await, true)
+                }
+            };
 
+        // 初始化和正式执行都可能排队。已撤销的委托不进入 ReAct，也不补记主会话。
+        if let Some(check) = can_start {
+            if !check()? {
+                return Ok(RunOutcome::Stopped);
+            }
+        }
         self.config.ensure_ready()?;
         self.check_expected_session(run)?;
         run.check_wecom_authorized(&self.config, &self.contacts)?;
+        if stopped {
+            let origin = run.resolved_origin(&self.contacts);
+            return react::save_stopped_input(&input, &origin, &self.vision, self.session.as_ref());
+        }
 
         if let Some(heart) = self.heart() {
             heart.set_busy(true);

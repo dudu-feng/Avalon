@@ -146,7 +146,7 @@ async fn notification_authorization_is_rechecked_after_token_and_before_fallback
             let (r, seen) = site
                 .serve(
                     crate::scheduler::scheduler::execute_claimed(
-                        e.clone(),
+                        crate::gateway::MessageGateway::new(e.clone()).task(),
                         s.clone(),
                         site.notifier(&f),
                         &t,
@@ -223,7 +223,13 @@ async fn deleted_before_execution_starts_never_enters_engine() {
     let e: Arc<Engine> = super::review7_b::engine(&f);
     let (r, seen) = site
         .serve(
-            crate::scheduler::scheduler::execute_claimed(e.clone(), s, site.notifier(&f), &t, i),
+            crate::scheduler::scheduler::execute_claimed(
+                crate::gateway::MessageGateway::new(e.clone()).task(),
+                s,
+                site.notifier(&f),
+                &t,
+                i,
+            ),
             |_, _| good(),
         )
         .await;

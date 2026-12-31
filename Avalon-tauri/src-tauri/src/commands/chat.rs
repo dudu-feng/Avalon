@@ -1,11 +1,10 @@
 // IPC：主聊天入口与运行控制。
 
-use std::sync::Arc;
-
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::engine::{Engine, EngineEvent, RunContext};
+use crate::engine::{EngineEvent, RunContext, UserInput};
+use crate::gateway::DesktopIngress;
 use crate::vision::ChatAttachment;
 
 /// 主聊天入口：跑完整 ReAct 双层循环，中间态经 Channel<EngineEvent> 逐事件推送。
@@ -20,14 +19,9 @@ pub async fn chat(
     image_acknowledgements: Option<Vec<String>>,
     run_id: Option<String>,
     expected_session_id: String,
-    engine: State<'_, Arc<Engine>>,
+    desktop: State<'_, DesktopIngress>,
     on_event: Channel<EngineEvent>,
 ) -> Result<Option<EngineEvent>, String> {
-    let mut run = match run_id {
-        Some(id) if !id.trim().is_empty() => RunContext::desktop(id),
-        _ => RunContext::desktop(Engine::new_run_id("desktop")),
-    };
-    run.expected_session_id = Some(expected_session_id);
     let attachments = attachments.unwrap_or_default();
     let delivery_files = delivery_files.unwrap_or_default();
     let model_input =
@@ -36,7 +30,7 @@ pub async fn chat(
         } else {
             &user_input
         };
-    let input = crate::engine::UserInput {
+    let input = UserInput {
         for_model: model_input,
         for_history: &user_input,
         attachments,
@@ -46,8 +40,8 @@ pub async fn chat(
     // Channel 与命令结果可乱序。返回终态供前端对账；普通正文缺流时回读历史，
     // 不能将跨轮累计 result.message 重播为最后一轮。附件仍使用独立提交回执。
     let mut committed = None;
-    engine
-        .run_with_input(input, run, |ev| {
+    desktop
+        .submit(input, run_id, expected_session_id, |ev| {
             if matches!(&ev, EngineEvent::Done { .. }) {
                 committed = Some(ev.clone());
             }
@@ -60,8 +54,8 @@ pub async fn chat(
 
 /// 停止指定运行，已经启动的工具执行完再收尾。
 #[tauri::command]
-pub fn stop_chat(run_id: String, engine: State<'_, Arc<Engine>>) -> Result<(), String> {
-    engine.stop_chat(&run_id);
+pub fn stop_chat(run_id: String, desktop: State<'_, DesktopIngress>) -> Result<(), String> {
+    desktop.stop(&run_id);
     Ok(())
 }
 
@@ -73,9 +67,7 @@ pub struct ActiveRuns {
 }
 
 #[tauri::command]
-pub fn active_runs(engine: State<'_, Arc<Engine>>) -> Result<ActiveRuns, String> {
-    Ok(ActiveRuns {
-        pending: engine.pending_count(),
-        runs: engine.active_runs(),
-    })
+pub fn active_runs(desktop: State<'_, DesktopIngress>) -> Result<ActiveRuns, String> {
+    let (pending, runs) = desktop.active();
+    Ok(ActiveRuns { pending, runs })
 }

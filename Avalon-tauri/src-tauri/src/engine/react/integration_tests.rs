@@ -1,3 +1,4 @@
+mod gateway;
 mod memory_review4;
 mod memory_review4_b;
 mod memory_review4_e;
@@ -221,17 +222,18 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
         let f = Fixture::new(&provider);
         let engine = review7_b::engine(&f);
         let before = f.on_disk();
-        let mut run = RunContext::desktop(format!("review8-queued-{cancel}"));
-        run.expected_session_id = Some(before.id.clone());
+        let desktop = crate::gateway::MessageGateway::new(engine.clone()).desktop();
+        let id = format!("review8-queued-{cancel}");
         let permit = engine.queue.acquire(0).await;
-        let mut waiting = std::pin::pin!(engine.run_with_input(
+        let mut waiting = std::pin::pin!(desktop.submit(
             UserInput::plain("synthetic desktop input"),
-            run.clone(),
+            Some(id.clone()),
+            before.id.clone(),
             |_| {},
         ));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         if cancel {
-            engine.stop_chat(&run.run_id);
+            desktop.stop(&id);
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         }
         let changed = f.session.create_session().await.unwrap();
@@ -253,9 +255,12 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
         assert!(engine.active_runs().is_empty());
         assert_eq!(engine.pending_count(), 0);
 
-        let mut next = RunContext::desktop("review8-after-recovery");
-        next.expected_session_id = Some(changed.id);
-        let work = engine.run_with_input(UserInput::plain("synthetic retry"), next, |_| {});
+        let work = desktop.submit(
+            UserInput::plain("synthetic retry"),
+            Some("  ".into()),
+            changed.id,
+            |_| {},
+        );
         let serve = async {
             let (stream, _) = read_request(&provider).await;
             respond_sse(stream, json!({"content":"synthetic reply"}), "stop").await;
@@ -265,7 +270,12 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
                 .await
                 .unwrap();
         assert_eq!(result.unwrap(), RunOutcome::Completed);
-        assert_eq!(f.on_disk().messages.len(), 2);
+        let saved = f.on_disk();
+        assert_eq!(saved.messages.len(), 2);
+        assert!(
+            matches!(&saved.messages[0], Message::User { meta: Some(origin), .. }
+            if origin.run_id.as_deref().is_some_and(|id| id.starts_with("desktop_")))
+        );
     }
 }
 

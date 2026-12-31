@@ -39,7 +39,7 @@ async fn notification_unknown_receipt_survives_restart_as_unknown() {
     let (t, i) = s.claim_run(&t.id, None).unwrap().unwrap();
     let e = super::review7_b::engine(&f);
     let work = crate::scheduler::scheduler::execute_claimed(
-        e.clone(),
+        crate::gateway::MessageGateway::new(e.clone()).task(),
         s.clone(),
         Arc::new(UnknownNotice),
         &t,
@@ -80,7 +80,7 @@ async fn confirmed_receipt_save_failure_keeps_persisted_unknown_without_reexecut
     let (t, i) = s.claim_run(&t.id, None).unwrap().unwrap();
     let e = super::review7_b::engine(&f);
     let work = crate::scheduler::scheduler::execute_claimed(
-        e.clone(),
+        crate::gateway::MessageGateway::new(e.clone()).task(),
         s,
         Arc::new(SaveLostNotice(tmp.clone())),
         &t,
@@ -126,7 +126,7 @@ async fn channel_notification_receipts_classify_actual_network_outcomes() {
             let (result, seen) = site
                 .serve(
                     crate::scheduler::scheduler::execute_claimed(
-                        e.clone(),
+                        crate::gateway::MessageGateway::new(e.clone()).task(),
                         s,
                         site.notifier(&f),
                         &t,

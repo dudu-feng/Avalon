@@ -87,7 +87,8 @@ async fn changed_during_model(case: &str) {
     let (t, i) = s.claim_run(&t.id, None).unwrap().unwrap();
     let n = Arc::new(Notices::default());
     let e = engine(&f);
-    let work = execute_claimed(e.clone(), s.clone(), n.clone(), &t, i);
+    let ingress = crate::gateway::MessageGateway::new(e.clone()).task();
+    let work = execute_claimed(ingress, s.clone(), n.clone(), &t, i);
     let response = async {
         let (stream, _) = read_request(&server).await;
         match case {

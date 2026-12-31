@@ -440,14 +440,13 @@ impl TaskStore {
             Ok(Some((task.clone(), index)))
         })
     }
-    pub(crate) fn check_execution(
-        &self,
+    /// 核对持久执行身份，避免用旧索引操作重载后的另一轮记录。
+    fn execution<'a>(
+        current: &'a State,
         task: &ScheduledTask,
         i: usize,
-        notifying: bool,
-    ) -> Result<()> {
-        let current = self.inner.lock().unwrap();
-        Self::ready(&current)?;
+    ) -> Result<(&'a ScheduledTask, &'a TaskRunMeta)> {
+        Self::ready(current)?;
         let saved = current
             .tasks
             .iter()
@@ -459,16 +458,28 @@ impl TaskStore {
             .get(i)
             .filter(|r| !expected.id.is_empty() && r.id == expected.id)
             .ok_or_else(|| anyhow!("执行身份已变化"))?;
+        Ok((saved, run))
+    }
+
+    /// 只有删除表示正常撤销。身份冲突、存储故障不能当作停止成功。
+    pub(crate) fn can_start(&self, task: &ScheduledTask, i: usize) -> Result<bool> {
+        let current = self.inner.lock().unwrap();
+        let (saved, run) = Self::execution(&current, task, i)?;
+        if run.status != RunStatus::Running {
+            bail!("执行记录已结束");
+        }
+        Ok(!saved.deleted)
+    }
+
+    pub(crate) fn check_notification(&self, task: &ScheduledTask, i: usize) -> Result<()> {
+        let current = self.inner.lock().unwrap();
+        let (saved, run) = Self::execution(&current, task, i)?;
         if saved.deleted {
             bail!("任务已删除，取消未开始的操作");
         }
-        if notifying {
-            if run.status != RunStatus::Succeeded || saved.notify_version != expected.notify_version
-            {
-                bail!("执行结果或通知配置已变化，取消本轮通知");
-            }
-        } else if run.status != RunStatus::Running {
-            bail!("执行记录已结束");
+        if run.status != RunStatus::Succeeded || saved.notify_version != task.runs[i].notify_version
+        {
+            bail!("执行结果或通知配置已变化，取消本轮通知");
         }
         Ok(())
     }
