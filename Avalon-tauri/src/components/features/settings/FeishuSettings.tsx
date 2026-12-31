@@ -8,6 +8,7 @@ import {
 } from '../../../lib/channelApi';
 import type { BadgeVariant } from '../../../types';
 import type { ChannelStatus, FeishuConfig, FeishuSessionMode } from '../../../types/config';
+import { ChannelBindingCard } from './ChannelBindingCard';
 import styles from './FeishuSettings.module.css';
 
 export interface FeishuSettingsProps {
@@ -193,6 +194,8 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
         </p>
       </Card>
 
+      <ChannelBindingCard channel="feishu" label="飞书" status={status} dirty={dirty} />
+
       <Card
         eyebrow="凭证"
         title="应用信息"
@@ -279,8 +282,8 @@ export function FeishuSettings({ config, onChange, dirty }: FeishuSettingsProps)
           群聊中的回复会引用触发它的那条消息。
         </p>
         <p className={styles.hint}>
-          飞书尚未绑定主人时，请先用自己的账号私聊机器人。首位符合准入条件的私聊者会自动绑定，
-          白名单留空时所有人均可通过准入。绑定后可在「设置 → 通讯录」核对、更正或补填。
+          飞书主人通过上方「主人绑定」生成一次性配对码，用本人账号首次私聊机器人发送绑定指令完成，普通私聊不会自动绑定。
+          白名单留空时所有人均可通过准入，但只有绑定主人拥有主人权限。名称和备注可在「设置 → 通讯录」维护。
         </p>
         <p className={styles.hint}>
           此开关仅控制当前主人私聊会话的自动附件回复。主动发送使用 feishu_send_to，依赖渠道运行状态，不受此开关控制。

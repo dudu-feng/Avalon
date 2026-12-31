@@ -15,10 +15,10 @@ fn target(args: &Value, contacts: Option<&ContactStore>) -> Result<Target, Strin
     let Some(id) = arg(args, &["chat_id", "open_id"]) else {
         let owner = contacts
             .and_then(|c| c.owner_open_id("feishu"))
-            .ok_or("尚未记录有效的飞书主人，请先私聊机器人或在设置 → 通讯录补填 ou_ 开头的用户 ID；通讯录待恢复时请先修复")?;
+            .ok_or("尚未绑定飞书主人，请在飞书设置中生成配对码并私聊发送 /bind <配对码>；通讯录待维护或待恢复时请先处理")?;
         // 旧通讯录可能存有会话 ID，不能把默认主人推送变成群消息。
         if !valid_feishu_id(&owner, "ou_") {
-            return Err("通讯录里的飞书主人必须是 ou_ 开头的用户，请在设置 → 通讯录更正".into());
+            return Err("通讯录里的飞书主人必须是 ou_ 开头的用户，请解绑后重新配对".into());
         }
         return Ok(Target::User(owner));
     };
@@ -126,7 +126,8 @@ mod tests {
 
     #[test]
     fn resolves_default_owner_and_explicit_user_or_chat() {
-        let root = std::env::temp_dir().join(format!("avalon-send-{:032x}", rand::random::<u128>()));
+        let root =
+            std::env::temp_dir().join(format!("avalon-send-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("contacts.json");
         let contacts = ContactStore::new(path.clone());
@@ -149,17 +150,26 @@ mod tests {
             contacts.owner_open_id("feishu").as_deref(),
             Some("ou_owner")
         );
-        std::fs::write(&path, r#"{"owners":{"feishu":{"id":"feishu:oc_room"}}}"#).unwrap();
+        let legacy = r#"{"owners":{"feishu":{"id":"feishu:oc_room"}}}"#;
+        std::fs::write(&path, legacy).unwrap();
         let contacts = ContactStore::new(path.clone());
-        assert!(target(&json!({}), Some(&contacts))
-            .unwrap_err()
-            .contains("ou_"));
+        assert!(target(&json!({}), Some(&contacts)).is_err());
         assert!(matches!(
             target(&json!({"chat_id":"oc_room"}), Some(&contacts)),
             Ok(Target::Chat(_))
         ));
-        assert!(!root.join("contacts.json").exists());
-        assert!(std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".bad-")));
+        // 旧结构保留原样，由数据维护转换，不隔离、不改写
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        assert!(contacts
+            .view("feishu", None)
+            .status
+            .legacy_version
+            .is_some());
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".bad-")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

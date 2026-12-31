@@ -20,7 +20,8 @@ use super::out::QqOut;
 use super::proto::{self, GatewayEvent, IncomingMessage, Target};
 use crate::channel::common::{inbound::InboundStore, lifecycle::ChannelInstance};
 use crate::channel::common::{sanitize_channel, PendingImages, SlotRegistry, MAX_WAITING};
-use crate::channel::contact::ContactStore;
+use crate::channel::contact::{incoming_chat_kind, ContactStore, IncomingContact};
+use crate::channel::pairing::ChannelPairing;
 use crate::config::{QqConfig, QqSessionMode};
 use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
 use crate::file::{FileSource, SaveRequest};
@@ -34,8 +35,9 @@ pub struct MessageHandler {
     engine: Arc<Engine>,
     api: QqApi,
     config: QqConfig,
-    /// 通讯录。只用于主人自动记录
+    /// 通讯录。用于普通消息自动登记，主人身份只由限时配对绑定产生
     contacts: Arc<ContactStore>,
+    pairing: Arc<ChannelPairing>,
     inbound: InboundStore,
     instance: ChannelInstance,
     slots: SlotRegistry,
@@ -56,6 +58,7 @@ impl MessageHandler {
             api: api.with_instance(instance.clone()),
             config,
             contacts,
+            pairing: Arc::new(ChannelPairing::new()),
             inbound,
             instance,
             slots: SlotRegistry::new(),
@@ -66,6 +69,11 @@ impl MessageHandler {
     pub(crate) fn with_instance(mut self, instance: ChannelInstance) -> Self {
         self.api = self.api.with_instance(instance.clone());
         self.instance = instance;
+        self
+    }
+
+    pub(crate) fn with_pairing(mut self, pairing: Arc<ChannelPairing>) -> Self {
+        self.pairing = pairing;
         self
     }
 
@@ -120,6 +128,10 @@ impl MessageHandler {
             return Ok(());
         }
 
+        if let Some(code) = msg.text.trim().strip_prefix("/bind ").map(str::trim) {
+            return self.handle_binding(&msg, code, deadline).await;
+        }
+
         // 纯附件且没有可识别图片：语音、文件、视频都不支持，明确告知而不是装死
         if msg.images.is_empty() && msg.attachment_count > 0 {
             self.reply(&msg, "目前只能处理文本和图片消息哦。", deadline)
@@ -131,9 +143,9 @@ impl MessageHandler {
             return Ok(());
         }
 
-        // 准入通过后才尝试绑定主人。白名单为空时，首位符合准入条件的私聊者生效。
+        // 普通消息在准入、去重和绑定指令处理之后自动登记通讯录。
         self.instance.ensure_current()?;
-        self.record_owner(&msg);
+        self.register_message(&msg);
 
         self.dispatch(msg, deadline).await
     }
@@ -197,19 +209,56 @@ impl MessageHandler {
             .collect()
     }
 
-    /// 首次私聊时把发信人记为主人。只写 id + 昵称，画像归灵魂模块
-    fn record_owner(&self, msg: &IncomingMessage) {
-        if msg.is_group() || msg.sender_open_id.is_empty() {
-            return;
+    /// 处理 `/bind <配对码>`：仅当前连接实例的私聊生效；群聊中的指令静默忽略。
+    async fn handle_binding(
+        &self,
+        msg: &IncomingMessage,
+        code: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        if msg.chat_type != proto::ChatType::C2c
+            || msg.sender_open_id.is_empty()
+            || msg.chat_id.is_empty()
+        {
+            return Ok(());
         }
-        let name = msg.sender_name.as_deref().unwrap_or("");
-        match self.contacts.record_owner("qq", &msg.sender_open_id, name) {
-            Ok(true) => log::info!(
-                target: "qq",
-                "已记录 QQ 主人到通讯录，qq_send_to 未指定目标时将发给该用户"
-            ),
-            Ok(false) => {}
-            Err(e) => log::warn!(target: "qq", "记录 QQ 主人失败: {e:#}"),
+        if !self.pairing.has_active() {
+            return Ok(());
+        }
+        let result = self.pairing.bind(code, || {
+            self.instance.ensure_current()?;
+            self.contacts.bind_owner(
+                "qq",
+                None,
+                &msg.sender_open_id,
+                &msg.chat_id,
+                msg.sender_name.as_deref(),
+                None,
+            )?;
+            Ok(())
+        });
+        let text = match &result {
+            Ok(()) => "主人绑定成功，可以开始对话了。",
+            Err(e) => e.channel_reply(),
+        };
+        if let Err(e) = self.reply(msg, text, deadline).await {
+            log::warn!(target: "qq", "发送绑定结果提示失败: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// 普通消息自动登记用户与对应会话；QQ 只提供发言人昵称，不提供会话名称。
+    fn register_message(&self, msg: &IncomingMessage) {
+        if let Err(e) = self.contacts.register_message(IncomingContact {
+            channel: "qq",
+            bot_id: None,
+            chat_kind: incoming_chat_kind("qq", Some(msg.chat_type.as_str())),
+            chat_id: (!msg.chat_id.is_empty()).then_some(msg.chat_id.as_str()),
+            sender_id: (!msg.sender_open_id.is_empty()).then_some(msg.sender_open_id.as_str()),
+            user_name: msg.sender_name.as_deref(),
+            chat_name: None,
+        }) {
+            log::warn!(target: "qq", "自动登记通讯录失败: {e:#}");
         }
     }
 

@@ -63,15 +63,15 @@ it('保留会话原件供查阅，不再提供旧结构恢复入口', () => {
   }));
   expect(html).toContain('original-1');
   expect(html).toContain('4 个文件');
-  expect(html.match(/<button\b/g)).toHaveLength(3);
+  expect(html.match(/<button\b/g)).toHaveLength(5);
   expect(html).not.toContain('恢复');
 });
 
-it('数据维护初始只有三个动作，记录默认收起', () => {
+it('数据维护初始动作包含会话与通讯录，记录默认收起', () => {
   const html = renderToStaticMarkup(createElement(MaintenancePanel, {
     dirty: false, maintenance: { busy: null, backups: [], runs: [], loadHistory: vi.fn() } as never,
   }));
-  expect(html.match(/<button\b/g)).toHaveLength(3);
-  for (const label of ['重建向量记忆库', '检查会话结构', '重构会话结构', '备份与记录']) expect(html).toContain(label);
+  expect(html.match(/<button\b/g)).toHaveLength(5);
+  for (const label of ['重建向量记忆库', '检查会话结构', '重构会话结构', '检查通讯录结构', '转换通讯录结构', '备份与记录']) expect(html).toContain(label);
   expect(html).not.toMatch(/<details[^>]* open|体检|推荐组合|高级操作|待处理/);
 });

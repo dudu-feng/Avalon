@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
+use crate::channel::pairing::ChannelBinding;
 use crate::channel::{ChannelKind, ChannelManager, ChannelStatus};
 use crate::config::ConfigStore;
 use crate::engine::Engine;
@@ -94,8 +95,63 @@ pub fn wecom_pair(
     channels.wecom_pair(&config.get().wecom.bot_id)
 }
 #[tauri::command]
-pub fn wecom_unbind(channels: State<'_, Arc<ChannelManager>>) -> Result<(), String> {
-    channels.wecom_unbind()
+pub fn wecom_unbind(
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+) -> Result<(), String> {
+    channels.wecom_unbind(Some(&config.get().wecom.bot_id))
+}
+
+fn parse_channel(channel: &str) -> Result<ChannelKind, String> {
+    match channel.trim() {
+        "feishu" => Ok(ChannelKind::Feishu),
+        "qq" => Ok(ChannelKind::Qq),
+        "wecom" => Ok(ChannelKind::Wecom),
+        _ => Err("未知渠道，只支持 feishu / qq / wecom".to_string()),
+    }
+}
+
+fn channel_bot(kind: ChannelKind, config: &ConfigStore) -> Option<String> {
+    (kind == ChannelKind::Wecom).then(|| config.get().wecom.bot_id)
+}
+
+/// 统一查询渠道主人绑定与配对状态
+#[tauri::command]
+pub fn channel_binding(
+    channel: String,
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+) -> Result<ChannelBinding, String> {
+    let kind = parse_channel(&channel)?;
+    let bot = channel_bot(kind, &config);
+    Ok(channels.channel_binding(kind, bot.as_deref()))
+}
+
+/// 统一生成当前渠道连接实例的限时配对码
+#[tauri::command]
+pub fn channel_pair(
+    channel: String,
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+) -> Result<ChannelBinding, String> {
+    config
+        .ensure_ready()
+        .map_err(|_| "配置未就绪".to_string())?;
+    let kind = parse_channel(&channel)?;
+    let bot = channel_bot(kind, &config);
+    channels.channel_pair(kind, bot.as_deref())
+}
+
+/// 统一解绑当前渠道（企微为当前机器人范围）的主人用户和主人私聊
+#[tauri::command]
+pub fn channel_unbind(
+    channel: String,
+    channels: State<'_, Arc<ChannelManager>>,
+    config: State<'_, ConfigStore>,
+) -> Result<(), String> {
+    let kind = parse_channel(&channel)?;
+    let bot = channel_bot(kind, &config);
+    channels.channel_unbind(kind, bot.as_deref())
 }
 
 /// 测试 QQ 凭证：取一次 token 和网关地址，不建立长连接

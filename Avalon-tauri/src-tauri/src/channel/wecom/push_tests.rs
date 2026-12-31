@@ -99,7 +99,11 @@ async fn owner_push_without_callback_and_passive_reply_have_independent_receipts
 async fn member_group_and_opaque_owner_use_exact_scoped_targets() {
     let mut m = Mock::new().await;
     m.ready().await;
-    m.runtime.update_owner("qq:用户:一", "测试").unwrap();
+    m.runtime.contacts.unbind_wecom_owner().unwrap();
+    m.runtime
+        .contacts
+        .bind_wecom_owner(&m.runtime.config.bot_id, "qq:用户:一")
+        .unwrap();
     let ctx = ToolContext::owner_desktop();
     let tools = m.tools();
     let mut ids = HashSet::new();

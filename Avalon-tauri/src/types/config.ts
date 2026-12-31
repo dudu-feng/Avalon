@@ -97,13 +97,15 @@ export interface WecomConfig {
   reply_attachments: boolean;
 }
 
-/** 企业微信当前机器人范围内的主人绑定与一次性配对状态。 */
-export interface WecomBinding {
+/** 渠道当前主人绑定与一次性配对状态（飞书、QQ、企业微信统一）。 */
+export interface ChannelBinding {
   bound: boolean;
   owner_id: string | null;
   code: string | null;
   expires_in: number;
 }
+
+/** 兼容旧命名；与企业微信同结构。 */
 
 /** OneBot 11 预留配置。代码未实现，设置页只展示、不启用 */
 export interface QqOnebotConfig {

@@ -5,6 +5,7 @@ use super::steps;
 use super::types::{CheckResult, MaintenanceCtx, ProgressSink, StepApply};
 
 pub const STRUCTURE: &str = "session.chunks_v2_backfill";
+pub const CONTACTS: &str = "contacts.v2_convert";
 pub const VECTOR: &str = "vector.rebuild";
 
 pub struct StepDef {
@@ -20,6 +21,12 @@ const STEPS: &[StepDef] = &[
         needs_backup: true,
         check: steps::session::structure_check,
         apply: steps::session::structure_apply,
+    },
+    StepDef {
+        id: CONTACTS,
+        needs_backup: true,
+        check: steps::contacts::check,
+        apply: steps::contacts::apply,
     },
     StepDef {
         id: VECTOR,
@@ -46,8 +53,10 @@ mod tests {
     #[test]
     fn only_independent_structure_and_vector_actions_are_exposed() {
         assert!(resolve(&[STRUCTURE.into()]).unwrap().needs_backup);
+        assert!(resolve(&[CONTACTS.into()]).unwrap().needs_backup);
         assert!(!resolve(&[VECTOR.into()]).unwrap().needs_backup);
         assert!(resolve(&[STRUCTURE.into(), VECTOR.into()]).is_err());
+        assert!(resolve(&[CONTACTS.into(), VECTOR.into()]).is_err());
         assert!(resolve(&[]).is_err());
         for id in [
             "session.chunks_v2_compact",

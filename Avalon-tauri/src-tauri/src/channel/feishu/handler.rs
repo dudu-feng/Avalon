@@ -20,8 +20,9 @@ use super::reaction::{ReactionGate, ReactionTracker};
 use super::stream;
 use crate::channel::common::{inbound::InboundStore, lifecycle::ChannelInstance};
 use crate::channel::common::{sanitize_channel, PendingImages, SlotRegistry, MAX_WAITING};
-use crate::channel::contact::ContactStore;
+use crate::channel::contact::{incoming_chat_kind, ContactStore, IncomingContact};
 use crate::channel::delivery::{self, Outcome, Target};
+use crate::channel::pairing::ChannelPairing;
 use crate::config::{FeishuConfig, FeishuSessionMode};
 use crate::engine::{Engine, EngineEvent, ReplyTarget, RunContext, UserInput};
 use crate::file::{DesktopDelivery, FileSource, SaveRequest};
@@ -122,8 +123,9 @@ pub struct MessageHandler {
     config: FeishuConfig,
     /// 机器人自身 open_id，用于判断群聊里是否 @ 了自己
     bot_open_id: String,
-    /// 通讯录。只用于主人自动记录 —— 普通用户仍由智能体主动调用工具维护
+    /// 通讯录。用于普通消息自动登记，主人身份只由限时配对绑定产生
     contacts: Arc<ContactStore>,
+    pairing: Arc<ChannelPairing>,
     inbound: InboundStore,
     instance: ChannelInstance,
     /// 每会话一把串行锁
@@ -150,6 +152,7 @@ impl MessageHandler {
             config,
             bot_open_id,
             contacts,
+            pairing: Arc::new(ChannelPairing::new()),
             inbound,
             instance,
             slots: SlotRegistry::new(),
@@ -164,28 +167,57 @@ impl MessageHandler {
         self
     }
 
-    /// 首次私聊时把发信人记为主人，供 feishu_send_to 的默认目标使用。
-    ///
-    /// 必须在准入判定之后调用 —— 放在白名单过滤之前的话，
-    /// 组织里任意一个未授权的人私聊一句就能把自己封为主人。
-    ///
-    /// 只写 id；飞书事件不带昵称，主人区允许昵称为空，需要时可在前端补填。
-    /// `record_owner` 内部是「第一个私聊者生效」，重复调用不会覆盖。
-    fn record_owner(&self, msg: &IncomingMessage) {
-        // 群里 @ 一下不代表这人是主人，只认私聊
-        if msg.chat_type.as_deref() != Some("p2p") || msg.sender_open_id.is_empty() {
-            return;
-        }
-        match self
-            .contacts
-            .record_owner("feishu", &msg.sender_open_id, "")
+    pub(crate) fn with_pairing(mut self, pairing: Arc<ChannelPairing>) -> Self {
+        self.pairing = pairing;
+        self
+    }
+
+    /// 处理 `/bind <配对码>`：仅当前连接实例的私聊、存在有效配对码时尝试绑定。
+    /// 群聊或未知会话类型中的指令不绑定、不回显，也不进入模型、历史或日志正文。
+    async fn handle_binding(&self, msg: &IncomingMessage, code: &str) -> Result<()> {
+        if msg.chat_type.as_deref() != Some("p2p")
+            || msg.sender_open_id.is_empty()
+            || msg.chat_id.is_empty()
         {
-            Ok(true) => log::info!(
-                target: "feishu",
-                "已记录飞书主人到通讯录，feishu_send_to 未指定目标时将发给该用户"
-            ),
-            Ok(false) => {}
-            Err(e) => log::warn!(target: "feishu", "记录飞书主人失败: {e:#}"),
+            return Ok(());
+        }
+        if !self.pairing.has_active() {
+            return Ok(());
+        }
+        let result = self.pairing.bind(code, || {
+            self.instance.ensure_current()?;
+            self.contacts.bind_owner(
+                "feishu",
+                None,
+                &msg.sender_open_id,
+                &msg.chat_id,
+                None,
+                None,
+            )?;
+            Ok(())
+        });
+        let text = match &result {
+            Ok(()) => "主人绑定成功，可以开始对话了。",
+            Err(e) => e.channel_reply(),
+        };
+        if let Err(e) = self.reply_text(msg, text).await {
+            log::warn!(target: "feishu", "发送绑定结果提示失败: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// 普通消息自动登记用户与对应会话；失败只记录日志，不阻断本轮对话。
+    fn register_message(&self, msg: &IncomingMessage) {
+        if let Err(e) = self.contacts.register_message(IncomingContact {
+            channel: "feishu",
+            bot_id: None,
+            chat_kind: incoming_chat_kind("feishu", msg.chat_type.as_deref()),
+            chat_id: (!msg.chat_id.is_empty()).then_some(msg.chat_id.as_str()),
+            sender_id: (!msg.sender_open_id.is_empty()).then_some(msg.sender_open_id.as_str()),
+            user_name: None,
+            chat_name: None,
+        }) {
+            log::warn!(target: "feishu", "自动登记通讯录失败: {e:#}");
         }
     }
 
@@ -250,6 +282,10 @@ impl MessageHandler {
             return Ok(());
         }
 
+        if let Some(code) = msg.text.trim().strip_prefix("/bind ").map(str::trim) {
+            return self.handle_binding(&msg, code).await;
+        }
+
         match msg.message_type.as_str() {
             "text" => {}
             // 图片资源在准入之后才下载：没资格的人不该触发网络请求
@@ -265,9 +301,9 @@ impl MessageHandler {
             return Ok(());
         }
 
-        // 准入全部通过，这才是一个「有资格成为主人」的人
+        // 普通消息在准入、去重和绑定指令处理之后自动登记通讯录。
         self.instance.ensure_current()?;
-        self.record_owner(&msg);
+        self.register_message(&msg);
 
         self.dispatch(msg).await
     }
@@ -380,7 +416,11 @@ impl MessageHandler {
         let result = self.drive(&msg, &channel, pending).await;
 
         // 成败要分开标：之前无论如何都打「完成」，ReAct 崩了也显示 ✅
-        let final_emoji = if result.as_ref().err().is_some_and(|e| e.is::<delivery::Unconfirmed>()) {
+        let final_emoji = if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.is::<delivery::Unconfirmed>())
+        {
             // 回执未知时只撤掉处理中，不把可能已送达的正文标成成功或失败。
             ""
         } else if result.is_ok() {
@@ -477,7 +517,10 @@ impl MessageHandler {
                 if let EngineEvent::Done { delivery, .. } = &ev {
                     // Engine 在持久提交成功后才发 Done；领取仍由 delivery::deliver 验证。
                     if let Some(sender) = done_tx.take() {
-                        if let Some(delivery) = delivery.as_ref().filter(|d| !d.metadata.attachments.is_empty()) {
+                        if let Some(delivery) = delivery
+                            .as_ref()
+                            .filter(|d| !d.metadata.attachments.is_empty())
+                        {
                             let _ = sender.try_send(delivery.metadata.clone());
                         }
                     }
@@ -489,7 +532,9 @@ impl MessageHandler {
             let delivery = done_rx.recv().await?;
             Some(match attachment_target.as_ref() {
                 Some(target) => self.deliver_attachments(target, delivery, true).await,
-                None => Err(anyhow::anyhow!("拒绝向未启用或无有效私聊锚点的飞书消息投递附件")),
+                None => Err(anyhow::anyhow!(
+                    "拒绝向未启用或无有效私聊锚点的飞书消息投递附件"
+                )),
             })
         };
         // 不丢弃 Engine future：停止与压缩异常也要完成其落盘和队列清理。
@@ -530,7 +575,12 @@ impl MessageHandler {
             return Err(delivery::Unconfirmed.into());
         }
         if text.rejected > 0 || text.not_attempted > 0 {
-            bail!("正文交付：已确认 {} 条，被拒绝 {} 条，未提交 {} 条", text.confirmed, text.rejected, text.not_attempted);
+            bail!(
+                "正文交付：已确认 {} 条，被拒绝 {} 条，未提交 {} 条",
+                text.confirmed,
+                text.rejected,
+                text.not_attempted
+            );
         }
         Ok(())
     }

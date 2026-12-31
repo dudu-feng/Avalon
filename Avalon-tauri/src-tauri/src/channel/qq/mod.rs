@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::channel::common::lifecycle::ChannelInstance;
 use crate::channel::contact::ContactStore;
+use crate::channel::pairing::ChannelPairing;
 use crate::channel::{ChannelStatus, QqHandle, StatusCell};
 use crate::config::QqConfig;
 use crate::engine::Engine;
@@ -30,6 +31,7 @@ pub(crate) async fn run(
     status: Arc<StatusCell>,
     contacts: Arc<ContactStore>,
     handle: Arc<QqHandle>,
+    pairing: Arc<ChannelPairing>,
     instance: ChannelInstance,
 ) {
     let _instance_guard = instance.guard();
@@ -65,7 +67,8 @@ pub(crate) async fn run(
 
     let handler = Arc::new(
         MessageHandler::new(engine, api.clone(), config.clone(), contacts)
-            .with_instance(instance.clone()),
+            .with_instance(instance.clone())
+            .with_pairing(pairing.clone()),
     );
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -91,6 +94,7 @@ pub(crate) async fn run(
     );
     gateway.run(tx).await;
 
+    pairing.reset();
     instance.cancel();
     consumer.abort();
 }

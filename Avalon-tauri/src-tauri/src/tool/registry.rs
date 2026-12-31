@@ -121,7 +121,7 @@ impl ToolSet {
         self
     }
 
-    /// 注入渠道通讯录，启用 record_user / update_user / get_user / list_users / get_owner_contact 工具
+    /// 注入渠道通讯录，启用 get_owner_contact / query_contacts / update_contact 工具
     pub fn with_contacts(mut self, contacts: Arc<ContactStore>) -> Self {
         self.contacts = Some(contacts);
         self
@@ -220,8 +220,12 @@ impl ToolSet {
         let sandbox = self.sandbox();
         let mut defs = tool_defs(&sandbox);
         let channel_reply = ctx.is_owner
-            && ctx.desktop_delivery.as_ref().is_some_and(|run| run.reply_allowed());
-        if ctx.is_owner && ctx.desktop_delivery.is_some()
+            && ctx
+                .desktop_delivery
+                .as_ref()
+                .is_some_and(|run| run.reply_allowed());
+        if ctx.is_owner
+            && ctx.desktop_delivery.is_some()
             && (matches!(ctx.channel.as_str(), "desktop" | "feishu")
                 || (ctx.channel == "wecom" && channel_reply))
         {
@@ -403,13 +407,15 @@ impl ToolSet {
                 return None;
             }
             let started = std::time::Instant::now();
-            let result = check_tool_permission(config.as_ref(), contacts.as_deref(), &ctx, "read_file").and_then(|()| {
-                fs_tools::read_file_with_evidence(
-                    &args,
-                    &sandbox_from_config(config.as_ref()),
-                    observe,
-                )
-            });
+            let result =
+                check_tool_permission(config.as_ref(), contacts.as_deref(), &ctx, "read_file")
+                    .and_then(|()| {
+                        fs_tools::read_file_with_evidence(
+                            &args,
+                            &sandbox_from_config(config.as_ref()),
+                            observe,
+                        )
+                    });
             Some(timed_fs_result(result, started, blocking_tracker.as_ref()))
         })
         .await
@@ -557,10 +563,15 @@ impl ToolRegistry for ToolSet {
                     return None;
                 }
                 let started = std::time::Instant::now();
-                let result =
-                    check_tool_permission(self.config.as_ref(), self.contacts.as_deref(), ctx, name).and_then(|()| {
-                        fs_tools::get_directory_contents_with_evidence(args, &self.sandbox(), true)
-                    });
+                let result = check_tool_permission(
+                    self.config.as_ref(),
+                    self.contacts.as_deref(),
+                    ctx,
+                    name,
+                )
+                .and_then(|()| {
+                    fs_tools::get_directory_contents_with_evidence(args, &self.sandbox(), true)
+                });
                 Some(timed_fs_result(result, started, tracker))
             }
             _ => {
@@ -589,11 +600,12 @@ impl ToolRegistry for ToolSet {
                 .desktop_delivery
                 .clone()
                 .filter(|run| {
-                    ctx.is_owner && match ctx.channel.as_str() {
-                        "wecom" => run.reply_allowed(),
-                        "desktop" | "feishu" => !workspace_file,
-                        _ => false,
-                    }
+                    ctx.is_owner
+                        && match ctx.channel.as_str() {
+                            "wecom" => run.reply_allowed(),
+                            "desktop" | "feishu" => !workspace_file,
+                            _ => false,
+                        }
                 })
                 .ok_or_else(|| "当前会话未启用该附件导入操作".to_string())?;
             let requested = args
@@ -649,24 +661,16 @@ impl ToolRegistry for ToolSet {
         }
 
         let output = match name {
-            "record_user" => match &self.contacts {
-                Some(s) => contact_tools::record_user(args, s, ctx),
-                None => "通讯录未配置".to_string(),
-            },
-            "update_user" => match &self.contacts {
-                Some(s) => contact_tools::update_user(args, s, ctx),
-                None => "通讯录未配置".to_string(),
-            },
-            "get_user" => match &self.contacts {
-                Some(s) => contact_tools::get_user(args, s, ctx),
-                None => "通讯录未配置".to_string(),
-            },
-            "list_users" => match &self.contacts {
-                Some(s) => contact_tools::list_users(args, s, ctx),
-                None => "通讯录未配置".to_string(),
-            },
             "get_owner_contact" => match &self.contacts {
-                Some(s) => contact_tools::get_owner_contact(s, ctx),
+                Some(s) => contact_tools::get_owner_contact(args, s, ctx),
+                None => "通讯录未配置".to_string(),
+            },
+            "query_contacts" => match &self.contacts {
+                Some(s) => contact_tools::query_contacts(args, s, ctx),
+                None => "通讯录未配置".to_string(),
+            },
+            "update_contact" => match &self.contacts {
+                Some(s) => contact_tools::update_contact(args, s, ctx),
                 None => "通讯录未配置".to_string(),
             },
             "read_file" => return fs_tools::read_file(args, &self.sandbox()),
@@ -714,11 +718,9 @@ impl ToolRegistry for ToolSet {
                 None => "记忆检索未配置".to_string(),
             },
             "read_memory_chunk" => match &self.memory {
-                Some(m) => memory_tools::read_memory_chunk(
-                    args,
-                    m.as_ref(),
-                    self.session.as_deref(),
-                ),
+                Some(m) => {
+                    memory_tools::read_memory_chunk(args, m.as_ref(), self.session.as_deref())
+                }
                 None => "记忆详情未配置".to_string(),
             },
             "list_session_history" => match &self.session {
@@ -739,7 +741,11 @@ impl ToolRegistry for ToolSet {
                         let contacts = self.contacts.clone();
                         tokio::task::spawn_blocking(move || {
                             super::check_current_owner(&ctx, contacts.as_deref())?;
-                            Ok::<_, String>(history_tools::read_tool_result(&args, session.as_ref(), &ctx))
+                            Ok::<_, String>(history_tools::read_tool_result(
+                                &args,
+                                session.as_ref(),
+                                &ctx,
+                            ))
                         })
                         .await
                         .map_err(|_| "读取工具结果失败: 记录暂不可用".to_string())??
@@ -792,7 +798,10 @@ impl ToolRegistry for ToolSet {
                 None => "技能未配置".to_string(),
             },
             "install_skill" => match &self.skill {
-                Some(s) => skill_tools::install_skill(args, s, &self.http, ctx, self.contacts.as_deref()).await,
+                Some(s) => {
+                    skill_tools::install_skill(args, s, &self.http, ctx, self.contacts.as_deref())
+                        .await
+                }
                 None => "技能未配置".to_string(),
             },
             "get_soul_entry" => match &self.soul {
@@ -1168,7 +1177,11 @@ mod tests {
             ("feishu", crate::session::MessageSource::Feishu),
             ("qq", crate::session::MessageSource::Qq),
         ] {
-            let sender = if channel == "feishu" { "feishu:ou_fixture" } else { "qq:fixture" };
+            let sender = if channel == "feishu" {
+                "feishu:ou_fixture"
+            } else {
+                "qq:fixture"
+            };
             for chat_type in [None, Some("unknown")] {
                 let origin = crate::session::MessageOrigin {
                     source,
@@ -1181,10 +1194,7 @@ mod tests {
                 ctx.channel = channel.to_string();
                 denied.push(ctx);
             }
-            for chat_type in [
-                if channel == "feishu" { "p2p" } else { "c2c" },
-                "group",
-            ] {
+            for chat_type in [if channel == "feishu" { "p2p" } else { "c2c" }, "group"] {
                 let origin = crate::session::MessageOrigin {
                     source,
                     trust: crate::session::TrustLevel::Owner,
@@ -1270,7 +1280,14 @@ mod tests {
         let contacts = ContactStore::new(path.clone());
         contacts.bind_wecom_owner(bot, user).unwrap();
         contacts
-            .update_wecom_owner(bot, user, "工具可读昵称")
+            .update_contact(
+                "wecom",
+                Some(bot),
+                crate::channel::contact::ContactKind::User,
+                user,
+                Some("工具可读昵称"),
+                None,
+            )
             .unwrap();
         drop(contacts);
         let contacts = Arc::new(ContactStore::new(path));
@@ -1287,18 +1304,22 @@ mod tests {
         let ctx = ToolContext::from_origin(&origin);
         assert!(tool_names(&set, &ctx).contains(&"get_owner_contact".to_string()));
         let out = set
-            .invoke_tool_result(&ctx, "get_owner_contact", &json!({}))
+            .invoke_tool_result(&ctx, "get_owner_contact", &json!({"channel":"wecom"}))
             .await
             .unwrap();
+        assert!(out.contains("渠道：企业微信"));
         assert!(out.contains("工具可读昵称"));
-        assert!(out.contains(ctx.sender_id.as_deref().unwrap()));
-        assert!(out.contains(&format!("机器人范围：{bot}")));
+        assert!(out.contains(user));
         let ordinary = set
-            .invoke_tool_result(&ctx, "list_users", &json!({}))
+            .invoke_tool_result(
+                &ctx,
+                "query_contacts",
+                &json!({"channel":"wecom","kind":"user"}),
+            )
             .await
             .unwrap();
-        assert!(ordinary.contains("普通用户通讯录为空"));
-        assert!(ordinary.contains("get_owner_contact"));
+        assert!(ordinary.contains("主人用户"));
+        assert!(ordinary.contains("工具可读昵称"));
 
         let schema = set.get_tools_schema(&ctx);
         let send = schema
@@ -1323,7 +1344,7 @@ mod tests {
         assert!(group.private_memory_allowed());
         assert!(tool_names(&set, &group).contains(&"wecom_send_to".to_string()));
         assert!(set
-            .invoke_tool_result(&group, "get_owner_contact", &json!({}))
+            .invoke_tool_result(&group, "get_owner_contact", &json!({"channel":"wecom"}))
             .await
             .is_ok());
         assert!(tool_names(&set, &untrusted).is_empty());
@@ -1333,19 +1354,19 @@ mod tests {
             .unwrap_err()
             .contains("权限不足"));
         assert!(set
-            .invoke_tool_result(&untrusted, "get_owner_contact", &json!({}))
+            .invoke_tool_result(&untrusted, "get_owner_contact", &json!({"channel":"wecom"}))
             .await
             .unwrap_err()
             .contains("权限不足"));
         contacts.unbind_wecom_owner().unwrap();
         assert!(set
-            .invoke_tool_result(&ctx, "get_owner_contact", &json!({}))
+            .invoke_tool_result(&ctx, "get_owner_contact", &json!({"channel":"wecom"}))
             .await
             .unwrap_err()
             .contains("权限不足"));
         contacts.bind_wecom_owner("another-bot", user).unwrap();
         assert!(set
-            .invoke_tool_result(&ctx, "get_owner_contact", &json!({}))
+            .invoke_tool_result(&ctx, "get_owner_contact", &json!({"channel":"wecom"}))
             .await
             .unwrap_err()
             .contains("权限不足"));
@@ -1488,10 +1509,10 @@ mod tests {
                 std::env::temp_dir().join("avalon-contact-registry-owner-test.json"),
             )));
         let names = tool_names(&set, &ToolContext::owner_desktop());
-        assert!(names.contains(&"record_user".to_string()));
-        assert!(names.contains(&"update_user".to_string()));
-        assert!(names.contains(&"get_user".to_string()));
-        assert!(names.contains(&"list_users".to_string()));
         assert!(names.contains(&"get_owner_contact".to_string()));
+        assert!(names.contains(&"query_contacts".to_string()));
+        assert!(names.contains(&"update_contact".to_string()));
+        assert!(!names.contains(&"record_user".to_string()));
+        assert!(!names.contains(&"list_users".to_string()));
     }
 }

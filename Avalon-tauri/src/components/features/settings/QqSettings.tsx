@@ -9,6 +9,7 @@ import type {
   QqOfficialConfig,
   QqSessionMode,
 } from '../../../types/config';
+import { ChannelBindingCard } from './ChannelBindingCard';
 import styles from './QqSettings.module.css';
 
 export interface QqSettingsProps {
@@ -207,6 +208,8 @@ export function QqSettings({ config, onChange, dirty }: QqSettingsProps) {
         </p>
       </Card>
 
+      <ChannelBindingCard channel="qq" label="QQ" status={status} dirty={dirty} />
+
       <Card
         eyebrow="凭证"
         title="开放平台应用"
@@ -316,8 +319,8 @@ export function QqSettings({ config, onChange, dirty }: QqSettingsProps) {
           用户身份是 openid，不是 QQ 号；openid 按应用隔离，换 AppID 后白名单必须重新配置。
         </p>
         <p className={styles.hint}>
-          QQ 尚未绑定主人时，请先用自己的账号私聊机器人。首位符合准入条件的私聊者会自动绑定，
-          白名单留空时所有人均可通过准入。开启图片回复前，请在「设置 → 通讯录」核对 QQ 主人并手工保存一次。
+          QQ 主人通过上方「主人绑定」生成一次性配对码，用本人账号首次私聊机器人发送绑定指令完成，普通私聊不会自动绑定。
+          白名单留空时所有人均可通过准入，但只有绑定主人拥有主人权限。名称和备注可在「设置 → 通讯录」维护。
         </p>
         <p className={styles.hint}>
           QQ 的图片和文字通常分两条消息送达。填写询问文本后，收到纯图片只会先回复这句话并把图片挂起，

@@ -504,7 +504,7 @@ where
                         }
                         if cmd=="aibot_msg_callback" {
                             let Some(message)=proto::Incoming::parse(&frame,&runtime.config.bot_id) else {continue;};
-                            let pairing=message.text.trim().starts_with("/bind ") && runtime.binding().code.is_some();
+                            let pairing=message.text.trim().starts_with("/bind ");
                             let authorization=if pairing { None } else {
                                 match runtime.capture_authorization(&message.route) {
                                     Ok(ticket)=>Some(ticket),

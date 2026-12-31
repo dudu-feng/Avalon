@@ -308,7 +308,7 @@ async fn buffered_callback_keeps_its_original_authorization_after_rebinding() {
     assert!(!*ticket.borrow());
     m.runtime.unbind().unwrap();
     let code = m.runtime.pair().unwrap().code.unwrap();
-    assert!(m.runtime.bind("user", &code).unwrap());
+    assert!(m.runtime.bind("user", &code).is_ok());
     assert!(*ticket.borrow());
     assert!(!*m
         .runtime

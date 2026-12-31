@@ -1,90 +1,70 @@
 // 通讯录工具 schema。
+//
+// 三个工具均只对主人开放，每次明确指定渠道，不跨渠道推断。
+// 普通消息由渠道自动登记，不再提供手动建档工具。
 
 use serde_json::json;
 
 use super::ToolDef;
 
-/// 通讯录工具定义。
-///
-/// 记录/更新/查询自己对所有上下文开放；枚举通讯录和查主人通讯录只对主人开放。
-/// 通讯录不挂在消息准入流程上，是否记录完全由模型决定。
+const CHANNEL_PROP: &str = "渠道：feishu（飞书）、qq 或 wecom（企业微信）";
+const KIND_PROP: &str = "记录类型：user（用户）、private（私聊）或 group（群聊）";
+
 pub(crate) fn contact_tool_defs(is_owner: bool) -> Vec<ToolDef> {
-    let mut defs = vec![
-        ToolDef {
-            name: "record_user",
-            description: "向通讯录记录一个新的普通用户，主人请用 get_owner_contact 查询，不重复登记。\
-                          只在遇到值得长期记住的新用户时调用；已存在的用户请改用 update_user。\
-                          id 使用消息来源的规范 id（feishu:ou_xxx / qq:xxx / wecom:{bot字节数}:{bot}:{userid}）；\
-                          裸 id 按当前渠道补全，企微还需当前消息的机器人范围，不要构造 wecom:裸userid。\
-                          name 是显示名，profile 是用户画像（身份、关注点、沟通偏好等）。"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "用户 id，如 feishu:ou_xxx；裸 id 按当前渠道补前缀"},
-                    "name": {"type": "string", "description": "显示名；不知道时可先用占位名"},
-                    "profile": {"type": "string", "description": "可选，用户画像"}
-                },
-                "required": ["id", "name"]
-            }),
-        },
-        ToolDef {
-            name: "update_user",
-            description: "更新通讯录里已有普通用户的 name / profile，不用于主人记录。\
-                          profile 是整体替换，不是追加；要保留旧内容，先 get_user 读出再写完整画像。"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "用户 id"},
-                    "name": {"type": "string", "description": "可选，新显示名"},
-                    "profile": {"type": "string", "description": "可选，完整用户画像（整体替换）"}
-                },
-                "required": ["id"]
-            }),
-        },
-        ToolDef {
-            name: "get_user",
-            description: "查询通讯录里某个普通用户的详情（id、name、profile）；主人请用 get_owner_contact。\
-                          优先用 id；name 只在主人上下文可用，重名时返回候选。\
-                          非主人只能查询自己的记录。"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "用户 id"},
-                    "name": {"type": "string", "description": "可选，按名字查（仅主人）"}
-                }
-            }),
-        },
-    ];
-
-    if is_owner {
-        defs.push(ToolDef {
-            name: "list_users",
-            description: "列出通讯录里已记录的普通用户（id、name、画像摘要），支持按关键词过滤。\
-                          不包含主人，空列表不代表未绑定主人；查主人请用 get_owner_contact。\
-                          只用于主人查看，不会主动拉取群成员。"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "可选：按 id / name / 画像关键词模糊匹配"},
-                    "limit": {"type": "integer", "description": "默认 20，最大 100"}
-                }
-            }),
-        });
-        defs.push(ToolDef {
-            name: "get_owner_contact",
-            description: "获取飞书、QQ、企业微信主人的规范 id 与已保存昵称；企业微信同时返回机器人范围。\
-                          主人单独存于通讯录，不出现在 list_users，也不应通过 record_user 重复登记。\
-                          企业微信需先用设置中的配对码完成私聊配对，昵称可在设置 → 通讯录更正；\
-                          昵称缺失时如实说明，不从其他渠道猜填，也不把机器人名称当作主人姓名。\
-                          主人画像由灵魂模块维护，渠道绑定不会自动填写灵魂条目。"
-                .to_string(),
-            parameters: json!({ "type": "object", "properties": {} }),
-        });
+    // 非主人不能使用任何通讯录工具
+    if !is_owner {
+        return Vec::new();
     }
-
-    defs
+    vec![
+        ToolDef {
+            name: "get_owner_contact",
+            description: "查询指定渠道绑定的主人及主人私聊。两者 ID 可能不同，缺失时不跨渠道推断。"
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "enum": ["feishu", "qq", "wecom"], "description": CHANNEL_PROP}
+                },
+                "required": ["channel"]
+            }),
+        },
+        ToolDef {
+            name: "query_contacts",
+            description:
+                "在指定渠道内查用户、私聊或群聊。用原始 ID 读取详情，按关键词搜索或分页浏览。\
+                          日期格式的自动名称是临时代称。重名时结合 ID 区分。\
+                          在群聊中不要把用户或私聊的备注转述给群里。"
+                    .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "enum": ["feishu", "qq", "wecom"], "description": CHANNEL_PROP},
+                    "kind": {"type": "string", "enum": ["user", "private", "group"], "description": KIND_PROP},
+                    "id": {"type": "string", "description": "可选：平台原始 ID，精确读取完整记录与完整备注"},
+                    "query": {"type": "string", "description": "可选：按名称、原始 ID 或备注查找，不区分大小写"},
+                    "page": {"type": "integer", "description": "可选：列表页码，从 1 开始，每页 20 条"}
+                },
+                "required": ["channel", "kind"]
+            }),
+        },
+        ToolDef {
+            name: "update_contact",
+            description:
+                "按渠道、类型和原始 ID 修改已有记录的名称或备注。只传需要修改的字段，备注整体替换；\
+                          替换前先查询核对原备注，避免误删其他信息。空备注表示清空。\
+                          不能修改身份和绑定关系，名称需非空且不能使用系统自动代称格式。"
+                    .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string", "enum": ["feishu", "qq", "wecom"], "description": CHANNEL_PROP},
+                    "kind": {"type": "string", "enum": ["user", "private", "group"], "description": KIND_PROP},
+                    "id": {"type": "string", "description": "平台原始 ID"},
+                    "name": {"type": "string", "description": "可选：新名称，不能为空或使用保留的自动代称格式"},
+                    "remark": {"type": "string", "description": "可选：完整新备注，空字符串表示清空"}
+                },
+                "required": ["channel", "kind", "id"]
+            }),
+        },
+    ]
 }

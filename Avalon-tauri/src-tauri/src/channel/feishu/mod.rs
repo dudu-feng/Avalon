@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use crate::channel::common::lifecycle::ChannelInstance;
 use crate::channel::contact::ContactStore;
 use crate::channel::handle::{FeishuHandle, HandleGuard};
+use crate::channel::pairing::ChannelPairing;
 use crate::channel::StatusCell;
 use crate::config::FeishuConfig;
 use crate::engine::Engine;
@@ -36,6 +37,7 @@ pub(crate) async fn run(
     status: Arc<StatusCell>,
     handle: Arc<FeishuHandle>,
     contacts: Arc<ContactStore>,
+    pairing: Arc<ChannelPairing>,
     instance: ChannelInstance,
 ) {
     let _instance_guard = instance.guard();
@@ -67,7 +69,8 @@ pub(crate) async fn run(
 
     let handler = Arc::new(
         handler::MessageHandler::new(engine, api, config.clone(), bot_open_id, contacts)
-            .with_instance(instance.clone()),
+            .with_instance(instance.clone())
+            .with_pairing(pairing.clone()),
     );
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -97,6 +100,8 @@ pub(crate) async fn run(
     );
     client.run(tx).await;
 
+    // 长连接结束后旧配对码与消费循环一起失效
+    pairing.reset();
     // 长连接结束后 tx 已 drop，消费循环随之退出
     instance.cancel();
     consumer.abort();

@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Button, Card, ProgressBar } from '../../../components/ui';
-import { STRUCTURE, VECTOR, type MaintenanceAction } from '../../../types/maintenance';
+import { CONTACTS, STRUCTURE, VECTOR, type MaintenanceAction } from '../../../types/maintenance';
 import type { useMaintenance } from '../hooks/useMaintenance';
 import styles from '../SettingsPage.module.css';
 
@@ -10,7 +10,7 @@ interface Props {
 }
 
 const actions: Record<string, string> = {
-  [STRUCTURE]: '重构会话结构', [VECTOR]: '重建向量记忆库',
+  [STRUCTURE]: '重构会话结构', [VECTOR]: '重建向量记忆库', [CONTACTS]: '转换通讯录结构',
 };
 const statuses = { ok: '完成', partial: '部分完成', failed: '失败', cancelled: '已取消' };
 
@@ -53,6 +53,12 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
         {check.notes.join(' ')}
       </div>
     );
+    if (action === CONTACTS && check) return (
+      <div className={styles.maintenanceFeedback} role="status">
+        {check.state === 'blocked' ? '检查发现问题，无法转换通讯录；原件保持不变。' : !check.items ? '无需转换。' : ''}
+        {check.notes.join(' ')}
+      </div>
+    );
     return null;
   }
 
@@ -65,6 +71,13 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
         </div>
         {feedback(VECTOR)}
       </Card>
+      <Card title="通讯录结构" description="检查只读取通讯录。转换会先备份原件，将旧版通讯录迁移为按渠道分区的当前结构并补全缺失名称；原件备份仅用于留档查阅。">
+        <div className={styles.maintenanceActions}>
+          <Button variant="primary" disabled={!!busy} onClick={() => void prepare(CONTACTS, true)}>检查通讯录结构</Button>
+          <Button variant="secondary" disabled={disabled} onClick={() => void prepare(CONTACTS)}>转换通讯录结构</Button>
+        </div>
+        {feedback(CONTACTS)}
+      </Card>
       <Card title="会话结构" description="检查只读取数据。重构会先备份需要改写的文件，再将可无损转换的旧格式更新到当前版本。">
         <div className={styles.maintenanceActions}>
           <Button variant="primary" disabled={!!busy} onClick={() => void prepare(STRUCTURE, true)}>检查会话结构</Button>
@@ -75,8 +88,8 @@ export function MaintenancePanel({ maintenance, dirty }: Props) {
           <summary>备份与记录</summary>
           {loadingHistory ? <p role="status">正在读取…</p> : historyError ? <p role="alert">{historyError}</p> : (
             <>
-              <h3 className={styles.subheading}>会话原件备份</h3>
-              {!backups.length && <p>暂无备份。重构前会自动备份需要改写的文件，供查阅。</p>}
+              <h3 className={styles.subheading}>原件备份</h3>
+              {!backups.length && <p>暂无备份。重构会话或转换通讯录前会自动备份需要改写的文件，供查阅。</p>}
               {backups.map(file => (
                 <div key={file.run_id} className={styles.itemRow}>
                   <span>{file.created_at && new Date(file.created_at).toLocaleString()} · {file.files} 个文件<br />{file.run_id}</span>

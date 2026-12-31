@@ -37,12 +37,23 @@ async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is
         cfg.wecom.bot_id = "synthetic-bot".into();
         cfg.wecom.secret = "synthetic-secret-marker".into();
     });
-    f.contacts.bind_wecom_owner("synthetic-bot", "user").unwrap();
-    let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"synthetic-bot",
-        "chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}));
-    let run = RunContext::new("wecom-local", origin.clone(), super::super::ReplyTarget::Wecom {
-        bot_id: "synthetic-bot".into(), chat_type: "single".into(), chat_id: "user".into(), message_id: "msg".into(),
-    });
+    f.contacts
+        .bind_wecom_owner("synthetic-bot", "user")
+        .unwrap();
+    let origin = MessageOrigin::from_value(
+        json!({"source":"wecom","trust":"owner","bot_id":"synthetic-bot",
+        "chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}),
+    );
+    let run = RunContext::new(
+        "wecom-local",
+        origin.clone(),
+        super::super::ReplyTarget::Wecom {
+            bot_id: "synthetic-bot".into(),
+            chat_type: "single".into(),
+            chat_id: "user".into(),
+            message_id: "msg".into(),
+        },
+    );
     let tools = FixtureTools::default();
     let (_stop, mut cancel) = watch::channel(false);
     let mut done = None;
@@ -52,13 +63,31 @@ async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is
         EngineEvent::Done { result, .. } => done = Some(result.message),
         _ => {}
     };
-    let work = run_loop(UserInput::plain("合成问题"), &run, &f.config, &f.llm, &f.prompt,
-        &tools, f.session.as_ref(), &f.usage, &f.vision, &f.contacts,
-        &f.history_projection, &mut cancel, &mut event);
+    let work = run_loop(
+        UserInput::plain("合成问题"),
+        &run,
+        &f.config,
+        &f.llm,
+        &f.prompt,
+        &tools,
+        f.session.as_ref(),
+        &f.usage,
+        &f.vision,
+        &f.contacts,
+        &f.history_projection,
+        &mut cancel,
+        &mut event,
+    );
     let serve = async {
         for (delta, finish) in [
-            (json!({"reasoning":"合成首段思考", "tool_calls":[sse_tool_call(0,"first","read_file",json!({"path":"fast"}))]}), "tool_calls"),
-            (json!({"content":"第二段", "tool_calls":[sse_tool_call(0,"second","read_file",json!({"path":"fast"}))]}), "tool_calls"),
+            (
+                json!({"reasoning":"合成首段思考", "tool_calls":[sse_tool_call(0,"first","read_file",json!({"path":"fast"}))]}),
+                "tool_calls",
+            ),
+            (
+                json!({"content":"第二段", "tool_calls":[sse_tool_call(0,"second","read_file",json!({"path":"fast"}))]}),
+                "tool_calls",
+            ),
             (json!({"content":"最终正文"}), "stop"),
         ] {
             let (stream, request) = read_request(&provider).await;
@@ -70,7 +99,10 @@ async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is
             respond_sse(stream, delta, finish).await;
         }
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) }).await.unwrap();
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) })
+            .await
+            .unwrap();
     assert_eq!(result.unwrap(), RunOutcome::Completed);
     assert_eq!(done.as_deref(), Some("第二段最终正文"));
     assert_eq!(thoughts, ["合成首段思考"]);
@@ -79,34 +111,71 @@ async fn wecom_local_model_tools_preserve_scoped_history_and_cross_bot_recall_is
     assert!(matches!(&disk.messages[1], Message::Assistant {
         reasoning_content: Some(text), content, tool_calls: Some(_), ..
     } if text == "合成首段思考" && content.is_empty()));
-    let turn_wire = std::fs::read_to_string(f.config.get().session_path().join("current/main.json")).unwrap();
-    assert!(!turn_wire.contains("req_id") && !turn_wire.contains("stream_id") && !turn_wire.contains("synthetic-secret-marker"));
-    let target = || crate::session::RecallTarget::Arguments { tool_call_id: "first", run_id: Some("wecom-local") };
-    assert_eq!(f.session.recall_tool_record(&disk.id, target(), crate::session::RecallAccess::Model(&origin)).unwrap(), r#"{"path":"fast"}"#);
+    let turn_wire =
+        std::fs::read_to_string(f.config.get().session_path().join("current/main.json")).unwrap();
+    assert!(
+        !turn_wire.contains("req_id")
+            && !turn_wire.contains("stream_id")
+            && !turn_wire.contains("synthetic-secret-marker")
+    );
+    let target = || crate::session::RecallTarget::Arguments {
+        tool_call_id: "first",
+        run_id: Some("wecom-local"),
+    };
+    assert_eq!(
+        f.session
+            .recall_tool_record(
+                &disk.id,
+                target(),
+                crate::session::RecallAccess::Model(&origin)
+            )
+            .unwrap(),
+        r#"{"path":"fast"}"#
+    );
     let mut other = origin;
     other.bot_id = Some("other-bot".into());
-    assert!(f.session.recall_tool_record(&disk.id, target(), crate::session::RecallAccess::Model(&other)).is_err());
+    assert!(f
+        .session
+        .recall_tool_record(
+            &disk.id,
+            target(),
+            crate::session::RecallAccess::Model(&other)
+        )
+        .is_err());
 }
 
 #[tokio::test]
 async fn wecom_queued_revocation_rejects_without_model_calls_or_downgraded_history() {
     for cancel in [false, true] {
-        for revoke in ["unbind", "delete", "switch_bot", "disable"] {
+        for revoke in ["unbind", "switch_bot", "disable"] {
             let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let f = Fixture::with_config(&provider, |cfg| {
                 cfg.wecom.enabled = true;
                 cfg.wecom.bot_id = "synthetic-bot".into();
                 cfg.wecom.secret = "fixture".into();
             });
-            f.contacts.bind_wecom_owner("synthetic-bot", "user").unwrap();
+            f.contacts
+                .bind_wecom_owner("synthetic-bot", "user")
+                .unwrap();
             let engine = review7_b::engine(&f);
             let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner",
                 "bot_id":"synthetic-bot","chat_type":"single","chat_id":"user","sender_id":"user","message_id":"msg"}));
-            let run = RunContext::new("wecom-revoked", origin, super::super::ReplyTarget::Wecom {
-                bot_id: "synthetic-bot".into(), chat_type: "single".into(), chat_id: "user".into(), message_id: "msg".into(),
-            });
+            let run = RunContext::new(
+                "wecom-revoked",
+                origin,
+                super::super::ReplyTarget::Wecom {
+                    bot_id: "synthetic-bot".into(),
+                    chat_type: "single".into(),
+                    chat_id: "user".into(),
+                    message_id: "msg".into(),
+                },
+            );
             let permit = engine.queue.acquire(0).await;
-            let mut waiting = std::pin::pin!(engine.run_with_input(UserInput::plain("合成输入"), run.clone(), |_| {}));
+            let mut waiting = std::pin::pin!(engine.run_with_input(
+                UserInput::plain("合成输入"),
+                run.clone(),
+                |_| {}
+            ));
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
             if cancel {
                 engine.stop_chat(&run.run_id);
@@ -114,19 +183,31 @@ async fn wecom_queued_revocation_rejects_without_model_calls_or_downgraded_histo
             }
             match revoke {
                 "unbind" => f.contacts.unbind_wecom_owner().unwrap(),
-                "delete" => f.contacts.delete(&f.contacts.owner("wecom").unwrap().id).unwrap(),
                 _ => {
                     let mut next = f.config.editable();
-                    if revoke == "switch_bot" { next.wecom.bot_id = "other-bot".into(); }
-                    else { next.wecom.enabled = false; }
+                    if revoke == "switch_bot" {
+                        next.wecom.bot_id = "other-bot".into();
+                    } else {
+                        next.wecom.enabled = false;
+                    }
                     f.config.save(next).unwrap();
                 }
             }
             drop(permit);
-            let error = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap_err();
-            assert!(error.to_string().contains("授权已失效"), "{revoke}: {error}");
+            let error = tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("授权已失效"),
+                "{revoke}: {error}"
+            );
             assert!(f.on_disk().messages.is_empty());
-            assert!(tokio::time::timeout(Duration::from_millis(25), provider.accept()).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), provider.accept())
+                    .await
+                    .is_err()
+            );
             assert!(engine.active_runs().is_empty());
             assert_eq!(engine.pending_count(), 0);
         }
@@ -144,7 +225,9 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
         run.expected_session_id = Some(before.id.clone());
         let permit = engine.queue.acquire(0).await;
         let mut waiting = std::pin::pin!(engine.run_with_input(
-            UserInput::plain("synthetic desktop input"), run.clone(), |_| {},
+            UserInput::plain("synthetic desktop input"),
+            run.clone(),
+            |_| {},
         ));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         if cancel {
@@ -154,11 +237,19 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
         let changed = f.session.create_session().await.unwrap();
         assert_ne!(before.id, changed.id);
         drop(permit);
-        let error = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap_err();
+        let error = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(error.to_string().contains("当前会话已变化"));
         assert!(f.on_disk().messages.is_empty(), "不向新会话补记旧输入");
         assert_eq!(f.on_disk().id, changed.id);
-        assert!(tokio::time::timeout(Duration::from_millis(25), provider.accept()).await.is_err(), "身份冲突必须零模型请求");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), provider.accept())
+                .await
+                .is_err(),
+            "身份冲突必须零模型请求"
+        );
         assert!(engine.active_runs().is_empty());
         assert_eq!(engine.pending_count(), 0);
 
@@ -169,9 +260,10 @@ async fn review8_desktop_expected_session_is_checked_after_both_queue_permits() 
             let (stream, _) = read_request(&provider).await;
             respond_sse(stream, json!({"content":"synthetic reply"}), "stop").await;
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(work, serve)
-        }).await.unwrap();
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(work, serve) })
+                .await
+                .unwrap();
         assert_eq!(result.unwrap(), RunOutcome::Completed);
         assert_eq!(f.on_disk().messages.len(), 2);
     }
@@ -258,8 +350,14 @@ impl Fixture {
         cancel: &mut watch::Receiver<bool>,
         mut on_event: impl FnMut(EngineEvent) + Send,
     ) -> Result<RunOutcome> {
-        let n = self.run_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id = if n == 0 { "fixture".into() } else { format!("fixture-{n}") };
+        let n = self
+            .run_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = if n == 0 {
+            "fixture".into()
+        } else {
+            format!("fixture-{n}")
+        };
         run_loop(
             UserInput::plain("fixture question"),
             &RunContext::desktop(id),
@@ -393,15 +491,33 @@ async fn desktop_turn_uses_last_request_usage_and_keeps_reasoning_off_wire() {
     let disk = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
     let serve = async {
         for (delta, reason, usage) in [
-            (json!({"reasoning_content":"私有推理标记","tool_calls":[sse_tool_call(0,"same","read_file",json!({"path":"fast"}))]}),
-                "tool_calls", json!({"prompt_tokens":820,"completion_tokens":72,"total_tokens":892})),
-            (json!({"content":"完成"}), "stop", json!({"prompt_tokens":942,"completion_tokens":16,"total_tokens":958})),
-            (json!({"content":"继续"}), "stop", json!({"total_tokens":30})),
+            (
+                json!({"reasoning_content":"私有推理标记","tool_calls":[sse_tool_call(0,"same","read_file",json!({"path":"fast"}))]}),
+                "tool_calls",
+                json!({"prompt_tokens":820,"completion_tokens":72,"total_tokens":892}),
+            ),
+            (
+                json!({"content":"完成"}),
+                "stop",
+                json!({"prompt_tokens":942,"completion_tokens":16,"total_tokens":958}),
+            ),
+            (
+                json!({"content":"继续"}),
+                "stop",
+                json!({"total_tokens":30}),
+            ),
         ] {
             let (stream, request) = read_request(&provider).await;
             assert!(!request["messages"].to_string().contains("私有推理标记"));
-            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}],"usage":usage});
-            respond(stream, "200 OK", "text/event-stream", &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+            let chunk =
+                json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}],"usage":usage});
+            respond(
+                stream,
+                "200 OK",
+                "text/event-stream",
+                &format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+            .await;
         }
     };
     let work = async {
@@ -415,13 +531,22 @@ async fn desktop_turn_uses_last_request_usage_and_keeps_reasoning_off_wire() {
         assert_eq!(turn["status"], "completed");
         assert_eq!(turn["messages"][0].as_object().unwrap().len(), 3);
         assert_eq!(turn["messages"][1]["reasoning_content"], "私有推理标记");
-        assert_eq!(turn["messages"][1]["token_usage"], json!({"input_tokens":820,"output_tokens":72}));
-        assert_eq!(turn["messages"][3]["token_usage"], json!({"input_tokens":942,"output_tokens":16}));
+        assert_eq!(
+            turn["messages"][1]["token_usage"],
+            json!({"input_tokens":820,"output_tokens":72})
+        );
+        assert_eq!(
+            turn["messages"][3]["token_usage"],
+            json!({"input_tokens":942,"output_tokens":16})
+        );
         assert_eq!(first["stats"]["last_input_tokens"], 942);
         assert_eq!(first["stats"]["last_output_tokens"], 16);
         f.run(&tools, &mut cancel, |_| {}).await.unwrap();
         let second = disk();
-        assert_eq!(second["turns"][1]["messages"][1]["token_usage"], json!({"total_tokens":30}));
+        assert_eq!(
+            second["turns"][1]["messages"][1]["token_usage"],
+            json!({"total_tokens":30})
+        );
         assert_eq!(second["stats"]["last_input_tokens"], 0);
         assert_eq!(second["stats"]["last_output_tokens"], 0);
         for key in ["last_model", "last_request_at"] {
@@ -429,7 +554,9 @@ async fn desktop_turn_uses_last_request_usage_and_keeps_reasoning_off_wire() {
             assert_eq!(second["stats"][key], first["stats"][key]);
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(work, serve) })
+        .await
+        .unwrap();
 }
 
 fn assert_batch(messages: &[Message], expected: &[(&str, ToolExecutionStatus)]) {
@@ -686,17 +813,24 @@ async fn model_stream_mixed_line_endings_preserve_first_thought_and_done_ends_re
         let (mut stream, _) = read_request(&provider).await;
         let frame = |delta: Value, finish: Value| json!({"choices":[{"delta":delta,"finish_reason":finish}]});
         let role = frame(json!({"role":"assistant"}), Value::Null);
-        let thought = frame(json!({"reasoning_content":"首段", "reasoning":"重复字段"}), Value::Null);
+        let thought = frame(
+            json!({"reasoning_content":"首段", "reasoning":"重复字段"}),
+            Value::Null,
+        );
         let text = frame(json!({"content":"答复"}), json!("stop"));
-        let body = format!("data: {role}\r\n\r\ndata: {thought}\n\ndata: {text}\r\n\r\ndata: [DONE]\n\n");
-        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}");
+        let body =
+            format!("data: {role}\r\n\r\ndata: {thought}\n\ndata: {text}\r\n\r\ndata: [DONE]\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        );
         stream.write_all(response.as_bytes()).await.unwrap();
         // 保持连接，客户端必须识别协议终点，不能等待 EOF。
         stream
     };
-    let (outcome, _open) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(run, service)
-    }).await.unwrap();
+    let (outcome, _open) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, service) })
+            .await
+            .unwrap();
     assert_eq!(outcome.unwrap(), RunOutcome::Completed);
     assert_eq!(thoughts, ["首段"]);
     assert!(matches!(&f.on_disk().messages[1], Message::Assistant {
@@ -706,12 +840,21 @@ async fn model_stream_mixed_line_endings_preserve_first_thought_and_done_ends_re
 
 #[test]
 fn model_request_failure_classes_are_public_and_drop_private_details() {
-    for (status, expected) in [(401, "授权"), (429, "限流"), (504, "超时"), (503, "异常"), (400, "未接受")] {
+    for (status, expected) in [
+        (401, "授权"),
+        (429, "限流"),
+        (504, "超时"),
+        (503, "异常"),
+        (400, "未接受"),
+    ] {
         let error = anyhow::Error::new(crate::llm::client::ModelHttpStatus(status));
         let (reason, code) = model_request_failure(&error);
         assert_eq!(code, Some(status));
         assert!(reason.contains(expected));
-        assert_eq!(MessageOrigin::public_run_error(&format!("{reason} private")), reason);
+        assert_eq!(
+            MessageOrigin::public_run_error(&format!("{reason} private")),
+            reason
+        );
     }
 }
 
@@ -868,10 +1011,8 @@ async fn file_delivery(feishu: bool, image: bool, finish: Option<&str>) {
         .with_config(fixture.config.clone())
         .with_contacts(fixture.contacts.clone());
     if image {
-        let mut tool_context = ToolContext::from_origin(&resolve_origin(
-            context.origin.clone(),
-            &fixture.contacts,
-        ));
+        let mut tool_context =
+            ToolContext::from_origin(&resolve_origin(context.origin.clone(), &fixture.contacts));
         assert!(tools
             .invoke_tool_result(&tool_context, tool, &args)
             .await
@@ -2386,7 +2527,11 @@ async fn p23_hard_budget_rebuilds_once_then_rejects_oversized_protected_argument
     assert_eq!(disk.compress_round, 1);
     assert_eq!(disk.messages.len(), 6);
     assert_failed_reply(&fixture, "", "超出模型输入预算");
-    let path = fixture.config.get().session_path().join("current/main.json");
+    let path = fixture
+        .config
+        .get()
+        .session_path()
+        .join("current/main.json");
     let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(raw["turns"].as_array().unwrap().len(), 1);
     assert_eq!(raw["turns"][0]["status"], "failed");

@@ -31,30 +31,41 @@ pub async fn maintenance_plan(
 pub async fn run_maintenance(
     app: tauri::AppHandle,
     service: State<'_, Arc<MaintenanceService>>,
+    channels: State<'_, Arc<crate::channel::ChannelManager>>,
     request: RunMaintenanceRequest,
     on_event: Channel<MaintenanceProgress>,
 ) -> Result<MaintenanceReport, String> {
     let service = service.inner().clone();
+    let channels = channels.inner().clone();
     use tauri::Emitter;
     let structure = request
         .action_ids
         .first()
         .is_some_and(|id| id == crate::maintenance::registry::STRUCTURE);
+    let contacts = request
+        .action_ids
+        .first()
+        .is_some_and(|id| id == crate::maintenance::registry::CONTACTS);
     let result = service
         .run(request, move |progress| {
             let _ = on_event.send(progress);
         })
         .await
         .map_err(|e| format!("{e:#}"));
-    if structure
-        && result
-            .as_ref()
-            .is_ok_and(|report| report.steps.iter().any(|s| s.changed > 0))
-    {
+    let changed = result
+        .as_ref()
+        .is_ok_and(|report| report.steps.iter().any(|s| s.changed > 0));
+    if structure && changed {
         let _ = app.emit(
             "session-updated",
             serde_json::json!({"maintenance_restore": true}),
         );
+    }
+    if contacts && changed {
+        if let Err(error) = channels.reload_contacts() {
+            log::warn!(target: "maintenance", "转换通讯录后刷新渠道状态失败: {error:#}");
+        }
+        let _ = app.emit("contacts-updated", serde_json::json!({}));
     }
     result
 }

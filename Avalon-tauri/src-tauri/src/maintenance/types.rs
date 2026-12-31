@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use super::backup::BackupWriter;
+use crate::channel::contact::ContactStore;
 use crate::config::ConfigStore;
 use crate::session::FileSessionStore;
 use crate::vector::VectorStore;
@@ -119,6 +120,7 @@ pub struct MaintenanceCtx<'a> {
     pub config: &'a ConfigStore,
     pub sessions: &'a FileSessionStore,
     pub vector: &'a dyn VectorStore,
+    pub contacts: Option<&'a ContactStore>,
     /// 本次运行启用了备份时，步骤通过它把待改写文件写入备份目录
     pub backup: Option<&'a RefCell<BackupWriter>>,
     /// 运行期取消标志；步骤在批量循环中定期检查
@@ -135,9 +137,15 @@ impl<'a> MaintenanceCtx<'a> {
             config,
             sessions,
             vector,
+            contacts: None,
             backup: None,
             cancel: None,
         }
+    }
+
+    pub fn with_contacts(mut self, contacts: &'a ContactStore) -> Self {
+        self.contacts = Some(contacts);
+        self
     }
 
     pub fn with_backup(mut self, backup: &'a RefCell<BackupWriter>) -> Self {

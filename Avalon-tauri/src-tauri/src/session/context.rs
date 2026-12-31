@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 
+use crate::channel::contact::ContactNames;
 use crate::config::{ModelConfig, SessionMemoryConfig};
 use crate::session::{
     ArtifactRef, CompressedChunk, Message, MessageOrigin, MessageSource, SessionData, TrustLevel,
@@ -260,7 +261,9 @@ pub fn render_memory_block_with_budget(
         if memory_budget == usize::MAX || estimate_text_tokens(&block) <= memory_budget {
             return block;
         }
-        if keep == 0 { return String::new(); }
+        if keep == 0 {
+            return String::new();
+        }
         keep -= 1;
     }
 }
@@ -317,7 +320,15 @@ fn render_memory_block_keeping(data: &SessionData, keep: usize) -> String {
 /// 因此这里不再做轮组切分、预算选择或配对校验，只做字段投影；
 /// 模型需要更早的历史时，通过 list_session_history / read_session_history 查询原文。
 pub fn build_history_messages(data: &SessionData) -> Vec<Value> {
-    render_history_messages(data, None, None)
+    render_history_messages(data, None, None, None)
+}
+
+/// 带本次请求通讯录名称快照的历史投影（仅供模型上下文组装）。
+pub(crate) fn build_history_messages_named(
+    data: &SessionData,
+    names: Option<&ContactNames>,
+) -> Vec<Value> {
+    render_history_messages(data, None, None, names)
 }
 
 pub(crate) type ProjectionCheck<'a> = dyn Fn(&ArtifactRef, Option<&MessageOrigin>) -> bool + 'a;
@@ -327,7 +338,16 @@ pub(crate) fn build_history_messages_with_projection(
     data: &SessionData,
     choose: &ProjectionCheck<'_>,
 ) -> Vec<Value> {
-    render_history_messages(data, Some(choose), None)
+    render_history_messages(data, Some(choose), None, None)
+}
+
+/// 与 `build_history_messages_with_projection` 相同，但注入名称快照。
+pub(crate) fn build_history_messages_with_projection_named(
+    data: &SessionData,
+    choose: &ProjectionCheck<'_>,
+    names: Option<&ContactNames>,
+) -> Vec<Value> {
+    render_history_messages(data, Some(choose), None, names)
 }
 
 /// 记录工具调用及其结果在请求中的位置，跳过的空助手消息不会占用位置。
@@ -337,15 +357,27 @@ pub(crate) fn build_indexed_history_messages(
     positions: &mut Vec<Option<usize>>,
     offset: usize,
 ) -> Vec<Value> {
+    build_indexed_history_messages_named(data, choose, positions, offset, None)
+}
+
+/// 与 `build_indexed_history_messages` 相同，但注入名称快照。
+pub(crate) fn build_indexed_history_messages_named(
+    data: &SessionData,
+    choose: &ProjectionCheck<'_>,
+    positions: &mut Vec<Option<usize>>,
+    offset: usize,
+    names: Option<&ContactNames>,
+) -> Vec<Value> {
     positions.clear();
     positions.resize(data.messages.len(), None);
-    render_history_messages(data, Some(choose), Some((positions, offset)))
+    render_history_messages(data, Some(choose), Some((positions, offset)), names)
 }
 
 fn render_history_messages(
     data: &SessionData,
     choose: Option<&ProjectionCheck<'_>>,
     mut positions: Option<(&mut [Option<usize>], usize)>,
+    names: Option<&ContactNames>,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(data.messages.len());
 
@@ -358,7 +390,7 @@ fn render_history_messages(
             } => {
                 out.push(json!({
                     "role": "user",
-                    "content": render_user_content(content, meta.as_ref(), time),
+                    "content": render_user_content_named(content, meta.as_ref(), time, names),
                 }));
             }
             Message::Assistant {
@@ -466,13 +498,22 @@ fn render_tool_message(tool_call_id: &str, success: bool, content: &str) -> Valu
 
 /// 历史 user 消息：把 origin 与附件投影成正文前缀/数据块。
 ///
-/// 压缩转录复用同一套渲染，保证摘要能看到时间、来源、可信级别与图片观察。
+/// 压缩转录与显式回读使用此函数，不注入运行后补的名称，保留原始发言的 id 信息。
 pub(crate) fn render_user_content(
     content: &str,
     origin: Option<&MessageOrigin>,
     time: &str,
 ) -> String {
-    render_user_content_inner(content, origin, time, false, None)
+    render_user_content_inner(content, origin, time, false, None, None)
+}
+
+fn render_user_content_named(
+    content: &str,
+    origin: Option<&MessageOrigin>,
+    time: &str,
+    names: Option<&ContactNames>,
+) -> String {
+    render_user_content_inner(content, origin, time, false, None, names)
 }
 
 /// 当前轮 user 消息：与历史轮使用同一前缀，非主人轮次再追加一行动态限制。
@@ -482,22 +523,44 @@ pub fn render_current_user_content(
     time: &str,
     restriction: Option<&str>,
 ) -> String {
-    render_user_content_inner(content, Some(origin), time, true, restriction)
+    render_current_user_content_with_names(content, origin, time, restriction, None)
+}
+
+/// 与 `render_current_user_content` 相同，但使用本轮通讯录名称快照。
+pub fn render_current_user_content_with_names(
+    content: &str,
+    origin: &MessageOrigin,
+    time: &str,
+    restriction: Option<&str>,
+    names: Option<&ContactNames>,
+) -> String {
+    render_user_content_inner(content, Some(origin), time, true, restriction, names)
 }
 
 /// 当前轮可能是图文多段内容（Value::Array），前缀与限制按文本段插入。
 pub fn apply_current_user_prefix(
-    mut content: Value,
+    content: Value,
     origin: &MessageOrigin,
     time: &str,
     restriction: Option<&str>,
 ) -> Value {
+    apply_current_user_prefix_with_names(content, origin, time, restriction, None)
+}
+
+/// 与 `apply_current_user_prefix` 相同，但使用本轮通讯录名称快照。
+pub fn apply_current_user_prefix_with_names(
+    mut content: Value,
+    origin: &MessageOrigin,
+    time: &str,
+    restriction: Option<&str>,
+    names: Option<&ContactNames>,
+) -> Value {
     if let Some(text) = content.as_str() {
-        let text = render_current_user_content(text, origin, time, restriction);
+        let text = render_current_user_content_with_names(text, origin, time, restriction, names);
         return Value::String(text);
     }
     if let Some(parts) = content.as_array_mut() {
-        let prefix = render_origin_prefix(origin, time);
+        let prefix = render_origin_prefix_with_names(origin, time, names);
         parts.insert(0, json!({"type": "text", "text": prefix}));
         if let Some(restriction) = restriction {
             parts.push(json!({"type": "text", "text": restriction}));
@@ -512,11 +575,12 @@ fn render_user_content_inner(
     time: &str,
     current: bool,
     restriction: Option<&str>,
+    names: Option<&ContactNames>,
 ) -> String {
     let default_origin = MessageOrigin::desktop_owner();
     let origin = origin.unwrap_or(&default_origin);
 
-    let mut parts: Vec<String> = vec![render_origin_prefix(origin, time)];
+    let mut parts: Vec<String> = vec![render_origin_prefix_with_names(origin, time, names)];
     if !content.is_empty() {
         parts.push(content.to_string());
     }
@@ -561,44 +625,129 @@ pub(crate) fn desktop_delivery_summary(
 }
 
 /// 模型只看与入口相关的来源信息；任务不是主人亲口发言。
-/// 平台 ID 仅在展示时补一次渠道前缀，供通讯录工具直接使用。
+///
+/// 此入口不注入通讯录名称，供压缩转录、显式回读和旧调用方使用。
 pub fn render_origin_prefix(origin: &MessageOrigin, time: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    render_origin_prefix_with_names(origin, time, None)
+}
 
+/// 渠道消息来源行：
+/// `[时间 · 渠道 · 私聊/群聊 · chat_id=原始会话ID（会话名称） · message_id=平台消息ID · sender_id=原始发言人ID（登记名称，身份标签）]`
+///
+/// 名称来自本次请求的通讯录快照，缺失项省略，不伪造 ID 或名称。
+pub fn render_origin_prefix_with_names(
+    origin: &MessageOrigin,
+    time: &str,
+    names: Option<&ContactNames>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
     if !time.is_empty() {
         parts.push(display_time(time));
     }
     parts.push(origin.source.label().to_string());
 
-    if let Some(channel) = origin.source.channel_prefix() {
-        match (origin.source, origin.chat_type.as_deref()) {
-            (_, Some("group")) => parts.push("群聊".into()),
-            (MessageSource::Feishu, Some("p2p"))
-            | (MessageSource::Qq, Some("c2c"))
-            | (MessageSource::Wecom, Some("single")) => {
-                parts.push("私聊".into());
-            }
-            _ => {}
+    let Some(channel) = origin.source.channel_prefix() else {
+        return format!("[{}]", parts.join(" · "));
+    };
+
+    match (origin.source, origin.chat_type.as_deref()) {
+        (_, Some("group")) => parts.push("群聊".into()),
+        (MessageSource::Feishu, Some("p2p"))
+        | (MessageSource::Qq, Some("c2c"))
+        | (MessageSource::Wecom, Some("single")) => {
+            parts.push("私聊".into());
         }
-        let sender = origin
-            .sender_id
-            .as_deref()
-            .or_else(|| origin.extra.get("sender").and_then(Value::as_str));
-        if origin.source == MessageSource::Wecom {
-            if let Some(id) = origin.contact_id() {
-                parts.push(escape_untrusted(&id));
-            }
-        } else if let Some(id) =
-            sender.and_then(|id| crate::channel::contact::raw_sender_id(channel, id))
-        {
-            parts.push(format!("{channel}:{}", escape_untrusted(id)));
+        _ => {}
+    }
+
+    // 旧入口的 sender 只能补缺；新消息直接使用原始平台 ID。
+    let sender = origin
+        .sender_id
+        .as_deref()
+        .or_else(|| origin.extra.get("sender").and_then(Value::as_str))
+        .and_then(|id| crate::channel::contact::raw_sender_id(channel, id));
+    let chat_id = origin
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let (chat_name, sender_name) = match names {
+        Some(names) => names.resolve(
+            channel,
+            origin.bot_id.as_deref(),
+            origin.chat_type.as_deref(),
+            chat_id,
+            sender,
+        ),
+        None => (None, None),
+    };
+
+    if let Some(chat_id) = chat_id {
+        let mut item = format!("chat_id={}", escape_source_value(chat_id));
+        if let Some(name) = chat_name.filter(|name| !name.trim().is_empty()) {
+            item.push_str(&format!("（{}）", escape_source_value(&name)));
         }
-        if let Some(label) = origin.trust.label() {
-            parts.push(label.into());
+        parts.push(item);
+    }
+    if let Some(message_id) = origin
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        parts.push(format!("message_id={}", escape_source_value(message_id)));
+    }
+    if let Some(sender) = sender {
+        let mut item = format!("sender_id={}", escape_source_value(sender));
+        let mut inner: Vec<String> = Vec::new();
+        if let Some(name) = sender_name.filter(|name| !name.trim().is_empty()) {
+            inner.push(escape_source_value(&name));
         }
+        if let Some(label) = identity_label(origin.trust) {
+            inner.push(label.to_string());
+        }
+        if !inner.is_empty() {
+            item.push_str(&format!("（{}）", inner.join("，")));
+        }
+        parts.push(item);
     }
 
     format!("[{}]", parts.join(" · "))
+}
+
+/// 身份标签：历史按当时 is_owner，当前按本轮绑定核验；未知时省略。
+fn identity_label(trust: TrustLevel) -> Option<&'static str> {
+    match trust {
+        TrustLevel::Owner => Some("主人"),
+        TrustLevel::Known | TrustLevel::External => Some("非主人"),
+        TrustLevel::Unknown => None,
+    }
+}
+
+/// 名称与 ID 作为数据展示：转义换行、控制字符、来源行分隔符与标记字符，
+/// 防止它们改变来源行结构或伪装成其他字段。
+fn escape_source_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '·' | '（' | '）' | '(' | ')' | '，' | ',' => {
+                out.push('\\');
+                out.push(c);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// 显示时间：存储格式 `YYYY-MM-DD-HH:MM:SS` → `YYYY-MM-DD HH:MM`
@@ -680,21 +829,210 @@ mod tests {
         origin.source = MessageSource::Task;
         assert_eq!(render_origin_prefix(&origin, ""), "[定时任务]");
         origin.source = MessageSource::Feishu;
-        let expected = "[飞书 · 群聊 · feishu:ou_1 · 主人]";
+        let expected = "[飞书 · 群聊 · chat_id=private · message_id=om_1 · sender_id=ou_1（主人）]";
         assert_eq!(render_origin_prefix(&origin, ""), expected);
         origin.sender_id = Some("feishu:ou_1".into());
         assert_eq!(render_origin_prefix(&origin, ""), expected);
         origin.source = MessageSource::Qq;
         origin.trust = TrustLevel::External;
         origin.chat_type = None;
-        assert_eq!(render_origin_prefix(&origin, ""), "[QQ · 非主人]");
+        assert_eq!(
+            render_origin_prefix(&origin, ""),
+            "[QQ · chat_id=private · message_id=om_1]"
+        );
         origin.sender_id = None;
         origin.extra.insert("sender".into(), json!("qq:U1"));
         origin.chat_type = Some("c2c".into());
         assert_eq!(
             render_origin_prefix(&origin, ""),
-            "[QQ · 私聊 · qq:U1 · 非主人]"
+            "[QQ · 私聊 · chat_id=private · message_id=om_1 · sender_id=U1（非主人）]"
         );
+    }
+
+    #[test]
+    fn source_values_escape_structure_and_control_characters() {
+        assert_eq!(
+            escape_source_value("a\\b\n\r\t\u{0}\u{2028}\u{2029}&<>·（）()，,中"),
+            "a\\\\b\\n\\r\\t\\u{0}\\u2028\\u2029&amp;&lt;&gt;\\·\\（\\）\\(\\)\\，\\,中"
+        );
+    }
+
+    #[test]
+    fn source_prefix_injects_names_by_channel_and_wecom_bot_scope() {
+        use crate::channel::contact::{ContactStore, IncomingChatKind, IncomingContact};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "avalon-context-names-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContactStore::new(dir.join("contacts.json"));
+        let register = |channel, bot_id, chat_kind, chat_id, sender_id, user_name, chat_name| {
+            store
+                .register_message_at(
+                    IncomingContact {
+                        channel,
+                        bot_id,
+                        chat_kind,
+                        chat_id,
+                        sender_id,
+                        user_name,
+                        chat_name,
+                    },
+                    "20261230",
+                )
+                .unwrap();
+        };
+        register(
+            "feishu",
+            None,
+            IncomingChatKind::Group,
+            Some("oc_g"),
+            Some("ou_bob"),
+            Some("Bob & <研发>·（甲），乙"),
+            Some("研发·群"),
+        );
+        store
+            .bind_owner(
+                "feishu",
+                None,
+                "ou_owner",
+                "oc_owner",
+                Some("主人真名"),
+                Some("主人私聊"),
+            )
+            .unwrap();
+        register(
+            "qq",
+            None,
+            IncomingChatKind::Private,
+            Some("oc_g"),
+            Some("ou_bob"),
+            Some("QQ 小博"),
+            Some("QQ 私聊"),
+        );
+        register(
+            "wecom",
+            Some("bot_a"),
+            IncomingChatKind::Group,
+            Some("grp"),
+            Some("zhangsan"),
+            Some("企微张三"),
+            Some("企微群"),
+        );
+        let names = store.names();
+
+        let mut group = MessageOrigin::new(MessageSource::Feishu, TrustLevel::External);
+        group.chat_type = Some("group".into());
+        group.chat_id = Some("oc_g".into());
+        group.message_id = Some("om_1".into());
+        group.sender_id = Some("feishu:ou_bob".into());
+        assert_eq!(
+            render_origin_prefix_with_names(&group, "", Some(&names)),
+            "[飞书 · 群聊 · chat_id=oc_g（研发\\·群） · message_id=om_1 · sender_id=ou_bob（Bob &amp; &lt;研发&gt;\\·\\（甲\\）\\，乙，非主人）]"
+        );
+        // 不注入名称的旧入口保持纯 ID，供压缩转录和显式回读使用。
+        assert_eq!(
+            render_origin_prefix(&group, ""),
+            "[飞书 · 群聊 · chat_id=oc_g · message_id=om_1 · sender_id=ou_bob（非主人）]"
+        );
+
+        let mut owner = MessageOrigin::new(MessageSource::Feishu, TrustLevel::Owner);
+        owner.chat_type = Some("p2p".into());
+        owner.chat_id = Some("oc_owner".into());
+        owner.sender_id = Some("ou_owner".into());
+        assert_eq!(
+            render_origin_prefix_with_names(&owner, "2026-12-30-08:05:00", Some(&names)),
+            "[2026-12-30 08:05 · 飞书 · 私聊 · chat_id=oc_owner（主人私聊） · sender_id=ou_owner（主人真名，主人）]"
+        );
+
+        // 相同原始 ID 在另一个渠道使用该渠道自己的名称与会话分类。
+        let mut qq = MessageOrigin::new(MessageSource::Qq, TrustLevel::External);
+        qq.chat_type = Some("c2c".into());
+        qq.chat_id = Some("oc_g".into());
+        qq.sender_id = Some("ou_bob".into());
+        assert_eq!(
+            render_origin_prefix_with_names(&qq, "", Some(&names)),
+            "[QQ · 私聊 · chat_id=oc_g（QQ 私聊） · sender_id=ou_bob（QQ 小博，非主人）]"
+        );
+
+        let mut wecom = MessageOrigin::new(MessageSource::Wecom, TrustLevel::External);
+        wecom.bot_id = Some("bot_a".into());
+        wecom.chat_type = Some("group".into());
+        wecom.chat_id = Some("grp".into());
+        wecom.sender_id = Some("zhangsan".into());
+        assert_eq!(
+            render_origin_prefix_with_names(&wecom, "", Some(&names)),
+            "[企业微信 · 群聊 · chat_id=grp（企微群） · sender_id=zhangsan（企微张三，非主人）]"
+        );
+        wecom.bot_id = Some("bot_b".into());
+        wecom.trust = TrustLevel::Unknown;
+        assert_eq!(
+            render_origin_prefix_with_names(&wecom, "", Some(&names)),
+            "[企业微信 · 群聊 · chat_id=grp · sender_id=zhangsan]"
+        );
+
+        // 缺失的 chat_id、message_id、sender 与未知身份都不补造字段或标签。
+        let mut bare = MessageOrigin::new(MessageSource::Feishu, TrustLevel::Unknown);
+        bare.chat_type = Some("group".into());
+        assert_eq!(
+            render_origin_prefix_with_names(&bare, "", Some(&names)),
+            "[飞书 · 群聊]"
+        );
+    }
+
+    #[test]
+    fn history_projection_injects_snapshot_names_only_when_requested() {
+        use crate::channel::contact::{ContactStore, IncomingChatKind, IncomingContact};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "avalon-context-history-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContactStore::new(dir.join("contacts.json"));
+        store
+            .register_message_at(
+                IncomingContact {
+                    channel: "feishu",
+                    bot_id: None,
+                    chat_kind: IncomingChatKind::Group,
+                    chat_id: Some("oc_g"),
+                    sender_id: Some("ou_bob"),
+                    user_name: Some("改名后昵称"),
+                    chat_name: Some("当前群名"),
+                },
+                "20261230",
+            )
+            .unwrap();
+        let mut origin = MessageOrigin::new(MessageSource::Feishu, TrustLevel::External);
+        origin.chat_type = Some("group".into());
+        origin.chat_id = Some("oc_g".into());
+        origin.message_id = Some("om_1".into());
+        origin.sender_id = Some("ou_bob".into());
+        let mut data = SessionData::empty();
+        data.messages.push(Message::User {
+            time: "2026-12-30-08:05:00".into(),
+            content: "你好".into(),
+            meta: Some(origin),
+        });
+        let names = store.names();
+        let named =
+            build_history_messages_with_projection_named(&data, &|_, _| false, Some(&names));
+        assert!(named[0]["content"].as_str().unwrap().contains(
+            "chat_id=oc_g（当前群名） · message_id=om_1 · sender_id=ou_bob（改名后昵称，非主人）"
+        ));
+        // 显式回读与压缩转录继续调用无名称版本，不按当前通讯录后补名称。
+        let plain = build_history_messages_with_projection(&data, &|_, _| false);
+        let plain_text = plain[0]["content"].as_str().unwrap();
+        assert!(!plain_text.contains("当前群名"));
+        assert!(!plain_text.contains("改名后昵称"));
     }
 
     #[test]

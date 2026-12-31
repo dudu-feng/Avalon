@@ -127,34 +127,39 @@ async fn group_and_member_share_main_history_and_only_owner_can_run_owner_tools(
                 text
             };
             let chat_label = if kind == "group" { "群聊" } else { "私聊" };
-            let trust = if user == "owner" {
-                "主人"
-            } else {
-                "非主人"
-            };
             assert!(
                 text.contains(&format!(
-                    "企业微信 · {chat_label} · wecom:10:scoped-bot:{user} · {trust}"
+                    "企业微信 · {chat_label} · chat_id={chat} · message_id=msg · sender_id={user}（"
                 )),
                 "{text}"
             );
             if user == "owner" {
+                assert!(text.contains("，主人）"), "{text}");
                 assert!(request["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|t| t["function"]["name"] == "get_owner_contact"));
-                respond_sse(stream, json!({"tool_calls":[sse_tool_call(0,"group-owner-call","get_owner_contact",json!({}))]}), "tool_calls").await;
+                assert!(request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "query_contacts"));
+                assert!(request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "update_contact"));
+                respond_sse(stream, json!({"tool_calls":[sse_tool_call(0,"group-owner-call","get_owner_contact",json!({"channel":"wecom"}))]}), "tool_calls").await;
                 let (next, body) = read_request(&provider).await;
                 let last = body["messages"].as_array().unwrap().last().unwrap();
                 assert_eq!(last["role"], "tool");
-                assert!(last["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("wecom:10:scoped-bot:owner"));
+                assert!(last["content"].as_str().unwrap().contains("渠道：企业微信"));
+                assert!(last["content"].as_str().unwrap().contains("owner"));
                 respond_sse(next, json!({"content":"群聊主人回答"}), "stop").await;
             } else {
                 assert!(request.get("tools").is_none());
+                assert!(text.contains("非主人）"), "{text}");
                 assert!(history.contains("群聊主人回答"));
                 if kind == "single" {
                     assert!(history.contains("成员群聊回答"));
@@ -333,7 +338,7 @@ async fn owner_losing_binding_cannot_resume_as_non_owner() {
         .check_wecom_authorized(&f.config, &f.contacts)
         .unwrap();
     f.contacts
-        .update_wecom_owner("scoped-bot", "new", "")
+        .unbind_owner("wecom", Some("scoped-bot"))
         .unwrap();
     assert!(run.check_wecom_authorized(&f.config, &f.contacts).is_err());
     assert!(group

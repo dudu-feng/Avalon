@@ -12,6 +12,7 @@ pub mod contact;
 pub(crate) mod delivery;
 pub mod feishu;
 pub mod handle;
+pub mod pairing;
 pub mod qq;
 pub mod wecom;
 
@@ -20,7 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-use crate::channel::contact::{ContactStore, OwnerContact};
+use crate::channel::contact::ContactStore;
+use crate::channel::pairing::{ChannelBinding, ChannelPairing};
 use crate::config::{FeishuConfig, QqConfig, WecomConfig};
 use crate::engine::Engine;
 use crate::heart::{EventLevel, Heart, HeartEventKind};
@@ -205,8 +207,11 @@ pub struct ChannelManager {
     handle: Arc<FeishuHandle>,
     /// 工具层共享的 QQ 发送句柄，生命周期与飞书一致
     qq_handle: Arc<QqHandle>,
-    /// 通讯录句柄，供 handler 自动记录主人
+    /// 通讯录句柄，供 handler 自动登记与主人绑定
     contacts: Arc<ContactStore>,
+    /// 飞书、QQ 当前连接实例的限时配对码；启动、停止和断开时作废旧码
+    feishu_pairing: Arc<ChannelPairing>,
+    qq_pairing: Arc<ChannelPairing>,
 }
 
 impl ChannelManager {
@@ -234,6 +239,8 @@ impl ChannelManager {
             handle,
             qq_handle,
             contacts,
+            feishu_pairing: Arc::new(ChannelPairing::new()),
+            qq_pairing: Arc::new(ChannelPairing::new()),
         }
     }
 
@@ -282,6 +289,8 @@ impl ChannelManager {
         let task_stop = stop.clone();
         let handle = self.handle.clone();
         let contacts = self.contacts.clone();
+        let pairing = self.feishu_pairing.clone();
+        pairing.reset();
         let task = tauri::async_runtime::spawn(async move {
             feishu::run(
                 http,
@@ -291,6 +300,7 @@ impl ChannelManager {
                 status,
                 handle,
                 contacts,
+                pairing,
                 task_instance,
             )
             .await;
@@ -330,6 +340,8 @@ impl ChannelManager {
         let task_stop = stop.clone();
         let contacts = self.contacts.clone();
         let qq_handle = self.qq_handle.clone();
+        let pairing = self.qq_pairing.clone();
+        pairing.reset();
         let task = tauri::async_runtime::spawn(async move {
             qq::run(
                 config,
@@ -338,6 +350,7 @@ impl ChannelManager {
                 status,
                 contacts,
                 qq_handle,
+                pairing,
                 task_instance,
             )
             .await;
@@ -442,13 +455,10 @@ impl ChannelManager {
         {
             return runtime.binding();
         }
-        let owner = self
-            .contacts
-            .owner("wecom")
-            .filter(|o| o.bot_id.as_deref() == Some(bot));
-        wecom::WecomBinding {
-            bound: owner.is_some(),
-            owner_id: owner.map(|o| o.id),
+        let owner_id = self.contacts.wecom_owner_user_id(bot);
+        ChannelBinding {
+            bound: owner_id.is_some(),
+            owner_id,
             code: None,
             expires_in: 0,
         }
@@ -477,39 +487,75 @@ impl ChannelManager {
         }
     }
 
-    pub fn reload_contacts(&self) -> anyhow::Result<()> {
-        let slot = self
-            .wecom_handle
-            .runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match slot.as_ref() {
-            Some(runtime) => runtime.reload_contacts(),
-            None => self.contacts.reload(),
+    /// 渠道主人绑定状态（三个渠道统一入口）
+    pub fn channel_binding(&self, kind: ChannelKind, bot: Option<&str>) -> ChannelBinding {
+        match kind {
+            ChannelKind::Wecom => self.wecom_binding(bot.unwrap_or_default()),
+            ChannelKind::Feishu | ChannelKind::Qq => {
+                let pairing = self.pairing_for(kind);
+                let owner_id = self.contacts.owner_open_id(kind.as_str());
+                pairing.view(owner_id.is_some(), owner_id)
+            }
         }
     }
 
-    pub fn wecom_update_owner(
+    /// 生成限时配对码：要求对应渠道当前连接在线且尚未绑定主人。
+    pub fn channel_pair(
         &self,
-        bot: &str,
-        user: &str,
-        name: &str,
-    ) -> Result<OwnerContact, String> {
-        let slot = self
-            .wecom_handle
-            .runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(runtime) = slot.as_ref().filter(|r| r.config.bot_id == bot) {
-            runtime.update_owner(user, name).map_err(|e| e.to_string())
-        } else {
-            self.contacts
-                .update_wecom_owner(bot, user, name)
-                .map_err(|e| e.to_string())
+        kind: ChannelKind,
+        bot: Option<&str>,
+    ) -> Result<ChannelBinding, String> {
+        if kind == ChannelKind::Wecom {
+            return self.wecom_pair(bot.unwrap_or_default());
+        }
+        if !matches!(self.status(kind), ChannelStatus::Running) {
+            return Err("请先连接对应渠道机器人".into());
+        }
+        if self.contacts.owner_open_id(kind.as_str()).is_some() {
+            return Err("请先解除当前主人绑定".into());
+        }
+        Ok(self.pairing_for(kind).issue())
+    }
+
+    /// 解绑：删除该渠道（企业微信为当前机器人范围）的主人用户和主人私聊。
+    pub fn channel_unbind(&self, kind: ChannelKind, bot: Option<&str>) -> Result<(), String> {
+        if kind == ChannelKind::Wecom {
+            return self.wecom_unbind(bot);
+        }
+        let pairing = self.pairing_for(kind);
+        pairing.reset();
+        self.contacts
+            .unbind_owner(kind.as_str(), None)
+            .map_err(|_| "主人解绑失败，请检查通讯录状态".into())
+    }
+
+    fn pairing_for(&self, kind: ChannelKind) -> &Arc<ChannelPairing> {
+        match kind {
+            ChannelKind::Feishu => &self.feishu_pairing,
+            ChannelKind::Qq => &self.qq_pairing,
+            ChannelKind::Wecom => unreachable!("企业微信配对随运行时实例保存"),
         }
     }
 
-    pub fn wecom_unbind(&self) -> Result<(), String> {
+    pub fn reload_contacts(&self) -> anyhow::Result<()> {
+        let result = {
+            let slot = self
+                .wecom_handle
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(runtime) => runtime.reload_contacts(),
+                None => self.contacts.reload(),
+            }
+        };
+        // 重读后可能更换或清空主人，旧配对码一律作废。
+        self.feishu_pairing.reset();
+        self.qq_pairing.reset();
+        result
+    }
+
+    pub fn wecom_unbind(&self, bot: Option<&str>) -> Result<(), String> {
         // 先撤销现有运行，重新绑定相同用户也不能复用旧票据。
         if let Some(runtime) = self
             .wecom_handle
@@ -517,13 +563,14 @@ impl ChannelManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
+            .filter(|r| bot.is_none_or(|b| r.config.bot_id == b))
         {
             return runtime
                 .unbind()
                 .map_err(|_| "企业微信主人解绑失败，请检查通讯录状态".into());
         }
         self.contacts
-            .unbind_wecom_owner()
+            .unbind_owner("wecom", bot)
             .map_err(|_| "企业微信主人解绑失败，请检查通讯录状态".into())
     }
 
@@ -567,8 +614,14 @@ impl ChannelManager {
         // abort 后 guard 何时跑取决于运行时调度，这里显式清空，
         // 避免停止后紧接着的工具调用仍以为渠道在线
         match kind {
-            ChannelKind::Feishu => self.handle.clear(),
-            ChannelKind::Qq => self.qq_handle.clear(),
+            ChannelKind::Feishu => {
+                self.feishu_pairing.reset();
+                self.handle.clear();
+            }
+            ChannelKind::Qq => {
+                self.qq_pairing.reset();
+                self.qq_handle.clear();
+            }
             ChannelKind::Wecom => {}
         }
         state.set_status(ChannelStatus::Stopped);

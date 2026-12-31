@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createHookHarness, deferred, flushHooks } from '../../../test/hookHarness';
-import { STRUCTURE, VECTOR, type MaintenanceBackup, type MaintenancePlan } from '../../../types/maintenance';
+import { CONTACTS, STRUCTURE, VECTOR, type MaintenanceBackup, type MaintenancePlan } from '../../../types/maintenance';
 import type { ConfirmState } from '../types';
 
 const hooks = vi.hoisted(() => ({ current: null as unknown as ReturnType<typeof createHookHarness> }));
@@ -44,7 +44,7 @@ it('进入设置不检查也不读取备份，手动检查不弹窗、不执行'
   expect(confirm).not.toHaveBeenCalled();
 });
 
-it.each([STRUCTURE, VECTOR] as const)('确认后只执行一次所选操作 %s', async action => {
+it.each([STRUCTURE, VECTOR, CONTACTS] as const)('确认后只执行一次所选操作 %s', async action => {
   await render().prepare(action);
   expect(api.runMaintenance).not.toHaveBeenCalled();
   confirm.mock.calls[0][0].action(); await flushHooks();
@@ -52,6 +52,26 @@ it.each([STRUCTURE, VECTOR] as const)('确认后只执行一次所选操作 %s',
   expect(restoreWithSessionRefresh).toHaveBeenCalledTimes(action === STRUCTURE ? 1 : 0);
   expect(api.getMaintenanceBackups).not.toHaveBeenCalled();
   expect(render().busy).toBeNull();
+});
+
+it('通讯录结构检查只读取计划，不直接执行且不刷新会话', async () => {
+  await render().prepare(CONTACTS, true);
+  expect(api.planMaintenance).toHaveBeenCalledExactlyOnceWith(CONTACTS);
+  expect(render().check?.items).toBe(2);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(api.runMaintenance).not.toHaveBeenCalled();
+  expect(restoreWithSessionRefresh).not.toHaveBeenCalled();
+});
+
+it('确认转换通讯录后提示原件留档且不提供恢复', async () => {
+  vi.mocked(api.runMaintenance).mockResolvedValue({ status: 'ok', steps: [{ changed: 1, errors: [] }] } as never);
+  await render().prepare(CONTACTS);
+  expect(confirm.mock.calls[0][0].title).toBe('转换通讯录结构');
+  expect(confirm.mock.calls[0][0].description).toContain('备份只用于留档查阅，不提供恢复操作');
+  confirm.mock.calls[0][0].action(); await flushHooks();
+  expect(restoreWithSessionRefresh).not.toHaveBeenCalled();
+  expect(render().result?.message).toContain('原件已备份留档');
+  expect(render().result?.message).not.toContain('恢复');
 });
 
 it('结构无变化或向量来源缺失时不进入执行确认', async () => {

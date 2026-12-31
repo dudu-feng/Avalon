@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
+use crate::channel::contact::ContactStore;
 use crate::config::ConfigStore;
 use crate::engine::Engine;
 use crate::session::FileSessionStore;
@@ -33,6 +34,7 @@ pub struct MaintenanceService {
     sessions: Arc<FileSessionStore>,
     vector: Arc<dyn VectorStore>,
     engine: Arc<Engine>,
+    contacts: Arc<ContactStore>,
     running: AtomicBool,
     /// 当前运行的协作式取消标志；每次 run 开始时复位
     cancel: AtomicBool,
@@ -47,12 +49,14 @@ impl MaintenanceService {
         sessions: Arc<FileSessionStore>,
         vector: Arc<dyn VectorStore>,
         engine: Arc<Engine>,
+        contacts: Arc<ContactStore>,
     ) -> Self {
         Self {
             config,
             sessions,
             vector,
             engine,
+            contacts,
             running: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             #[cfg(test)]
@@ -224,7 +228,9 @@ impl MaintenanceService {
         };
         let root = journal::root(&self.config.get());
         // 重复结构转换无变化时不触碰日志、状态或已有索引脏标记。
-        let unchanged = step.id == registry::STRUCTURE && status == RunStatus::Ok && changed == 0;
+        let unchanged = matches!(step.id, registry::STRUCTURE | registry::CONTACTS)
+            && status == RunStatus::Ok
+            && changed == 0;
         if !unchanged {
             if let Err(e) = journal::append_run(&root, &record) {
                 log::warn!(target: "maintenance", "写入运行记录失败: {e:#}");
@@ -438,6 +444,7 @@ impl MaintenanceService {
 
     fn ctx(&self) -> MaintenanceCtx<'_> {
         MaintenanceCtx::new(&self.config, &self.sessions, self.vector.as_ref())
+            .with_contacts(self.contacts.as_ref())
     }
 
     fn new_run_id(&self, step_id: &str) -> String {

@@ -14,18 +14,23 @@ mod consistency {
 
 const BACK: &str = "session.chunks_v2_backfill";
 // 旧紧凑化行为仍做回归验证，不再向桌面注册这一有损操作。
-const LEGACY_COMPACT: crate::maintenance::registry::StepDef = crate::maintenance::registry::StepDef {
-    id: "session.chunks_v2_compact",
-    needs_backup: true,
-    check: crate::maintenance::steps::session::chunks_compact_check,
-    apply: crate::maintenance::steps::session::compact_apply,
-};
+const LEGACY_COMPACT: crate::maintenance::registry::StepDef =
+    crate::maintenance::registry::StepDef {
+        id: "session.chunks_v2_compact",
+        needs_backup: true,
+        check: crate::maintenance::steps::session::chunks_compact_check,
+        apply: crate::maintenance::steps::session::compact_apply,
+    };
 fn service(f: &Fixture, s: &Arc<FileSessionStore>) -> Arc<MaintenanceService> {
+    let contacts = Arc::new(crate::channel::contact::ContactStore::new(
+        s.config.get().channel_contacts_path(),
+    ));
     Arc::new(MaintenanceService::new(
         s.config.clone(),
         s.clone(),
         s.vector.clone(),
         make_engine(f, s.clone()),
+        contacts,
     ))
 }
 fn setup() -> (Fixture, Arc<FileSessionStore>, Arc<MaintenanceService>) {

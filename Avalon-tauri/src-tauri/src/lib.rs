@@ -153,40 +153,39 @@ pub fn run() {
     ));
     let task_store: Arc<scheduler::TaskStore> =
         Arc::new(scheduler::TaskStore::new(cfg.scheduler_path()));
-    // 渠道通讯录：普通用户由智能体主动登记（id / name / profile）；
-    // 主人由渠道在首次私聊时自动写入（id / 昵称），主人的画像归灵魂模块
+    // 渠道通讯录：普通消息自动登记用户与会话，主人只能通过桌面限时配对绑定。
     let contact_store: Arc<channel::contact::ContactStore> = Arc::new(
         channel::contact::ContactStore::new(cfg.channel_contacts_path()),
     );
     // 老配置里的 owner_open_id 只作为一次性迁移输入：
-    // 通讯录还没有该渠道主人时迁入，之后运行期一律读 ContactStore
+    // 通讯录还没有该渠道主人时迁入（只写主人用户，不猜测主人私聊），之后一律读 ContactStore
     for (channel, raw) in [
         ("feishu", cfg.feishu.owner_open_id.as_str()),
         ("qq", cfg.qq.owner_open_id.as_str()),
     ] {
         let raw = raw.trim();
-        if raw.is_empty() { continue; }
-        if contact_store.owner(channel).is_some() {
+        if raw.is_empty() {
+            continue;
+        }
+        if contact_store.owner_open_id(channel).is_some() {
             store.retire_legacy_owner(channel);
             continue;
         }
-        let canonical = if raw.starts_with("feishu:") || raw.starts_with("qq:") {
-            raw.to_string()
-        } else {
-            format!("{channel}:{raw}")
-        };
-        // 旧版本可能把主人也记进用户区，借用它的显示名，但不删除原记录
-        let name = contact_store
-            .get(&canonical)
+        let name = channel::contact::raw_sender_id(channel, raw)
+            .and_then(|id| {
+                contact_store.find(channel, None, channel::contact::ContactKind::User, id)
+            })
             .map(|c| c.name)
             .unwrap_or_default();
         match contact_store.migrate_legacy_owner(channel, raw, &name) {
             Ok(changed) => {
                 store.retire_legacy_owner(channel);
-                if changed { boot_log.push((
-                    log::Level::Info,
-                    format!("已将旧配置里的 {channel} 主人迁入通讯录"),
-                )); }
+                if changed {
+                    boot_log.push((
+                        log::Level::Info,
+                        format!("已将旧配置里的 {channel} 主人迁入通讯录"),
+                    ));
+                }
             }
             Err(e) => boot_log.push((
                 log::Level::Warn,
@@ -239,6 +238,7 @@ pub fn run() {
         file_session_store,
         vector_store,
         engine.clone(),
+        contact_store.clone(),
     ));
 
     // 供 setup 里启动心跳循环（manage 会 move 原句柄，这里提前 clone）
@@ -300,7 +300,9 @@ pub fn run() {
         .manage(channels)
         .manage(heart)
         .manage(maintenance_service)
-        .manage(maintenance::soul_diary::SoulDiaryMigration::new(cfg.data_root()))
+        .manage(maintenance::soul_diary::SoulDiaryMigration::new(
+            cfg.data_root(),
+        ))
         .invoke_handler(tauri::generate_handler![
             dream::dream_start,
             dream::dream_stop,
@@ -376,10 +378,12 @@ pub fn run() {
             commands::channel::wecom_binding,
             commands::channel::wecom_pair,
             commands::channel::wecom_unbind,
+            commands::channel::channel_binding,
+            commands::channel::channel_pair,
+            commands::channel::channel_unbind,
             commands::contacts::list_contacts,
             commands::contacts::reload_contacts,
             commands::contacts::update_contact,
-            commands::contacts::update_owner,
             commands::contacts::delete_contact,
             commands::soul::list_soul_entries,
             commands::soul::get_soul_entry,

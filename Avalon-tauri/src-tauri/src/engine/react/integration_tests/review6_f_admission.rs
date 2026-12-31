@@ -112,7 +112,7 @@ async fn admission_denials_do_not_log_accounts_or_trigger_any_downstream_action(
 }
 
 #[tokio::test]
-async fn empty_and_matching_allowlists_still_bind_and_dispatch_both_channels() {
+async fn empty_and_matching_allowlists_dispatch_bound_owner_for_both_channels() {
     for channel in ["feishu", "qq"] {
         for unrestricted in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -142,6 +142,14 @@ async fn empty_and_matching_allowlists_still_bind_and_dispatch_both_channels() {
             } else {
                 vec![id.into()]
             };
+            let private_chat = if channel == "feishu" {
+                "oc_fixture"
+            } else {
+                id
+            };
+            f.contacts
+                .bind_owner(channel, None, id, private_chat, None, None)
+                .unwrap();
             let contacts = f.contacts.clone();
             let work = async {
                 if channel == "feishu" {

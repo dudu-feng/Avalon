@@ -1,100 +1,174 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, ConfirmDialog, Input, Modal } from '../../ui';
-import { deleteContact, listContacts, reloadContacts, updateContact, updateOwner } from '../../../lib/contactApi';
-import type { Contact, ContactStatus, OwnerContact } from '../../../types/contact';
+import { Badge, Button, Card, ConfirmDialog, Input, Modal, Tabs } from '../../ui';
+import { deleteContact, listContacts, reloadContacts, updateContact } from '../../../lib/contactApi';
+import type { ChannelView, Contact, ContactChannel, ContactKind } from '../../../types/contact';
 import styles from './ContactsSettings.module.css';
 
-const PROFILE_MAX_CHARS = 4000;
-
-/** 主人区固定展示渠道；企业微信首次绑定由渠道面板配对。 */
-const OWNER_CHANNELS = [
+const CHANNELS: { key: ContactChannel; label: string }[] = [
   { key: 'feishu', label: '飞书' },
   { key: 'qq', label: 'QQ' },
   { key: 'wecom', label: '企业微信' },
-] as const;
+];
+const CHANNEL_OPTIONS = CHANNELS.map(({ key, label }) => ({ value: key, label }));
+const KIND_OPTIONS = [
+  { value: 'user', label: '用户' },
+  { value: 'private', label: '私聊' },
+  { value: 'group', label: '群聊' },
+];
+const KIND_LABEL: Record<ContactKind, string> = {
+  user: '用户',
+  private: '私聊',
+  group: '群聊',
+};
+const NAME_MAX_CHARS = 100;
+const REMARK_MAX_CHARS = 4000;
 
-function ownerAccountId(key: string, owner: OwnerContact): string {
-  if (key !== 'wecom') return owner.id.replace(/^(feishu|qq):/, '');
-  if (owner.bot_id === undefined) return owner.id;
-  // 长度是 UTF-8 字节数，Bot ID 和 userid 均可能包含冒号。
-  const prefix = `wecom:${new TextEncoder().encode(owner.bot_id).length}:${owner.bot_id}:`;
-  return owner.id.startsWith(prefix) ? owner.id.slice(prefix.length) : owner.id;
+interface EditTarget {
+  kind: ContactKind;
+  contact: Contact;
+  isOwner: boolean;
+}
+
+interface DeleteTarget {
+  kind: ContactKind;
+  contact: Contact;
+}
+
+function recordsOf(view: ChannelView, kind: ContactKind): { contact: Contact; isOwner: boolean }[] {
+  if (kind === 'user') {
+    return [
+      ...(view.owner_user ? [{ contact: view.owner_user, isOwner: true }] : []),
+      ...view.users.map(contact => ({ contact, isOwner: false })),
+    ];
+  }
+  if (kind === 'private') {
+    return [
+      ...(view.owner_private ? [{ contact: view.owner_private, isOwner: true }] : []),
+      ...view.private_chats.map(contact => ({ contact, isOwner: false })),
+    ];
+  }
+  return view.groups.map(contact => ({ contact, isOwner: false }));
+}
+
+function replaceContact(view: ChannelView, kind: ContactKind, updated: Contact): ChannelView {
+  const same = (contact: Contact) => contact.id === updated.id;
+  if (kind === 'user') {
+    return {
+      ...view,
+      owner_user: view.owner_user && same(view.owner_user) ? updated : view.owner_user,
+      users: view.users.map(contact => (same(contact) ? updated : contact)),
+    };
+  }
+  if (kind === 'private') {
+    return {
+      ...view,
+      owner_private: view.owner_private && same(view.owner_private) ? updated : view.owner_private,
+      private_chats: view.private_chats.map(contact => (same(contact) ? updated : contact)),
+    };
+  }
+  return {
+    ...view,
+    groups: view.groups.map(contact => (same(contact) ? updated : contact)),
+  };
 }
 
 /**
- * 渠道通讯录管理：主人展示 / 更正，用户列表、搜索、编辑画像、删除。
- *
- * 普通用户只由智能体在对话中主动 record_user / update_user 维护，
- * 这里不提供手工新增，避免记进从未和智能体说过话的人。
- * 主人由渠道在首次私聊时自动记录，这里只做展示和纠正。
+ * 按渠道管理通讯录：浏览用户、私聊和群聊，搜索名称 / 原始 ID / 备注，编辑名称和备注，
+ * 删除普通记录。主人绑定与解绑统一在对应渠道设置中完成。
  */
 export function ContactsSettings() {
-  const [users, setUsers] = useState<Contact[]>([]);
-  const [owners, setOwners] = useState<Record<string, OwnerContact>>({});
-  const [total, setTotal] = useState(0);
-  const [status, setStatus] = useState<ContactStatus | null>(null);
-  const [recovering, setRecovering] = useState(false);
-  const recoveryRequired = status?.recovery_required ?? false;
+  const [channel, setChannel] = useState<ContactChannel>('feishu');
+  const [kind, setKind] = useState<ContactKind>('user');
+  const [view, setView] = useState<ChannelView | null>(null);
   const [query, setQuery] = useState('');
   const [reload, setReload] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [editing, setEditing] = useState<Contact | null>(null);
+  const [editing, setEditing] = useState<EditTarget | null>(null);
   const [draftName, setDraftName] = useState('');
-  const [draftProfile, setDraftProfile] = useState('');
+  const [draftRemark, setDraftRemark] = useState('');
   const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState<Contact | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [deleting, setDeleting] = useState<DeleteTarget | null>(null);
 
-  const [editingOwner, setEditingOwner] = useState<{ key: string; label: string; owner?: OwnerContact } | null>(null);
-  const [draftOwnerId, setDraftOwnerId] = useState('');
-  const [draftOwnerName, setDraftOwnerName] = useState('');
-  const [savingOwner, setSavingOwner] = useState(false);
+  const channelLabel = CHANNELS.find(item => item.key === channel)?.label ?? channel;
+  const status = view?.status;
+  const legacyVersion = status?.legacy_version;
+  const recoveryRequired = status?.recovery_required ?? false;
+  const blocked = Boolean(status && (recoveryRequired || legacyVersion));
 
   useEffect(() => {
     let alive = true;
-    const timer = window.setTimeout(
-      async () => {
-        setLoading(true);
-        setError(null);
-        try {
-          const res = await listContacts(query);
-          if (!alive) return;
-          setUsers(res.users);
-          setOwners(res.owners ?? {});
-          setTotal(res.total);
-          setStatus(res.status);
-        } catch (e) {
-          if (alive) setError(String(e));
-        } finally {
-          if (alive) setLoading(false);
-        }
-      },
-      query.trim() ? 250 : 0,
-    );
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [query, reload]);
+    setLoading(true);
+    setError(null);
+    void (async () => {
+      try {
+        const res = await listContacts(channel);
+        if (alive) setView(res);
+      } catch (e) {
+        if (alive) setError(String(e));
+      } finally {
+        if (alive) setLoading(false);
+      }
+    })();
+    return () => { alive = false; };
+  }, [channel, reload]);
 
-  function openEdit(contact: Contact) {
-    setEditing(contact);
-    setDraftName(contact.name);
-    setDraftProfile(contact.profile);
+  const all = view ? recordsOf(view, kind) : [];
+  const needle = query.trim().toLowerCase();
+  const filtered = needle
+    ? all.filter(({ contact }) =>
+      contact.name.toLowerCase().includes(needle)
+      || contact.id.toLowerCase().includes(needle)
+      || contact.remark.toLowerCase().includes(needle))
+    : all;
+  const editingDirty = Boolean(editing && (
+    draftName !== editing.contact.name || draftRemark !== editing.contact.remark
+  ));
+
+  function switchChannel(next: string) {
+    if (next === channel) return;
+    setChannel(next as ContactChannel);
+    setView(null);
+    setEditing(null);
+    setDeleting(null);
     setError(null);
     setNotice(null);
   }
 
+  function openEdit(kind: ContactKind, contact: Contact, isOwner: boolean) {
+    setEditing({ kind, contact, isOwner });
+    setDraftName(contact.name);
+    setDraftRemark(contact.remark);
+    setError(null);
+    setNotice(null);
+  }
+
+  function requestCloseEdit() {
+    if (saving) return;
+    if (editingDirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    setEditing(null);
+  }
+
   async function handleSave() {
-    if (!editing || recoveryRequired) return;
+    if (!editing || blocked || saving) return;
+    const name = draftName.trim();
+    if (!name) return;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
-      const updated = await updateContact(editing.id, draftName.trim(), draftProfile);
-      setUsers((list) => list.map((u) => (u.id === updated.id ? updated : u)));
+      const updated = await updateContact(channel, editing.kind, editing.contact.id, {
+        name,
+        remark: draftRemark,
+      });
+      setView(prev => (prev ? replaceContact(prev, editing.kind, updated) : prev));
       setEditing(null);
       setNotice(`已保存：${updated.name}`);
     } catch (e) {
@@ -105,285 +179,232 @@ export function ContactsSettings() {
   }
 
   async function handleDelete() {
-    if (!deleting || recoveryRequired) return;
+    if (!deleting || blocked) return;
     const target = deleting;
     setDeleting(null);
     setError(null);
     setNotice(null);
     try {
-      await deleteContact(target.id);
-      setNotice(`已删除：${target.name}`);
-      setReload((n) => n + 1);
+      await deleteContact(channel, target.kind, target.contact.id);
+      setNotice(`已删除：${target.contact.name}`);
+      setReload(n => n + 1);
     } catch (e) {
       setError(String(e));
     }
   }
 
-  function openOwnerEdit(key: string, label: string, owner?: OwnerContact) {
-    if (key === 'wecom' && !owner) return;
-    setEditingOwner({ key, label, owner });
-    // 编辑框只放渠道账号，企微严格按记录中的机器人范围移除规范前缀。
-    setDraftOwnerId(owner ? ownerAccountId(key, owner) : '');
-    setDraftOwnerName(owner?.name ?? '');
-    setError(null);
-    setNotice(null);
-  }
-
-  async function handleSaveOwner() {
-    if (!editingOwner || (editingOwner.key === 'wecom' && !editingOwner.owner) || !draftOwnerId.trim() || recoveryRequired) return;
-    setSavingOwner(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await updateOwner(editingOwner.key, draftOwnerId.trim(), draftOwnerName);
-      setReload((n) => n + 1);
-      setNotice(`已保存${editingOwner.label}主人`);
-      setEditingOwner(null);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setSavingOwner(false);
-    }
-  }
-
-  async function handleRecover() {
+  async function handleReload() {
     setRecovering(true);
     setError(null);
     setNotice(null);
     try {
       await reloadContacts();
-      setNotice('已重新读取修复后的通讯录');
+      setNotice('已重新读取通讯录');
     } catch (e) {
       setError(String(e));
     } finally {
-      setReload((n) => n + 1);
+      setReload(n => n + 1);
       setRecovering(false);
     }
   }
 
-  const searching = Boolean(query.trim());
+  if (legacyVersion) {
+    return (
+      <Card eyebrow="渠道" title="通讯录" description="按渠道管理用户、私聊与群聊。">
+        <div role="status" className={styles.noticeBox}>
+          <p className={styles.warning}>
+            通讯录仍是旧版结构（version={legacyVersion}），转换前不会登记新消息、绑定主人或接受编辑。
+            请前往「设置 → 数据维护」先备份原件并转换通讯录，完成后点击下方按钮重新读取。
+          </p>
+          {status?.file_path && <p className={styles.id}>{status.file_path}</p>}
+          <Button variant="secondary" disabled={recovering} onClick={() => void handleReload()}>
+            {recovering ? '读取中…' : '重新读取'}
+          </Button>
+          {error && <p className={styles.error}>{error}</p>}
+          {notice && <p className={styles.notice}>{notice}</p>}
+        </div>
+      </Card>
+    );
+  }
 
   return (
     <Card
       eyebrow="渠道"
       title="通讯录"
-      description="在这里核对或更正各渠道的主人绑定，并管理智能体在对话中登记的用户。"
+      description="按渠道浏览用户、私聊和群聊，维护名称与备注。主人身份只能在对应渠道设置中通过配对码绑定或解绑。"
     >
       {recoveryRequired && (
         <div role="status">
           <p className={styles.error}>
-            通讯录待恢复：读取原文件失败，已暂停自动绑定、默认推送和资料修改。
+            通讯录待恢复：读取原文件失败，已暂停自动登记、主人绑定和资料修改。
             原始材料已保留，请先备份主文件及同目录的 .bad 文件，再修复以下主文件并重新读取。
           </p>
           <p className={styles.id}>{status?.file_path}</p>
           <p className={styles.hint}>不会自动选择备份或根据联系人猜测主人。主文件缺失时，请先恢复到上述位置。</p>
-          <Button variant="secondary" disabled={recovering || loading} onClick={() => void handleRecover()}>
+          <Button variant="secondary" disabled={recovering || loading} onClick={() => void handleReload()}>
             {recovering ? '读取中…' : '重新读取修复文件'}
           </Button>
         </div>
       )}
-      <div className={styles.owners}>
-        <div className={styles.ownerHead}>
-          <span className={styles.ownerTitle}>主人</span>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={loading || savingOwner}
-            onClick={() => setReload((n) => n + 1)}
-          >
-            刷新绑定
-          </Button>
-        </div>
-        {OWNER_CHANNELS.map(({ key, label }) => {
-          const owner = owners[key];
-          return (
-            <div key={key} className={styles.ownerRow}>
-              <span className={styles.ownerLabel}>{label}</span>
-              <div className={styles.ownerIdentity}>
-                {owner ? (
-                  <>
-                    <span className={styles.name}>{owner.name || '未获取昵称'}</span>
-                    <span className={styles.id}>{key === 'wecom' ? `账号：${ownerAccountId(key, owner)}` : owner.id}</span>
-                    {key === 'wecom' && <span className={styles.id}>机器人范围：{owner.bot_id ?? '未记录'}</span>}
-                  </>
-                ) : (
-                  <span className={styles.ownerEmpty}>
-                    {key === 'wecom'
-                      ? '未绑定 · 请到上方企业微信面板获取配对码'
-                      : recoveryRequired || status?.pending_owner_channels?.includes(key)
-                        ? '待恢复 · 暂停其他身份首次绑定，请核对旧主人后重启或手动补填'
-                        : '未绑定 · 请先用自己的账号私聊机器人'}
-                  </span>
-                )}
-              </div>
-              {(key !== 'wecom' || owner) && (
-                <div className={styles.actions}>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={recoveryRequired || loading || recovering || savingOwner}
-                    onClick={() => openOwnerEdit(key, label, owner)}
-                  >
-                    {owner ? '更正' : '补填'}
-                  </Button>
-                </div>
-              )}
-            </div>
-          );
-        })}
-        <p className={styles.hint}>
-          {recoveryRequired
-            ? '恢复完成前不会接受新的主人绑定，也不会覆盖原始通讯录。'
-            : '飞书与 QQ 分别绑定，首位符合准入条件的私聊者会自动绑定为主人。私聊后点击「刷新绑定」核对结果；账号有误时点「更正」，缺少绑定时可手动「补填」。企业微信首次绑定须到上方渠道面板获取一次性配对码；仅可更正当前已保存机器人的现有主人，机器人范围不可修改。旧机器人的记录请到上方企业微信面板解绑，再重新配对。'}
-        </p>
+
+      <div className={styles.channelBar}>
+        <Tabs options={CHANNEL_OPTIONS} value={channel} onChange={switchChannel} />
+        {view?.bot_id && <span className={styles.scope}>当前机器人范围：{view.bot_id}</span>}
+      </div>
+
+      <div className={styles.kindBar}>
+        <Tabs options={KIND_OPTIONS} value={kind} onChange={value => setKind(value as ContactKind)} />
       </div>
 
       <div className={styles.toolbar}>
         <Input
           className={styles.search}
-          placeholder="按 id / 显示名 / 画像关键词搜索"
+          placeholder="按名称 / 原始 ID / 备注搜索"
           value={query}
-          onChange={(e) => setQuery(e.currentTarget.value)}
+          onChange={e => setQuery(e.currentTarget.value)}
         />
-        <Button variant="secondary" onClick={() => setReload((n) => n + 1)} disabled={loading}>
+        <Button variant="secondary" onClick={() => setReload(n => n + 1)} disabled={loading || recovering}>
           {loading ? '刷新中…' : '刷新'}
         </Button>
       </div>
 
       <p className={styles.meta}>
-        共 {total} 人
-        {searching && `，匹配 ${users.length} 人`}
-        {loading && users.length > 0 && ' · 正在更新…'}
+        {channelLabel} · {KIND_LABEL[kind]}，共 {all.length} 条
+        {needle && `，匹配 ${filtered.length} 条`}
+        {loading && view && ' · 正在更新…'}
       </p>
 
       {error && <p className={styles.error}>{error}</p>}
       {notice && <p className={styles.notice}>{notice}</p>}
 
-      {users.length === 0 && !loading ? (
+      {!blocked && kind === 'user' && !view?.owner_user && (
+        <p className={styles.emptyHint}>
+          该渠道尚未绑定主人。请到{channelLabel}设置生成配对码，并用本人账号私聊发送 /bind &lt;配对码&gt;。
+        </p>
+      )}
+      {!blocked && kind === 'private' && (
+        <p className={styles.emptyHint}>
+          {view?.owner_private
+            ? '主人私聊已登记。'
+            : view?.bound
+              ? '主人私聊尚未登记，等待已绑定主人的真实私聊消息自动补齐，不会从普通私聊推测。'
+              : '尚未绑定主人，暂无主人私聊。'}
+        </p>
+      )}
+      {!blocked && kind === 'group' && all.length === 0 && (
+        <p className={styles.emptyHint}>该渠道暂无群聊记录。机器人收到群消息后会自动登记。</p>
+      )}
+
+      {blocked ? (
+        <p className={styles.hint}>待恢复或待转换期间暂不显示和修改原通讯录内容。</p>
+      ) : loading && !view ? (
+        <p className={styles.hint}>正在读取通讯录…</p>
+      ) : filtered.length === 0 ? (
         <p className={styles.hint}>
-          {recoveryRequired
-            ? '恢复前暂不显示原通讯录内容。'
-            : searching
-              ? '没有匹配的用户。'
-              : '通讯录为空。智能体在对话里遇到值得长期记住的人时，会主动记录到这里。'}
+          {needle
+            ? `当前分类没有匹配「${query.trim()}」的记录。`
+            : kind === 'user' && !view?.owner_user
+              ? '暂无普通用户记录。收到渠道消息后会自动登记。'
+              : kind === 'private' && !view?.owner_private && view?.private_chats.length === 0
+                ? '暂无其他私聊记录。'
+                : `暂无${KIND_LABEL[kind]}记录。`}
         </p>
       ) : (
         <ul className={styles.list}>
-          {users.map((contact) => (
-            <li key={contact.id} className={styles.item}>
+          {filtered.map(({ contact, isOwner }) => (
+            <li key={`${kind}:${contact.id}`} className={styles.item}>
               <div className={styles.itemHead}>
                 <div className={styles.identity}>
+                  {isOwner && (
+                    <Badge variant="filled">{kind === 'user' ? '主人' : '主人私聊'}</Badge>
+                  )}
                   <span className={styles.name}>{contact.name}</span>
                   <span className={styles.id}>{contact.id}</span>
                 </div>
                 <div className={styles.actions}>
-                  <Button variant="secondary" size="sm" onClick={() => openEdit(contact)}>
+                  <Button variant="secondary" size="sm" onClick={() => openEdit(kind, contact, isOwner)}>
                     编辑
                   </Button>
-                  <Button variant="danger" size="sm" onClick={() => setDeleting(contact)}>
-                    删除
-                  </Button>
+                  {!isOwner && (
+                    <Button variant="danger" size="sm" onClick={() => setDeleting({ kind, contact })}>
+                      删除
+                    </Button>
+                  )}
                 </div>
               </div>
-              <p className={styles.profile}>{contact.profile || '暂无画像'}</p>
+              <p className={styles.remark}>{contact.remark || '暂无备注'}</p>
             </li>
           ))}
         </ul>
       )}
 
+      <p className={styles.hint}>
+        删除只影响所选普通记录；再次收到对应消息时会自动登记，历史不受影响。主人与主人私聊没有删除入口，需到{channelLabel}设置中解绑。
+        普通用户不能在通讯录中升级为主人，也不能替换主人账号。
+      </p>
+
       <Modal
         open={Boolean(editing)}
-        onClose={() => !saving && setEditing(null)}
-        title={editing ? `编辑：${editing.name}` : '编辑通讯录'}
-        description={editing?.id}
+        onClose={requestCloseEdit}
+        title={editing ? `编辑${KIND_LABEL[editing.kind]}：${editing.contact.name}` : '编辑通讯录'}
+        description={editing ? `${channelLabel} · ${editing.contact.id}` : undefined}
         width={560}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setEditing(null)} disabled={saving}>
+            <Button variant="secondary" onClick={requestCloseEdit} disabled={saving}>
               取消
             </Button>
-            <Button onClick={() => void handleSave()} disabled={saving || recoveryRequired || !draftName.trim()}>
+            <Button onClick={() => void handleSave()} disabled={saving || blocked || !draftName.trim()}>
               {saving ? '保存中…' : '保存'}
             </Button>
           </>
         }
       >
+        <p className={styles.fieldLabel}>
+          渠道：{channelLabel} · 类型：{KIND_LABEL[editing?.kind ?? kind]}
+          {editing?.isOwner ? (editing.kind === 'user' ? '（主人）' : '（主人私聊）') : ''}
+        </p>
         <Input
-          label="显示名 name"
+          label="名称 name"
           value={draftName}
-          maxLength={100}
-          onChange={(e) => setDraftName(e.currentTarget.value)}
+          maxLength={NAME_MAX_CHARS}
+          onChange={e => setDraftName(e.currentTarget.value)}
         />
+        <p className={styles.hint}>名称不能为空，不能使用系统自动代称格式（类型-YYYYMMDD-序号），也不能包含换行或控制字符。</p>
         <div className={styles.field}>
-          <label className={styles.fieldLabel} htmlFor="contact-profile">
-            用户画像 profile（整体替换，{PROFILE_MAX_CHARS} 字以内）
-          </label>
+          <label className={styles.fieldLabel} htmlFor="contact-remark">备注 remark</label>
           <textarea
-            id="contact-profile"
+            id="contact-remark"
             className={styles.textarea}
-            value={draftProfile}
-            maxLength={PROFILE_MAX_CHARS}
-            placeholder="身份、关注点、沟通偏好、与主人的关系、注意事项……"
-            onChange={(e) => setDraftProfile(e.currentTarget.value)}
+            value={draftRemark}
+            maxLength={REMARK_MAX_CHARS}
+            placeholder="可填写用于识别该联系人或会话的备注，留空表示清空"
+            onChange={e => setDraftRemark(e.currentTarget.value)}
           />
         </div>
-      </Modal>
-
-      <Modal
-        open={Boolean(editingOwner)}
-        onClose={() => !savingOwner && setEditingOwner(null)}
-        title={editingOwner ? `更正${editingOwner.label}主人` : '更正主人'}
-        description={editingOwner?.key === 'wecom'
-          ? '仅可更正当前已保存机器人的现有主人账号和昵称，机器人范围不可修改。旧机器人的记录请到上方企业微信面板解绑后重新配对。保存后主人权限将使用更新后的账号。'
-          : '填写正确的渠道账号 ID 后保存。主人权限、默认主动推送和主人私聊附件回复都将使用更新后的账号。'}
-        width={520}
-        footer={
-          <>
-            <Button
-              variant="secondary"
-              onClick={() => setEditingOwner(null)}
-              disabled={savingOwner}
-            >
-              取消
-            </Button>
-            <Button
-              onClick={() => void handleSaveOwner()}
-              disabled={savingOwner || recoveryRequired || !draftOwnerId.trim()}
-            >
-              {savingOwner ? '保存中…' : '保存'}
-            </Button>
-          </>
-        }
-      >
-        {editingOwner?.key === 'wecom' && (
-          <Input label="机器人范围 Bot ID（只读）" value={editingOwner.owner?.bot_id ?? ''} readOnly />
-        )}
-        <Input
-          label="主人 id"
-          value={draftOwnerId}
-          placeholder={editingOwner?.key === 'wecom' ? 'userid' : 'ou_xxx / openid'}
-          onChange={(e) => setDraftOwnerId(e.currentTarget.value)}
-        />
-        <Input
-          label="昵称（可留空）"
-          value={draftOwnerName}
-          maxLength={100}
-          onChange={(e) => setDraftOwnerName(e.currentTarget.value)}
-        />
+        <p className={styles.hint}>名称和备注只用于识别与理解；来源行只展示名称，不展示备注。</p>
       </Modal>
 
       <ConfirmDialog
+        open={confirmDiscard}
+        title="放弃未保存的修改？"
+        description="当前名称或备注尚未保存，关闭后草稿将丢失。"
+        confirmText="放弃修改"
+        danger
+        onCancel={() => setConfirmDiscard(false)}
+        onConfirm={() => { setConfirmDiscard(false); setEditing(null); }}
+      />
+
+      <ConfirmDialog
         open={Boolean(deleting)}
-        title="删除通讯录条目"
-        description={
-          deleting
-            ? `确定删除「${deleting.name}」（${deleting.id}）？画像会一并删除，且不可恢复。`
-            : undefined
-        }
+        title={deleting ? `删除${KIND_LABEL[deleting.kind]}？` : '删除记录'}
+        description={deleting
+          ? `将删除「${deleting.contact.name}」（${deleting.contact.id}）。只影响这条普通记录；再次收到对应消息时会自动登记，历史不受影响。`
+          : ''}
         confirmText="删除"
         danger
-        onConfirm={() => void handleDelete()}
         onCancel={() => setDeleting(null)}
+        onConfirm={() => void handleDelete()}
       />
     </Card>
   );

@@ -2,7 +2,8 @@
 
 export const STRUCTURE = 'session.chunks_v2_backfill';
 export const VECTOR = 'vector.rebuild';
-export type MaintenanceAction = typeof STRUCTURE | typeof VECTOR;
+export const CONTACTS = 'contacts.v2_convert';
+export type MaintenanceAction = typeof STRUCTURE | typeof VECTOR | typeof CONTACTS;
 
 export type MaintenanceItemState = 'ok' | 'pending' | 'warning' | 'blocked' | 'unknown';
 

@@ -76,7 +76,8 @@ fn group_event() -> Vec<u8> {
                 "mentions":[{"key":"@_user_1","id":{"open_id":"ou_bot"}}]
             }
         }
-    })).unwrap()
+    }))
+    .unwrap()
 }
 
 #[tokio::test]
@@ -175,8 +176,7 @@ async fn feishu_group_reply_quotes_the_triggering_message() {
         .filter(|r| r.path == "/open-apis/im/v1/messages/om_group_request/reply")
         .collect();
     assert_eq!(replies.len(), 1);
-    assert!(replies[0]
-        .body["content"]
+    assert!(replies[0].body["content"]
         .as_str()
         .is_some_and(|content| content.contains("group reply")));
     assert!(replies[0].body.get("receive_id").is_none());
@@ -187,6 +187,9 @@ async fn feishu_group_reply_quotes_the_triggering_message() {
 async fn feishu_empty_last_round_does_not_repeat_tool_round_text() {
     let site = Site::new().await;
     let f = Fixture::new(&site.listener);
+    f.contacts
+        .bind_owner("feishu", None, "ou_owner", "oc_private", None, None)
+        .unwrap();
     let e = engine(&f);
     let h = handler(&f, &site, e.clone());
     let mut rounds = 0;
@@ -496,15 +499,18 @@ fn committed(f: &Fixture, e: &Engine, age: i64) -> DesktopDeliveryEvent {
         json!(chrono::Utc::now().timestamp() - age),
     );
     f.session
-        .update_current_session(&[user, Message::Assistant {
-            time: "2026-12-23 10:00:00".into(),
-            content: String::new(),
-            reasoning_content: None,
-            tool_calls: None,
-            token_usage: Default::default(),
-            model: "fixture".into(),
-            origin: Some(origin),
-        }])
+        .update_current_session(&[
+            user,
+            Message::Assistant {
+                time: "2026-12-23 10:00:00".into(),
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: None,
+                token_usage: Default::default(),
+                model: "fixture".into(),
+                origin: Some(origin),
+            },
+        ])
         .unwrap();
     DesktopDeliveryEvent {
         metadata,

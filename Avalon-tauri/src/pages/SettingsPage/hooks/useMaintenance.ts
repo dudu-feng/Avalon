@@ -5,7 +5,7 @@ import {
   planMaintenance, runMaintenance,
 } from '../../../lib/maintenanceApi';
 import {
-  STRUCTURE, VECTOR, type MaintenanceAction, type MaintenanceBackup,
+  CONTACTS, STRUCTURE, VECTOR, type MaintenanceAction, type MaintenanceBackup,
   type MaintenancePlan, type MaintenanceProgress, type MaintenanceRunRecord,
 } from '../../../types/maintenance';
 import { getChatStore } from '../../../components/features/chat/useChatStore';
@@ -54,7 +54,7 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     setBusy(action);
     setExecuting(true);
     setResult(null);
-    if (action === STRUCTURE) setCheck(null);
+    if (action === STRUCTURE || action === CONTACTS) setCheck(null);
     try {
       const run = () => runMaintenance(action, setProgress);
       const report = action === STRUCTURE ? await restoreWithSessionRefresh(getChatStore(), run) : await run();
@@ -62,9 +62,12 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
       const count = step.changed;
       const message = {
         ok: action === VECTOR ? `已将 ${count} 条会话记忆重新向量化并入库。`
-          : count ? `已转换 ${count} 项。原件已备份，可按需重建向量记忆库。` : '会话结构没有变化，无需重构。',
+          : action === CONTACTS
+            ? (count ? `已转换为新版通讯录结构（本次处理 ${count} 条记录）。原件已备份留档，可在「通讯录」中查看。` : '通讯录没有需要转换的内容。')
+            : count ? `已转换 ${count} 项。原件已备份，可按需重建向量记忆库。` : '会话结构没有变化，无需重构。',
         cancelled: `已取消，已完成的 ${count} 项变更保留。`,
-        failed: action === VECTOR ? '向量重建失败，请查看原因。' : '会话结构重构失败，请查看原因。',
+        failed: action === VECTOR ? '向量重建失败，请查看原因。'
+          : action === CONTACTS ? '通讯录结构转换失败，请查看原因。' : '会话结构重构失败，请查看原因。',
         partial: `已完成 ${count} 项变更，其余项目未能完成。`,
       }[report.status];
       setResult({ action, message, errors: step.errors });
@@ -83,10 +86,10 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
     if (busy) return;
     setBusy(action);
     setResult(null);
-    if (action === STRUCTURE) setCheck(null);
+    if (action === STRUCTURE || action === CONTACTS) setCheck(null);
     try {
       const plan = await planMaintenance(action);
-      if (action === STRUCTURE) {
+      if (action === STRUCTURE || action === CONTACTS) {
         setCheck(plan);
         if (checkOnly || !plan.can_run || !plan.will_backup) return;
       } else if (!plan.can_run) {
@@ -94,14 +97,17 @@ export function useMaintenance(requestConfirm: (state: ConfirmState) => void) {
         return;
       }
       const structure = action === STRUCTURE;
+      const contacts = action === CONTACTS;
       requestConfirm({
-        title: structure ? '重构会话结构' : '重建向量记忆库',
+        title: structure ? '重构会话结构' : contacts ? '转换通讯录结构' : '重建向量记忆库',
         description: (structure
           ? `${plan.notes.join(' ')}。将先备份需要改写的文件，保留原始消息和无法无损转换的内容。`
-          : `${plan.items ? '将从当前及归档会话重新生成向量，成功后替换原索引。' : '没有可向量化的记忆，继续将用空索引替换原索引。'}聊天记录保持不变。${plan.notes.join(' ')}`)
+          : contacts
+            ? `${plan.notes.join(' ')}。将先备份通讯录原件，再转换并覆盖为当前结构。备份只用于留档查阅，不提供恢复操作。`
+            : `${plan.items ? '将从当前及归档会话重新生成向量，成功后替换原索引。' : '没有可向量化的记忆，继续将用空索引替换原索引。'}聊天记录保持不变。${plan.notes.join(' ')}`)
           + ' 请在对话和排队消息结束后执行。',
-        confirmText: structure ? '备份并重构' : '确认重建',
-        danger: structure,
+        confirmText: structure ? '备份并重构' : contacts ? '备份并转换' : '确认重建',
+        danger: structure || contacts,
         action: () => void execute(action),
       });
     } catch (e) {

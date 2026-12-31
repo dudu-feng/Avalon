@@ -1,14 +1,11 @@
-// 渠道通讯录命令的接口封装（前端主人管理页用）
+// 按渠道管理通讯录命令的接口封装（桌面管理页用）
 
 import { invoke } from '@tauri-apps/api/core';
-import type { Contact, ContactList, OwnerContact } from '../types/contact';
+import type { ChannelView, Contact, ContactChannel, ContactKind } from '../types/contact';
 
-/** 列出通讯录。query 对 id / name / 画像做模糊匹配 */
-export async function listContacts(query?: string): Promise<ContactList> {
-  return invoke<ContactList>('list_contacts', {
-    query: query?.trim() || null,
-    limit: 500,
-  });
+/** 读取单个渠道的通讯录视图与状态 */
+export async function listContacts(channel: ContactChannel): Promise<ChannelView> {
+  return invoke<ChannelView>('list_contacts', { channel });
 }
 
 /** 显式重读已修复的主文件；失败继续保持待恢复状态 */
@@ -16,33 +13,27 @@ export async function reloadContacts(): Promise<void> {
   return invoke<void>('reload_contacts');
 }
 
-/** 更新显示名或画像。profile 是整体替换 */
+/** 按渠道、类型和原始 ID 局部更新名称或备注（至少提供一个；空备注表示清空） */
 export async function updateContact(
+  channel: ContactChannel,
+  kind: ContactKind,
   id: string,
-  name: string | undefined,
-  profile: string,
+  fields: { name?: string; remark?: string },
 ): Promise<Contact> {
   return invoke<Contact>('update_contact', {
-    id,
-    name: name ?? null,
-    profile,
-  });
-}
-
-/** 手工更正某渠道主人。id 必填，昵称可空；通常由首次私聊自动记录 */
-export async function updateOwner(
-  channel: string,
-  id: string,
-  name: string,
-): Promise<OwnerContact> {
-  return invoke<OwnerContact>('update_owner', {
     channel,
+    kind,
     id,
-    name,
+    name: fields.name ?? null,
+    remark: fields.remark ?? null,
   });
 }
 
-/** 删除通讯录条目（仅前端主人操作） */
-export async function deleteContact(id: string): Promise<void> {
-  return invoke<void>('delete_contact', { id });
+/** 删除单条普通记录；主人与主人私聊请在渠道设置中成对解绑 */
+export async function deleteContact(
+  channel: ContactChannel,
+  kind: ContactKind,
+  id: string,
+): Promise<void> {
+  return invoke<void>('delete_contact', { channel, kind, id });
 }

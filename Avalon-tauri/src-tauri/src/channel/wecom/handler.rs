@@ -8,6 +8,7 @@ use super::{
 use crate::{
     channel::{
         common::slot::MAX_WAITING,
+        contact::{incoming_chat_kind, IncomingContact},
         delivery::{self, Outcome, Target},
     },
     engine::{Engine, ReplyTarget, RunContext, UserInput},
@@ -27,7 +28,7 @@ pub(super) async fn receive(runtime: Arc<Runtime>, engine: Arc<Engine>, message:
         return;
     }
     let binding = msg.text.trim().strip_prefix("/bind ").map(str::trim);
-    if binding.is_some() && runtime.binding().code.is_none() {
+    if binding.is_some() && (msg.route.kind() != "single" || runtime.binding().code.is_none()) {
         return;
     }
     let revoked = if binding.is_none() {
@@ -62,6 +63,17 @@ pub(super) async fn receive(runtime: Arc<Runtime>, engine: Arc<Engine>, message:
     let Some(revoked) = revoked else {
         return;
     };
+    if let Err(e) = runtime.contacts.register_message(IncomingContact {
+        channel: "wecom",
+        bot_id: Some(&runtime.config.bot_id),
+        chat_kind: incoming_chat_kind("wecom", Some(msg.route.kind())),
+        chat_id: Some(msg.route.chat_id()),
+        sender_id: Some(&msg.route.user_id),
+        user_name: None,
+        chat_name: None,
+    }) {
+        log::warn!(target: "wecom", "自动登记通讯录失败: {e:#}");
+    }
     let key = msg.route.key(&runtime.config.bot_id);
     let slot = runtime.slots.slot(&key);
     if slot.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
@@ -269,9 +281,8 @@ fn bind_and_reply(
     code: &str,
 ) -> tokio::task::JoinHandle<()> {
     let text = match runtime.bind(&msg.route.user_id, code) {
-        Ok(true) => "主人绑定成功，可以开始对话了。",
-        Ok(false) => "配对无效或已过期，请在 Avalon 桌面重新生成配对码。",
-        Err(_) => "绑定未保存，请在 Avalon 桌面检查通讯录状态。",
+        Ok(()) => "主人绑定成功，可以开始对话了。",
+        Err(e) => e.channel_reply(),
     };
     let reply = Reply::new(
         client,
@@ -375,7 +386,9 @@ mod tests {
             rand::random::<u128>()
         ));
         let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
-        contacts.bind_wecom_owner("bot", "user").unwrap();
+        contacts
+            .bind_owner("wecom", Some("bot"), "user", "user", None, None)
+            .unwrap();
         let runtime = Runtime::new(
             WecomConfig {
                 enabled: true,
@@ -395,7 +408,7 @@ mod tests {
     fn rebind_same_user(runtime: &Runtime) {
         runtime.unbind().unwrap();
         let code = runtime.pair().unwrap().code.unwrap();
-        assert!(runtime.bind("user", &code).unwrap());
+        assert!(runtime.bind("user", &code).is_ok());
     }
 
     #[tokio::test]
@@ -442,10 +455,10 @@ mod tests {
     fn generic_delete_and_same_user_pairing_revoke_the_previous_ticket() {
         let (runtime, root) = runtime();
         let ticket = runtime.capture_authorization(&"user".into()).unwrap();
-        runtime.contacts.unbind_wecom_owner().unwrap();
+        runtime.contacts.unbind_owner("wecom", Some("bot")).unwrap();
         assert!(runtime.capture_authorization(&"user".into()).is_ok());
         let code = runtime.pair().unwrap().code.unwrap();
-        assert!(runtime.bind("user", &code).unwrap());
+        assert!(runtime.bind("user", &code).is_ok());
         assert!(runtime.check_ticket(&"user".into(), &ticket).is_err());
         let fresh = runtime.capture_authorization(&"user".into()).unwrap();
         assert!(runtime.check_ticket(&"user".into(), &fresh).is_ok());

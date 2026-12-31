@@ -4,7 +4,7 @@
 // 不是设置页里正在编辑的草稿。改完配置必须先保存再调，否则用的还是旧值。
 
 import { invoke } from '@tauri-apps/api/core';
-import type { ChannelStatus, WecomBinding } from '../types/config';
+import type { ChannelBinding, ChannelStatus } from '../types/config';
 
 /** 启动飞书渠道。已在运行则先停后启，改完配置保存后直接调它即可生效 */
 export async function startFeishu(): Promise<void> {
@@ -59,15 +59,17 @@ export async function getWecomStatus(): Promise<ChannelStatus> {
   return invoke<ChannelStatus>('wecom_status');
 }
 
-export async function getWecomBinding(): Promise<WecomBinding> {
-  return invoke<WecomBinding>('wecom_binding');
+/** 统一读取渠道当前主人绑定与配对码状态。 */
+export async function getChannelBinding(channel: string): Promise<ChannelBinding> {
+  return invoke<ChannelBinding>('channel_binding', { channel });
 }
 
-/** 生成五分钟有效的一次性主人配对码。 */
-export async function pairWecom(): Promise<WecomBinding> {
-  return invoke<WecomBinding>('wecom_pair');
+/** 统一生成当前渠道连接实例五分钟有效的一次性配对码。 */
+export async function pairChannel(channel: string): Promise<ChannelBinding> {
+  return invoke<ChannelBinding>('channel_pair', { channel });
 }
 
-export async function unbindWecom(): Promise<void> {
-  return invoke<void>('wecom_unbind');
+/** 统一解绑渠道主人用户与主人私聊（企业微信仅当前机器人范围）。 */
+export async function unbindChannel(channel: string): Promise<void> {
+  return invoke<void>('channel_unbind', { channel });
 }

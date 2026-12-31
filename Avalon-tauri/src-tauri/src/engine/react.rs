@@ -16,19 +16,20 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::channel::contact::ContactStore;
-use crate::session::visible_tool_arguments;
+use crate::channel::contact::{ContactNames, ContactStore};
 use crate::config::{AppConfig, ConfigStore, ToolContextMode};
 use crate::llm::client::FinishReason;
 use crate::llm::{ChatResult, LlmState, StreamEvent, TokenUsage};
 use crate::prompt::PromptAssembler;
 use crate::session::artifact::{build_preview, safe_artifact_id};
 use crate::session::context::{
-    apply_current_user_prefix, build_history_messages, build_history_messages_with_projection,
-    build_indexed_history_messages, estimate_message_tokens, estimate_messages_tokens,
-    estimate_tools_tokens, render_memory_block_with_budget, ContextBudget, MessageTokens,
+    apply_current_user_prefix_with_names, build_history_messages, build_history_messages_named,
+    build_history_messages_with_projection_named, build_indexed_history_messages_named,
+    estimate_message_tokens, estimate_messages_tokens, estimate_tools_tokens,
+    render_memory_block_with_budget, ContextBudget, MessageTokens,
 };
 use crate::session::tool_context::{ToolBatchExecution, ToolContextObserver, Watermarks};
+use crate::session::visible_tool_arguments;
 use crate::session::{
     ArtifactRef, ContextUsage, Message, MessageOrigin, MessageSource, SessionData, SessionStore,
     TrustLevel,
@@ -135,6 +136,7 @@ fn plan_request_context(
     observe: bool,
     projection_available: Option<&crate::session::context::ProjectionCheck<'_>>,
     tool_positions: Option<&mut Vec<Option<usize>>>,
+    names: Option<&ContactNames>,
 ) -> Result<(Vec<Value>, MessageTokens, usize)> {
     let mut messages = request_system_messages(system_prompt, session, budget, context_chunks);
 
@@ -149,11 +151,17 @@ fn plan_request_context(
     }
 
     let history = match (projection_available, tool_positions) {
-        (Some(available), Some(positions)) => {
-            build_indexed_history_messages(session, available, positions, messages.len())
+        (Some(available), Some(positions)) => build_indexed_history_messages_named(
+            session,
+            available,
+            positions,
+            messages.len(),
+            names,
+        ),
+        (Some(available), None) => {
+            build_history_messages_with_projection_named(session, available, names)
         }
-        (Some(available), None) => build_history_messages_with_projection(session, available),
-        (None, _) => build_history_messages(session),
+        (None, _) => build_history_messages_named(session, names),
     };
     let mut base = MessageTokens {
         total: fixed_tokens,
@@ -184,6 +192,7 @@ fn plan_context(
         budget,
         context_chunks,
         false,
+        None,
         None,
         None,
     )
@@ -261,6 +270,8 @@ where
     // 不信任调用方传入的 trust，避免旧 meta 或渠道层误判把非主人当主人。
     run.check_wecom_authorized(config, contacts)?;
     let mut origin = run.resolved_origin(contacts);
+    // 本轮请求使用同一份通讯录名称快照，工具续请求与压缩后重建都复用它。
+    let contact_names = contacts.names();
     if *cancel.borrow() {
         return finish_stopped_input(&input, &origin, vision, session, on_event);
     }
@@ -407,7 +418,13 @@ where
     let now = history::now_str();
     let restriction = non_owner_restriction(&origin, &tools_schema);
     // 当前轮前缀与历史轮共用同一渲染；限制只加在本轮，已生成的历史保持不变。
-    let user_content = apply_current_user_prefix(user_content, &origin, &now, restriction);
+    let user_content = apply_current_user_prefix_with_names(
+        user_content,
+        &origin,
+        &now,
+        restriction,
+        Some(&contact_names),
+    );
 
     if *cancel.borrow() {
         return finish_stopped_input(&input, &origin, vision, session, on_event);
@@ -442,6 +459,7 @@ where
             available
         }),
         auto_projection.then_some(&mut tool_positions),
+        Some(&contact_names),
     )?;
     let mut first_request_anchor =
         Some(anchor_tokens(&session_data, &model_name).saturating_add(user_tokens));
@@ -589,6 +607,7 @@ where
                             },
                         ),
                         auto_projection.then_some(&mut tool_positions),
+                        Some(&contact_names),
                     )
                 });
                 match compacted {
@@ -791,7 +810,10 @@ where
                 persisted.push(partial);
                 session.update_current_with_usage(&persisted[committed..], None)?;
             } else if committed > 0 {
-                session.update_current_with_usage(&[history::failure_marker(&origin, "本轮未完成")], None)?;
+                session.update_current_with_usage(
+                    &[history::failure_marker(&origin, "本轮未完成")],
+                    None,
+                )?;
             }
             on_event(EngineEvent::Error {
                 code: 1,
@@ -1020,7 +1042,11 @@ where
     } else if budget_error.is_none() || persisted.len() > 1 {
         if blocked_tool_round || budget_error.is_some() {
             // 已保存工具轨迹但没有末次模型响应。兼容视图展示错误，磁盘只记轮次终态。
-            let reason = if blocked_tool_round { BLOCKED } else { "本轮上下文超出模型输入预算。" };
+            let reason = if blocked_tool_round {
+                BLOCKED
+            } else {
+                "本轮上下文超出模型输入预算。"
+            };
             persisted.push(history::failure_marker(&origin, reason));
         }
         let pending = &mut persisted[committed..];
@@ -1210,11 +1236,7 @@ pub(super) fn save_stopped_input(
 ///
 /// 桌面端与定时任务固定为 Owner；外部渠道一律按当前通讯录重算，
 /// 不采信调用方写入的 trust，避免旧文件或渠道层误判。
-pub(super) fn resolve_origin(
-    mut origin: MessageOrigin,
-    contacts: &ContactStore,
-) -> MessageOrigin {
-
+pub(super) fn resolve_origin(mut origin: MessageOrigin, contacts: &ContactStore) -> MessageOrigin {
     if matches!(origin.source, MessageSource::Desktop | MessageSource::Task) {
         origin.trust = TrustLevel::Owner;
         return origin;
@@ -1237,16 +1259,29 @@ pub(super) fn resolve_origin(
     origin.sender_id = raw.map(str::to_owned);
     origin.sender_name = None;
     origin.trust = match origin.sender_id.as_deref() {
-        Some(id) if origin.source == MessageSource::Wecom
-            && origin.bot_id.as_deref().is_some_and(|bot| contacts.is_wecom_owner(bot, id))
-            && match origin.chat_type.as_deref() {
-                Some("single") => origin.chat_id.as_deref() == Some(id),
-                Some("group") => origin.chat_id.as_deref().is_some_and(|chat| !chat.trim().is_empty()),
-                _ => false,
-            } => TrustLevel::Owner,
-        Some(id) if origin.source != MessageSource::Wecom && contacts.is_owner(prefix, id) => TrustLevel::Owner,
-        Some(_) if origin.contact_id().is_some_and(|id| contacts.get(&id).is_some()) => TrustLevel::Known,
-        _ => TrustLevel::External,
+        Some(id)
+            if origin.source == MessageSource::Wecom
+                && origin
+                    .bot_id
+                    .as_deref()
+                    .is_some_and(|bot| contacts.is_wecom_owner(bot, id))
+                && match origin.chat_type.as_deref() {
+                    Some("single") => origin.chat_id.as_deref() == Some(id),
+                    Some("group") => origin
+                        .chat_id
+                        .as_deref()
+                        .is_some_and(|chat| !chat.trim().is_empty()),
+                    _ => false,
+                } =>
+        {
+            TrustLevel::Owner
+        }
+        Some(id) if origin.source != MessageSource::Wecom && contacts.is_owner(prefix, id) => {
+            TrustLevel::Owner
+        }
+        // 普通消息会自动登记进通讯录，登记状态不能作为任何额外授权依据。
+        Some(_) => TrustLevel::External,
+        None => TrustLevel::Unknown,
     };
     origin
 }
@@ -1395,7 +1430,7 @@ mod tests {
                 let schema = estimate_tools_tokens(&[json!({"type":"function"})]);
                 let plan = |session: &SessionData| {
                     plan_request_context(
-                        "system", session, &input, schema, budget, 0, observe, None, None,
+                        "system", session, &input, schema, budget, 0, observe, None, None, None,
                     )
                     .unwrap()
                 };
@@ -1680,10 +1715,14 @@ mod tests {
 
     #[test]
     fn wecom_identity_and_tool_permissions_require_current_bot_and_user_binding() {
-        let path = std::env::temp_dir().join(format!("avalon-wecom-identity-{:032x}.json", rand::random::<u128>()));
+        let path = std::env::temp_dir().join(format!(
+            "avalon-wecom-identity-{:032x}.json",
+            rand::random::<u128>()
+        ));
         let contacts = ContactStore::new(path.clone());
         contacts.bind_wecom_owner("bot-a", "user").unwrap();
-        let origin = MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"bot-a",
+        let origin =
+            MessageOrigin::from_value(json!({"source":"wecom","trust":"owner","bot_id":"bot-a",
             "chat_type":"single","chat_id":"user","sender_id":"user"}));
         let resolved = resolve_origin(origin.clone(), &contacts);
         assert_eq!(resolved.trust, TrustLevel::Owner);
@@ -1701,32 +1740,55 @@ mod tests {
         group.trust = TrustLevel::Owner;
         group.chat_id = Some("user".into());
         group.sender_id = Some("member".into());
-        assert_eq!(resolve_origin(group.clone(), &contacts).trust, TrustLevel::External);
+        assert_eq!(
+            resolve_origin(group.clone(), &contacts).trust,
+            TrustLevel::External
+        );
         group.sender_id = Some("user".into());
         group.bot_id = Some("bot-b".into());
         assert_eq!(resolve_origin(group, &contacts).trust, TrustLevel::External);
-        let key = crate::channel::contact::wecom_contact_id("bot-b", "friend").unwrap();
-        contacts.record(&key, "朋友", "").unwrap();
+        contacts
+            .register_message(crate::channel::contact::IncomingContact {
+                channel: "wecom",
+                bot_id: Some("bot-b"),
+                chat_kind: crate::channel::contact::IncomingChatKind::Private,
+                chat_id: Some("friend"),
+                sender_id: Some("friend"),
+                user_name: Some("朋友"),
+                chat_name: None,
+            })
+            .unwrap();
         for (bot, user, trust) in [
             ("bot-b", "user", TrustLevel::External),
             ("bot-a", "friend", TrustLevel::External),
-            ("bot-b", "friend", TrustLevel::Known),
+            ("bot-b", "friend", TrustLevel::External),
         ] {
             let mut other = origin.clone();
             other.bot_id = Some(bot.into());
             other.sender_id = Some(user.into());
             assert_eq!(resolve_origin(other, &contacts).trust, trust);
         }
-        for sender in ["qq:user", "wecom:qq:user", "", " unknown "] {
+        for sender in ["qq:user", "wecom:qq:user"] {
             let mut other = origin.clone();
             other.sender_id = Some(sender.into());
             assert_eq!(resolve_origin(other, &contacts).trust, TrustLevel::External);
         }
+        for sender in ["", " unknown "] {
+            let mut other = origin.clone();
+            other.sender_id = Some(sender.into());
+            assert_eq!(resolve_origin(other, &contacts).trust, TrustLevel::Unknown);
+        }
         let mut missing_bot = origin.clone();
         missing_bot.bot_id = None;
-        assert_eq!(resolve_origin(missing_bot, &contacts).trust, TrustLevel::External);
+        assert_eq!(
+            resolve_origin(missing_bot, &contacts).trust,
+            TrustLevel::External
+        );
         contacts.unbind_wecom_owner().unwrap();
-        assert_eq!(resolve_origin(origin, &contacts).trust, TrustLevel::External);
+        assert_eq!(
+            resolve_origin(origin, &contacts).trust,
+            TrustLevel::External
+        );
         assert!(crate::tool::check_current_owner(&ctx, Some(&contacts)).is_err());
         std::fs::remove_file(path).unwrap();
     }
@@ -1748,13 +1810,31 @@ mod tests {
     }
 
     /// 外部渠道的信任级别必须按通讯录现况重算，来源只留原始平台 ID；
-    /// 没有发言人时按最保守的 External 处理。
+    /// 没有有效发言人时按 Unknown 处理。
     #[test]
     fn resolve_origin_recomputes_channel_trust_from_contacts() {
         let contacts = temp_contacts("channels");
         contacts.record_owner("feishu", "ou_owner", "主人").unwrap();
         contacts
-            .record("feishu:ou_friend", "朋友", "普通朋友")
+            .register_message(crate::channel::contact::IncomingContact {
+                channel: "feishu",
+                bot_id: None,
+                chat_kind: crate::channel::contact::IncomingChatKind::Private,
+                chat_id: Some("oc_friend"),
+                sender_id: Some("ou_friend"),
+                user_name: Some("朋友"),
+                chat_name: None,
+            })
+            .unwrap();
+        contacts
+            .update_contact(
+                "feishu",
+                None,
+                crate::channel::contact::ContactKind::User,
+                "ou_friend",
+                None,
+                Some("普通朋友"),
+            )
             .unwrap();
 
         let owner = MessageOrigin::from_value(json!({
@@ -1776,17 +1856,21 @@ mod tests {
             "sender_id": "ou_friend"
         }));
         let resolved = resolve_origin(friend, &contacts);
-        assert_eq!(resolved.trust, TrustLevel::Known);
+        assert_eq!(resolved.trust, TrustLevel::External);
         assert_eq!(resolved.sender_id.as_deref(), Some("ou_friend"));
 
+        let qq_other = resolve_origin(
+            MessageOrigin::from_value(json!({"source":"qq", "sender_id":"ou_owner"})),
+            &contacts,
+        );
+        assert_eq!(qq_other.trust, TrustLevel::External);
         for invalid in [
-            json!({"source":"qq", "sender_id":"ou_owner"}),
             json!({"source":"feishu", "sender_id":"qq:ou_owner"}),
             json!({"source":"feishu", "sender_id":"feishu:feishu:ou_owner"}),
             json!({"source":"feishu", "sender_id":"ou_owner", "sender":"ou_friend"}),
         ] {
             let resolved = resolve_origin(MessageOrigin::from_value(invalid), &contacts);
-            assert_eq!(resolved.trust, TrustLevel::External);
+            assert_eq!(resolved.trust, TrustLevel::Unknown);
         }
 
         let stranger = MessageOrigin::from_value(json!({
@@ -1801,7 +1885,7 @@ mod tests {
         let no_sender = MessageOrigin::from_value(json!({"source": "qq"}));
         assert_eq!(
             resolve_origin(no_sender, &contacts).trust,
-            TrustLevel::External
+            TrustLevel::Unknown
         );
     }
 }

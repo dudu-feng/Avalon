@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn formats_user_with_sender_and_hides_reasoning() {
         let out = format_message(&user("feishu:ou_1", "你好"), false);
-        assert!(out.contains("feishu:ou_1"));
+        assert!(out.contains("sender_id=ou_1"));
         assert!(out.contains("你好"));
 
         let out = format_message(&assistant("回复"), false);

@@ -11,34 +11,24 @@ mod ws;
 pub(crate) use ws::Rates;
 
 use anyhow::{bail, Result};
-use rand::Rng;
-use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::{
-    channel::{common::lifecycle::ChannelInstance, contact::ContactStore, StatusCell},
+    channel::{
+        common::lifecycle::ChannelInstance,
+        contact::ContactStore,
+        pairing::{ChannelPairing, PairingError},
+        StatusCell,
+    },
     config::WecomConfig,
     engine::Engine,
 };
 
-#[derive(Serialize)]
-pub struct WecomBinding {
-    pub bound: bool,
-    pub owner_id: Option<String>,
-    pub code: Option<String>,
-    pub expires_in: u64,
-}
-
-struct Pairing {
-    code: String,
-    until: Instant,
-    attempts: u8,
-}
+pub use crate::channel::pairing::ChannelBinding as WecomBinding;
 
 /// 读回调、实际发送与引擎排队使用同一路由校验。主人身份单独按联系人绑定复核。
 pub(crate) fn allowed(config: &WecomConfig, kind: &str, chat: &str, user: &str) -> bool {
@@ -65,7 +55,8 @@ pub(crate) struct Runtime {
     pub contacts: Arc<ContactStore>,
     pub online: AtomicBool,
     pub show_thinking: AtomicBool,
-    pairing: Mutex<Option<Pairing>>,
+    pairing: ChannelPairing,
+    owner_seen: Mutex<Option<String>>,
     runs: Mutex<watch::Sender<bool>>,
     pub rates: Arc<ws::Rates>,
     pub tail: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -80,6 +71,7 @@ impl Runtime {
         rates: Arc<ws::Rates>,
     ) -> Arc<Self> {
         let (runs, _) = watch::channel(false);
+        let owner_seen = contacts.wecom_owner_user_id(&config.bot_id);
         Arc::new(Self {
             show_thinking: AtomicBool::new(config.show_thinking),
             config,
@@ -87,7 +79,8 @@ impl Runtime {
             contacts,
             online: AtomicBool::new(false),
             client: Mutex::default(),
-            pairing: Mutex::new(None),
+            pairing: ChannelPairing::new(),
+            owner_seen: Mutex::new(owner_seen),
             runs: Mutex::new(runs),
             rates,
             slots: Default::default(),
@@ -95,38 +88,26 @@ impl Runtime {
         })
     }
     pub fn binding(&self) -> WecomBinding {
-        let owner = self
-            .contacts
-            .owner("wecom")
-            .filter(|o| o.bot_id.as_deref() == Some(self.config.bot_id.as_str()));
-        let mut slot = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|p| p.until <= Instant::now()) || !self.instance.is_current() {
-            *slot = None;
+        if !self.instance.is_current() {
+            self.pairing.reset();
         }
-        WecomBinding {
-            bound: owner.is_some(),
-            owner_id: owner.map(|o| o.id),
-            code: slot.as_ref().map(|p| p.code.clone()),
-            expires_in: slot
-                .as_ref()
-                .map(|p| p.until.saturating_duration_since(Instant::now()).as_secs())
-                .unwrap_or(0),
-        }
+        let owner_id = self.contacts.wecom_owner_user_id(&self.config.bot_id);
+        let bound = owner_id.is_some();
+        self.pairing.view(bound, owner_id)
     }
     pub fn pair(&self) -> Result<WecomBinding> {
         self.instance.ensure_current()?;
         if !self.online.load(Ordering::Acquire) {
             bail!("请先连接企业微信机器人");
         }
-        if self.binding().bound {
+        if self
+            .contacts
+            .wecom_owner_user_id(&self.config.bot_id)
+            .is_some()
+        {
             bail!("请先解除当前主人绑定");
         }
-        *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pairing {
-            code: format!("{:08}", rand::rng().random_range(0..100_000_000u32)),
-            until: Instant::now() + Duration::from_secs(300),
-            attempts: 0,
-        });
-        Ok(self.binding())
+        Ok(self.pairing.issue())
     }
     pub fn cancel_runs(&self) {
         {
@@ -134,51 +115,36 @@ impl Runtime {
             runs.send_replace(true);
             *runs = watch::channel(false).0;
         }
-        // bind 持有 pairing 后取得 runs；清理配对前必须先释放 runs。
-        *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.pairing.reset();
     }
     pub fn unbind(&self) -> Result<()> {
-        // 与 bind 保持 pairing -> runs 的锁顺序，同时作废未使用的配对码。
-        let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
-        let result = {
-            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-            runs.send_replace(true);
-            let result = self.contacts.unbind_wecom_owner();
-            *runs = watch::channel(false).0;
-            result
-        };
-        *pairing = None;
-        result?;
-        Ok(())
-    }
-    pub fn update_owner(
-        &self,
-        user: &str,
-        name: &str,
-    ) -> Result<crate::channel::contact::OwnerContact> {
-        let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        // 先与绑定串行（bind 持配对锁后再取 runs），再撤销旧票据并删除主人记录。
+        self.pairing.reset();
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = self.contacts.owner("wecom");
-        let owner = self
+        runs.send_replace(true);
+        let result = self
             .contacts
-            .update_wecom_owner(&self.config.bot_id, user, name)?;
-        if previous.as_ref().is_none_or(|old| old.id != owner.id) {
-            runs.send_replace(true);
-            *runs = watch::channel(false).0;
-            *pairing = None;
-        }
-        Ok(owner)
+            .unbind_owner("wecom", Some(&self.config.bot_id));
+        *self.owner_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *runs = watch::channel(false).0;
+        result
     }
     pub(super) fn reload_contacts(&self) -> Result<()> {
-        let mut pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        let owner_id = || self.contacts.owner("wecom").map(|o| (o.bot_id, o.id));
-        let before = owner_id();
+        let before = self
+            .owner_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let result = self.contacts.reload();
-        if result.is_err() || before != owner_id() {
-            runs.send_replace(true);
-            *runs = watch::channel(false).0;
-            *pairing = None;
+        let after = self.contacts.wecom_owner_user_id(&self.config.bot_id);
+        *self.owner_seen.lock().unwrap_or_else(|e| e.into_inner()) = after.clone();
+        if result.is_err() || before != after {
+            {
+                let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+                runs.send_replace(true);
+                *runs = watch::channel(false).0;
+            }
+            self.pairing.reset();
         }
         result
     }
@@ -215,31 +181,21 @@ impl Runtime {
         }
         Ok(())
     }
-    fn bind(&self, user: &str, code: &str) -> Result<bool> {
-        self.instance.ensure_current()?;
-        let mut slot = self.pairing.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pair) = slot.as_mut() else {
-            return Ok(false);
-        };
-        if pair.until <= Instant::now() || pair.attempts >= 5 {
-            *slot = None;
-            return Ok(false);
-        }
-        pair.attempts += 1;
-        if pair.code != code {
-            if pair.attempts >= 5 {
-                *slot = None;
-            }
-            return Ok(false);
-        }
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        self.instance.ensure_current()?;
-        self.contacts.bind_wecom_owner(&self.config.bot_id, user)?;
-        // 通用通讯录删除后重新绑定同一用户，也不能复用删除前的票据。
-        runs.send_replace(true);
-        *runs = watch::channel(false).0;
-        *slot = None;
-        Ok(true)
+    fn bind(&self, user: &str, code: &str) -> Result<(), PairingError> {
+        self.instance
+            .ensure_current()
+            .map_err(|_| PairingError::Inactive)?;
+        self.pairing.bind(code, || {
+            self.instance.ensure_current()?;
+            self.contacts
+                .bind_owner("wecom", Some(&self.config.bot_id), user, user, None, None)?;
+            *self.owner_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(user.to_string());
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            // 通用通讯录删除后重新绑定同一用户，也不能复用删除前的票据。
+            runs.send_replace(true);
+            *runs = watch::channel(false).0;
+            Ok(())
+        })
     }
 }
 
@@ -253,6 +209,24 @@ pub(crate) async fn run(runtime: Arc<Runtime>, engine: Arc<Engine>, status: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::contact::ContactKind;
+    fn repair_runtime(contacts: &Arc<ContactStore>, bot: &str) -> Arc<Runtime> {
+        let runtime = Runtime::new(
+            WecomConfig {
+                enabled: true,
+                bot_id: bot.into(),
+                secret: "test".into(),
+                show_thinking: false,
+                ..Default::default()
+            },
+            ChannelInstance::new(),
+            contacts.clone(),
+            Arc::new(ws::Rates::default()),
+        );
+        runtime.online.store(true, Ordering::Release);
+        runtime
+    }
+
     #[test]
     fn routes_follow_connection_and_owner_changes_still_revoke_tickets() {
         let root =
@@ -265,7 +239,9 @@ mod tests {
             secret: "fixture".into(),
             ..Default::default()
         };
-        contacts.bind_wecom_owner("bot", "owner").unwrap();
+        contacts
+            .bind_owner("wecom", Some("bot"), "owner", "owner", None, None)
+            .unwrap();
         assert!(allowed(&cfg, "single", "owner", "owner"));
         assert!(allowed(&cfg, "single", "member", "member"));
         assert!(allowed(&cfg, "group", "room", "owner"));
@@ -287,11 +263,23 @@ mod tests {
         let ticket = runtime.capture_authorization(&route).unwrap();
         let member_ticket = runtime.capture_authorization(&member).unwrap();
         let edited = ContactStore::new(path);
-        edited.update_wecom_owner("bot", "owner", "更名").unwrap();
+        edited
+            .update_contact(
+                "wecom",
+                Some("bot"),
+                ContactKind::User,
+                "owner",
+                Some("更名"),
+                None,
+            )
+            .unwrap();
         runtime.reload_contacts().unwrap();
         runtime.check_ticket(&route, &ticket).unwrap();
         runtime.check_ticket(&member, &member_ticket).unwrap();
-        edited.update_wecom_owner("bot", "new", "新主人").unwrap();
+        edited.unbind_owner("wecom", Some("bot")).unwrap();
+        edited
+            .bind_owner("wecom", Some("bot"), "new", "new", Some("新主人"), None)
+            .unwrap();
         runtime.reload_contacts().unwrap();
         assert!(runtime.check_ticket(&route, &ticket).is_err());
         assert!(runtime.check_ticket(&member, &member_ticket).is_err());
@@ -308,36 +296,34 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("avalon-wecom-edit-{:x}", rand::random::<u128>()));
         let contacts = Arc::new(ContactStore::new(root.join("contacts.json")));
-        contacts.bind_wecom_owner("bot", "old").unwrap();
-        let runtime = Runtime::new(
-            WecomConfig {
-                enabled: true,
-                bot_id: "bot".into(),
-                secret: "synthetic".into(),
-                show_thinking: false,
-                ..Default::default()
-            },
-            ChannelInstance::new(),
-            contacts,
-            Arc::new(ws::Rates::default()),
-        );
-        let old_ticket = runtime.capture_authorization(&"old".into()).unwrap();
-        let renamed = runtime.update_owner("old", "主人昵称").unwrap();
-        assert_eq!(renamed.name, "主人昵称");
-        assert!(!*old_ticket.borrow());
-        assert!(runtime.update_owner("invalid user", "昵称").is_err());
-        assert!(!*old_ticket.borrow());
-        runtime.update_owner("qq:new:opaque", "新主人").unwrap();
-        assert!(*old_ticket.borrow());
-        assert!(runtime.check_ticket(&"old".into(), &old_ticket).is_err());
-        let new_ticket = runtime
-            .capture_authorization(&"qq:new:opaque".into())
+        contacts
+            .bind_owner("wecom", Some("bot"), "old", "old", None, None)
             .unwrap();
-        runtime.update_owner("old", "主人昵称").unwrap();
-        assert!(*new_ticket.borrow());
-        assert!(*old_ticket.borrow());
-        let fresh_old = runtime.capture_authorization(&"old".into()).unwrap();
-        assert!(!*fresh_old.borrow());
+        let runtime = repair_runtime(&contacts, "bot");
+        let old_ticket = runtime.capture_authorization(&"old".into()).unwrap();
+        // 改名不撤销主人授权票据
+        contacts
+            .update_contact(
+                "wecom",
+                Some("bot"),
+                ContactKind::User,
+                "old",
+                Some("主人昵称"),
+                None,
+            )
+            .unwrap();
+        runtime.reload_contacts().unwrap();
+        assert!(!*old_ticket.borrow());
+        assert!(runtime.check_ticket(&"old".into(), &old_ticket).is_ok());
+        // 更换绑定撤销旧票据
+        contacts.unbind_owner("wecom", Some("bot")).unwrap();
+        contacts
+            .bind_owner("wecom", Some("bot"), "new", "new", Some("新主人"), None)
+            .unwrap();
+        runtime.reload_contacts().unwrap();
+        assert!(runtime.check_ticket(&"old".into(), &old_ticket).is_err());
+        let new_ticket = runtime.capture_authorization(&"new".into()).unwrap();
+        assert!(runtime.check_ticket(&"new".into(), &new_ticket).is_ok());
         runtime.show_thinking.store(true, Ordering::Release);
         assert!(runtime.show_thinking.load(Ordering::Acquire));
         assert!(runtime.instance.is_current());
@@ -364,12 +350,16 @@ mod tests {
         assert!(r.pair().is_err());
         r.online.store(true, Ordering::Release);
         let code = r.pair().unwrap().code.unwrap();
-        assert!(!r.bind("u", "wrong").unwrap());
-        assert!(r.bind("u", &code).unwrap());
-        assert!(!r.bind("v", &code).unwrap());
+        assert_eq!(r.bind("u", "wrong"), Err(PairingError::Invalid));
+        assert!(r.bind("u", &code).is_ok());
+        assert_eq!(r.bind("v", &code), Err(PairingError::Inactive));
         assert!(r.authorize(&"u".into()).is_ok());
         assert!(r.authorize(&"v".into()).is_ok());
         assert!(r.pair().is_err());
+        // 绑定后主人私聊与主人用户都建立，ID 均为平台原始 ID
+        let (owner_user, owner_private) = r.contacts.owner_contacts("wecom", Some("bot"));
+        assert_eq!(owner_user.unwrap().id, "u");
+        assert_eq!(owner_private.unwrap().id, "u");
         let mut cancel = r.capture_authorization(&"u".into()).unwrap();
         let mut other = r.capture_authorization(&"v".into()).unwrap();
         r.unbind().unwrap();
@@ -377,14 +367,15 @@ mod tests {
         assert!(*other.borrow_and_update());
         assert!(r.check_ticket(&"u".into(), &cancel).is_err());
         assert!(r.authorize(&"u".into()).is_ok());
+        assert!(r.contacts.owner_contacts("wecom", Some("bot")).0.is_none());
         let next_code = r.pair().unwrap().code.unwrap();
         for _ in 0..5 {
-            assert!(!r.bind("u", "bad").unwrap());
+            assert_eq!(r.bind("u", "bad"), Err(PairingError::Invalid));
         }
         assert!(r.binding().code.is_none());
-        assert!(!r.bind("u", &next_code).unwrap());
+        assert_eq!(r.bind("u", &next_code), Err(PairingError::Inactive));
         r.pair().unwrap();
-        r.pairing.lock().unwrap().as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
+        r.instance.cancel();
         assert!(r.binding().code.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
