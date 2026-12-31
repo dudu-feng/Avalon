@@ -690,18 +690,35 @@ impl SuperChunk {
         anyhow::ensure!(self.schema_version <= 3, "未知阶段版本");
         self.validate_sources()?;
         validate_local_ids(&self.source_message_ids)?;
-        let overview = self.overview_with_title();
+        let mut overview = self.overview_with_title();
         anyhow::ensure!(!overview.is_empty(), "阶段缺少概述");
         anyhow::ensure!(
             self.threads.iter().all(|t| !t.topic.trim().is_empty() && !t.state.trim().is_empty()),
             "阶段线索缺少主题或状态"
         );
-        for word in nonblank(&self.keywords) {
+        // 旧阶段可能只在关键词中保留专名。按首次出现顺序保留，避免把关联词写成事实。
+        let mut seen = std::collections::HashSet::new();
+        let mut related = Vec::new();
+        for word in nonblank(&self.keywords)
+            .map(str::trim)
+            .filter(|w| seen.insert(*w))
+        {
             // v2 可能把旧标题或概述裁成 20 字加省略号，作为兜底关键词。
-            let covered = overview.iter().chain(&self.durable_facts)
+            let covered = std::iter::once(&self.title)
+                .chain(overview.first())
+                .chain(&self.overview)
+                .chain(&self.durable_facts)
                 .any(|s| s.contains(word) || clip_chars(s.trim(), 20) == word)
-                || self.threads.iter().any(|t| t.topic.contains(word) || t.state.contains(word));
-            anyhow::ensure!(covered, "阶段关键词含正文外的独有信息，无法无损移除");
+                || self
+                    .threads
+                    .iter()
+                    .any(|t| t.topic.contains(word) || t.state.contains(word));
+            if !covered {
+                related.push(word);
+            }
+        }
+        if !related.is_empty() {
+            overview.push(format!("相关词：{}", related.join("、")));
         }
         let mut value = serde_json::json!({
             "schema_version": 3, "chunk": self.chunk, "merged_from_chunks": self.merged_from_chunks,
@@ -1012,7 +1029,7 @@ mod v3_chunk_tests {
     }
 
     #[test]
-    fn stage_projection_absorbs_title_but_refuses_unrecoverable_metadata() {
+    fn stage_projection_preserves_unique_keywords_and_checks_sources() {
         let mut stage: SuperChunk = serde_json::from_value(json!({
             "schema_version":2, "chunk":"merged_1_2", "merged_from_chunks":["1","2"],
             "title":"项目甲", "overview":["实现验证"], "keywords":["项目甲"],
@@ -1025,9 +1042,34 @@ mod v3_chunk_tests {
         }));
         let loaded: SuperChunk = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(loaded.to_v3_value().unwrap(), value);
-        stage.keywords.push("正文没有的专名".into());
-        assert!(stage.to_v3_value().is_err());
-        stage.keywords.clear();
+        let long = "旧阶段专名".repeat(30);
+        stage.overview = vec!["概述".repeat(20)];
+        stage.durable_facts.push("保留事实".into());
+        stage.threads.push(MemoryThread {
+            topic: "线索".into(),
+            state: "待办".into(),
+        });
+        stage.keywords.extend([
+            clip_chars(&stage.overview[0], 20),
+            "事实".into(),
+            "线索".into(),
+            "待办".into(),
+            " 专名 ".into(),
+            long.clone(),
+            "专名".into(),
+            " ".into(),
+        ]);
+        let value = stage.to_v3_value().unwrap();
+        assert_eq!(
+            value["overview"],
+            json!([
+                format!("项目甲：{}", stage.overview[0]),
+                format!("相关词：专名、{long}")
+            ])
+        );
+        assert!(value.get("keywords").is_none());
+        let loaded: SuperChunk = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(loaded.to_v3_value().unwrap(), value);
         for refs in [vec![], vec!["1"], vec!["2", "1"], vec!["1", "1"], vec!["1", "3"]] {
             stage.merged_from_chunks = refs.into_iter().map(str::to_string).collect();
             assert!(stage.to_v3_value().is_err());

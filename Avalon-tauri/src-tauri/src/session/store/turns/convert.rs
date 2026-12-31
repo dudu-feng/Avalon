@@ -161,8 +161,9 @@ fn pack_one(batch: &[Message], historical_id: Option<String>) -> Result<Turn> {
         bail!("缺少可验证的用户输入来源")
     };
     let channel = user.source.channel_prefix().is_some();
+    let unverified = user.source == MessageSource::Desktop && user.trust == TrustLevel::Unknown;
     ensure!(
-        channel || user.trust == TrustLevel::Owner,
+        channel || unverified || user.trust == TrustLevel::Owner,
         "不能将未知来源转换为主人"
     );
     let legacy = historical_id.is_some();
@@ -184,6 +185,7 @@ fn pack_one(batch: &[Message], historical_id: Option<String>) -> Result<Turn> {
     let mut turn = Turn {
         turn_id: existing.or(historical_id).context("缺少轮次 ID")?,
         source: user.source,
+        unverified,
         bot_id: user.bot_id.clone(),
         model: None,
         status: None,
@@ -210,18 +212,26 @@ fn pack_one(batch: &[Message], historical_id: Option<String>) -> Result<Turn> {
             Message::Tool { origin, .. } | Message::Assistant { origin, .. } => origin.as_ref(),
         };
         if let Some(o) = saved {
-            ensure!(
-                o.source == user.source
-                    && o.bot_id == user.bot_id
-                    && owner(o) == owner(user)
-                    && o.chat_id == user.chat_id
-                    && o.chat_type == user.chat_type
-                    && sender(o)? == turn.sender_id
-                    && o.task_id == user.task_id
-                    && (!channel || o.message_id.is_none() || o.message_id == user.message_id)
-                    && o.run_id.as_ref().is_none_or(|id| id == &turn.turn_id),
-                "轮内来源或运行标识不一致"
-            );
+            // 仅报告冲突字段和轮内位置，避免把身份、运行 ID 或消息正文写入错误。
+            for (field, matches) in [
+                ("source", o.source == user.source),
+                ("bot_id", o.bot_id == user.bot_id),
+                ("trust", owner(o) == owner(user)),
+                ("chat_id", o.chat_id == user.chat_id),
+                ("chat_type", o.chat_type == user.chat_type),
+                ("sender_id", sender(o)? == turn.sender_id),
+                ("task_id", o.task_id == user.task_id),
+                (
+                    "message_id",
+                    !channel || o.message_id.is_none() || o.message_id == user.message_id,
+                ),
+                (
+                    "run_id",
+                    o.run_id.as_ref().is_none_or(|id| id == &turn.turn_id),
+                ),
+            ] {
+                ensure!(matches, "轮内第 {} 条消息的 {field} 不一致", i + 1);
+            }
             if let Some(status) = o.extra.get("run_status") {
                 ensure!(i + 1 == batch.len(), "轮次终态之后仍有消息");
                 turn.status = Some(serde_json::from_value(status.clone())?);
@@ -361,7 +371,54 @@ pub(super) fn pack(messages: &[Message], history: Option<&str>) -> Result<Vec<Tu
     Ok(turns)
 }
 
-pub(super) fn upgrade_messages(value: &Value, location: &str) -> Result<Value> {
+// 旧版读写可能给附件输入补上 desktop/owner，但同轮工具仍无来源。
+// 只要用户或工具缺乏来源证据，就不能把整轮按主人存档。
+fn upgrade_history(mut value: Value, id: &str, part: &str) -> Result<Value> {
+    if id.strip_prefix("app_").is_some_and(|ts| {
+        ts.len() == 19 && chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d-%H_%M_%S").is_ok()
+    }) {
+        let records = value.as_array_mut().context("旧消息不是数组")?;
+        for group in records.chunk_by_mut(|_, next| next["role"] != "user") {
+            let mut inferred = false;
+            for m in group.iter_mut() {
+                let key = match m["role"].as_str() {
+                    Some("user") if m["meta"].is_null() || attachments_only(&m["meta"]) => "meta",
+                    Some("tool") if m["origin"].is_null() => "origin",
+                    _ => continue,
+                };
+                inferred = true;
+                m[key]["source"] = json!("desktop");
+                m[key]["trust"] = json!("unknown");
+            }
+            if inferred {
+                for m in group {
+                    let key = if m["role"] == "user" {
+                        "meta"
+                    } else {
+                        "origin"
+                    };
+                    let Some(o) = m.get_mut(key).filter(|o| o.is_object()) else {
+                        continue;
+                    };
+                    // 不覆盖非法字段或其他来源，后续仍须核对每条消息的身份、运行标识和工具配对。
+                    if matches!(o["source"].as_str(), Some("desktop" | "app"))
+                        && (o.get("trust").is_none() || o["trust"] == "owner")
+                    {
+                        o["trust"] = json!("unknown");
+                    }
+                }
+            }
+        }
+    }
+    upgrade_messages(value, &format!("{id}_{part}"))
+}
+
+fn attachments_only(meta: &Value) -> bool {
+    meta.as_object()
+        .is_some_and(|obj| obj.len() == 1 && meta["attachments"].is_array())
+}
+
+pub(super) fn upgrade_messages(value: Value, location: &str) -> Result<Value> {
     let records = value.as_array().context("旧消息不是数组")?;
     for m in records {
         let key = match m["role"].as_str() {
@@ -401,7 +458,7 @@ pub(super) fn upgrade_messages(value: &Value, location: &str) -> Result<Value> {
             ensure!(m["role"] == "assistant", "旧输入或工具结果缺少来源");
         }
     }
-    let messages: Vec<Message> = serde_json::from_value(value.clone())?;
+    let messages: Vec<Message> = serde_json::from_value(value)?;
     Ok(serde_json::to_value(pack(&messages, Some(location))?)?)
 }
 
@@ -444,7 +501,7 @@ pub(in crate::session::store) fn upgrade_raw(
         expand(serde_json::from_value(messages.clone())?)?;
         return Ok(messages.clone());
     }
-    upgrade_messages(messages, &format!("{id}_{chunk}"))
+    upgrade_history(messages.clone(), id, &chunk.to_string())
 }
 
 pub(in crate::session::store) fn upgrade_session(value: &Value) -> Result<Value> {
@@ -452,10 +509,7 @@ pub(in crate::session::store) fn upgrade_session(value: &Value) -> Result<Value>
     let mut out = value.clone();
     let obj = out.as_object_mut().context("会话不是对象")?;
     if let Some(messages) = obj.remove("messages") {
-        obj.insert(
-            "turns".into(),
-            upgrade_messages(&messages, &format!("{}_tail", data.id))?,
-        );
+        obj.insert("turns".into(), upgrade_history(messages, &data.id, "tail")?);
     }
     for c in value["compressed"].as_array().into_iter().flatten() {
         check_chunk_fields(c)?;
@@ -506,12 +560,23 @@ pub(in crate::session::store) fn upgrade_session(value: &Value) -> Result<Value>
     let chunks = data
         .compressed
         .iter()
-        .map(CompressedChunk::to_v3_value)
+        .enumerate()
+        .map(|(i, chunk)| {
+            chunk
+                .to_v3_value()
+                .with_context(|| format!("第 {} 个内嵌普通块", i + 1))
+        })
         .collect::<Result<Vec<_>>>()?;
     obj.insert("compressed".into(), Value::Array(chunks));
     obj.insert(
         "super_compressed".into(),
-        serde_json::to_value(stage.as_ref().map(SuperChunk::to_v3_value).transpose()?)?,
+        serde_json::to_value(
+            stage
+                .as_ref()
+                .map(SuperChunk::to_v3_value)
+                .transpose()
+                .context("阶段摘要")?,
+        )?,
     );
     obj.entry("compress_round")
         .or_insert(json!(data.compress_round));

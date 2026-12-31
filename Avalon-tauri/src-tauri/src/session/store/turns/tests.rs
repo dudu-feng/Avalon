@@ -118,6 +118,72 @@ fn strict_turn_validation_and_migration() {
 }
 
 #[test]
+fn old_app_inference_stays_within_the_unverified_turn() {
+    let id = "app_2026-09-06-10_15_00";
+    let mut old = json!([
+        {"role":"user","time":"t","content":"附件","meta":{"attachments":[{"path":"image/a.png","observation":"示例"}]}},
+        {"role":"assistant","time":"t","content":"","model":"m","tool_calls":[
+            {"id":"a","name":"read_file","arguments":{"path":"a"}},
+            {"id":"b","name":"read_file","arguments":{"path":"b"}}]},
+        {"role":"tool","time":"t","content":"失败","tool_call_id":"b","name":"read_file","success":false,"origin":null},
+        {"role":"tool","time":"t","content":"完成","tool_call_id":"a","name":"read_file","success":true,"arguments":{"path":"a"}},
+        {"role":"user","time":"t","content":"旧输入","meta":null},
+        {"role":"user","time":"t","content":"新输入","meta":{"source":"desktop","trust":"owner","run_id":"new"}}
+    ]);
+    let turns = upgrade_raw(&old, id, 1).unwrap();
+    assert_eq!(turns[0]["messages"][0], old[0]);
+    assert_eq!(turns[0]["model"], "m");
+    assert_eq!(turns[0]["unverified"], true);
+    assert_eq!(turns[1]["unverified"], true);
+    assert!(turns[2].get("unverified").is_none());
+    let data = decode_session(fixture(turns.clone())).unwrap();
+    assert!(
+        matches!(&data.messages[2], Message::Tool {success:false, arguments, origin:Some(o), ..}
+        if arguments == &json!({"path":"b"}) && o.trust == TrustLevel::Unknown)
+    );
+    assert!(
+        matches!(&data.messages[5], Message::User {meta:Some(o), ..} if o.trust == TrustLevel::Owner)
+    );
+    assert_eq!(encode_session(&data).unwrap()["turns"], turns);
+    for other in ["app_1", "app_2026-13-06-10_15_00", "qq_2026-09-06-10_15_00"] {
+        assert!(upgrade_raw(&old, other, 1).is_err());
+    }
+    assert!(upgrade_raw(&json!([old[0], old[1], old[2]]), id, 1).is_err());
+    let mut invalid = turns;
+    invalid[0]["source"] = json!("task");
+    assert!(upgrade_raw(&invalid, id, 1).is_err());
+    old[3]["arguments"] = json!({"path":"other"});
+    assert!(upgrade_raw(&old, id, 1).is_err());
+    old[3]["arguments"] = json!({"path":"a"});
+    old[3]["origin"] = json!({"source":"desktop","trust":"owner","run_id":"recorded"});
+    let mixed = upgrade_raw(&old, id, 1).unwrap();
+    assert_eq!(mixed[0]["unverified"], true);
+    assert_eq!(mixed[0]["turn_id"], "recorded");
+    assert!(mixed[2].get("unverified").is_none());
+    old[1]["origin"] = json!({"source":"desktop","trust":"owner","run_id":"different"});
+    let error = format!("{:#}", upgrade_raw(&old, id, 1).unwrap_err());
+    assert!(
+        error.contains("run_id") && !error.contains("recorded") && !error.contains("different")
+    );
+    old[1]["origin"] = Value::Null;
+    old[3]["origin"] = Value::Null;
+    old[0]["meta"] = json!({"source":"desktop","trust":"owner"});
+    assert_eq!(upgrade_raw(&old, id, 1).unwrap()[0]["unverified"], true);
+    for meta in [
+        json!({"source":"invalid"}),
+        json!({"attachments":[],"chat_id":"foreign"}),
+        json!({"source":"task","task_id":"job"}),
+        json!({"source":"qq","sender_id":"qq:u"}),
+        json!({"source":"desktop","trust":"invalid"}),
+        json!({"source":"desktop","trust":"external"}),
+        json!({"attachments":[{"path":"../x"}]}),
+    ] {
+        old[0]["meta"] = meta;
+        assert!(upgrade_raw(&old, id, 1).is_err());
+    }
+}
+
+#[test]
 fn tool_pairing_usage_and_reasoning_survive_without_replay() {
     let turn = json!({"turn_id":"turn","source":"desktop","status":"completed","model":"m","messages":[
         user(),
@@ -177,10 +243,14 @@ fn stage_upgrade_keeps_unabridged_evidence() {
     let long = "长".repeat(1500) + "末尾";
     old["compress_round"] = json!(2);
     old["super_compressed"] = json!({"chunk":"merged_1_2", "merged_from_chunks":["1","2"],
-        "summary":[long],"tool_outcomes":["工具结果"],"open_tasks":["继续核对"],"decisions":["保留记录"]});
+        "summary":[long],"tool_outcomes":["工具结果"],"open_tasks":["继续核对"],"decisions":["保留记录"],
+        "keywords":["末尾","继续核对","保留记录","独有旧词"]});
     let upgraded = upgrade_session(&old).unwrap();
     let stage = &upgraded["super_compressed"];
-    assert_eq!(stage["overview"], json!([long, "工具结果"]));
+    assert_eq!(
+        stage["overview"],
+        json!([long, "工具结果", "相关词：独有旧词"])
+    );
     assert_eq!(stage["threads"][0]["topic"], "继续核对");
     assert_eq!(stage["durable_facts"], json!(["已决定：保留记录"]));
     assert_eq!(upgrade_session(&upgraded).unwrap(), upgraded);

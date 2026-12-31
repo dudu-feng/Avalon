@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::{turns, FileSessionStore};
 use crate::maintenance::backup::ensure_safe_path;
+use crate::session::compress::{message_time_range, parse_time_range};
 use crate::session::{CompressedChunk, SessionStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,7 @@ struct MemoryFile {
 #[derive(Default)]
 struct RawEvidence {
     messages: HashMap<usize, usize>,
+    dates: HashMap<usize, String>,
     turns: HashMap<String, usize>,
 }
 
@@ -70,7 +72,8 @@ impl RawEvidence {
         let turns = value.as_array().context("原始块不是轮次数组")?;
         // 用正式回读结果计数：停止/失败的空终态在轮次内只存状态，展开后仍占一条消息。
         let raw: super::RawChunkContent = serde_json::from_value(value.clone())?;
-        let count = raw.into_messages().len();
+        let messages = raw.into_messages();
+        let count = messages.len();
         ensure!(count > 0, "原始块为空");
         for turn in turns {
             let id = turn["turn_id"].as_str().context("原始块缺少轮次标识")?;
@@ -78,6 +81,9 @@ impl RawEvidence {
                 self.turns.insert(id.into(), n).is_none(),
                 "重复轮次标识 {id}"
             );
+        }
+        if let Some(range) = message_time_range(&messages) {
+            self.dates.insert(n, range);
         }
         self.messages.insert(n, count);
         Ok(())
@@ -88,7 +94,7 @@ impl RawEvidence {
         let count = self
             .messages
             .get(&n)
-            .with_context(|| format!("普通块 {n} 缺少已提交原文"))?;
+            .with_context(|| format!("普通块 {n} 无法核对来源，请检查 raw/{n}.json 的预检结果"))?;
         for range in &chunk.source_message_ids {
             ensure!(
                 *range == format!("#1..#{count}"),
@@ -456,6 +462,51 @@ impl FileSessionStore {
         Ok(())
     }
 
+    // 旧版可能把模型返回的自由文本当作日期。只修复旧格式的无效值，
+    // 缺失的日期不补造，合并范围必须覆盖每个来源块。
+    fn repair_legacy_range(
+        &self,
+        id: &str,
+        chunk: &mut Value,
+        stage: bool,
+        evidence: Option<&RawEvidence>,
+    ) -> Result<()> {
+        if chunk["schema_version"].as_u64().unwrap_or_default() >= 3
+            || !chunk["time_range"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && parse_time_range(s).is_none())
+        {
+            return Ok(());
+        }
+        // 完整的编号、前缀连续性和已提交边界仍由块转换与跨文件校验核实。
+        let range = if stage {
+            let refs = chunk["merged_from_chunks"]
+                .as_array()
+                .context("阶段缺少来源")?;
+            1..=refs.len()
+        } else {
+            let n = match &chunk["chunk"] {
+                Value::String(s) => s.parse::<usize>()?,
+                Value::Number(n) => usize::try_from(n.as_u64().context("普通块编号无效")?)?,
+                _ => anyhow::bail!("普通块编号无效"),
+            };
+            n..=n
+        };
+        let mut dates = Vec::new();
+        for n in range {
+            // 预检复用已核验原文。正式写入时，前序原文已转换并复核。
+            let date = match evidence {
+                Some(raw) => raw.dates.get(&n).cloned(),
+                None => message_time_range(&self.read_raw_chunk(id, n as u64)?),
+            };
+            dates.push(date);
+        }
+        chunk["time_range"] = serde_json::json!(super::compress_ops::combine_time_ranges(
+            dates.iter().map(Option::as_deref)
+        ));
+        Ok(())
+    }
+
     fn prepare_memory_file(
         &self,
         file: &MemoryFile,
@@ -486,7 +537,9 @@ impl FileSessionStore {
             }
             FileKind::Chunk(n) => {
                 turns::check_chunk_fields(&original)?;
-                let chunk: CompressedChunk = serde_json::from_value(original.clone())?;
+                let mut source = original.clone();
+                self.repair_legacy_range(&file.id, &mut source, false, evidence.as_deref())?;
+                let chunk: CompressedChunk = serde_json::from_value(source)?;
                 ensure!(chunk.chunk == n.to_string(), "普通块文件名与内部块号不符");
                 if let Some(evidence) = evidence {
                     evidence.check_chunk(&chunk)?;
@@ -502,6 +555,14 @@ impl FileSessionStore {
                 }
                 if file.kind == FileKind::Legacy {
                     source["status"] = serde_json::json!(crate::session::SessionStatus::Archived);
+                }
+                if let Some(chunks) = source.get_mut("compressed").and_then(Value::as_array_mut) {
+                    for chunk in chunks {
+                        self.repair_legacy_range(&file.id, chunk, false, evidence.as_deref())?;
+                    }
+                }
+                if let Some(stage) = source.get_mut("super_compressed") {
+                    self.repair_legacy_range(&file.id, stage, true, evidence.as_deref())?;
                 }
                 let next = turns::upgrade_session(&source)?;
                 if let Some(evidence) = evidence {
@@ -768,6 +829,234 @@ mod tests {
         let loaded = f.store.read_current().unwrap();
         f.store.write_current(&loaded).unwrap();
         assert_eq!(read(&main)["compressed"][0]["keywords"], keywords);
+    }
+
+    #[test]
+    fn old_desktop_raw_and_stage_keywords_migrate_together_without_granting_recall() {
+        use crate::session::{MessageOrigin, RecallAccess, RecallTarget, SessionStore, TrustLevel};
+        let f = Fixture::new();
+        let id = "app_2026-09-06-10_15_00";
+        let dir = f.store.history_dir().join(id);
+        fs::remove_dir_all(&f.history).unwrap();
+        let main = f.store.current_file();
+        let index = dir.join("index.json");
+        let input = json!({"role":"user","time":"t","content":"合成输入"});
+        let chunk = |n| json!({"chunk":n,"summary":["普通摘要"],"source_message_ids":["#1..#4"]});
+        let data = json!({"id":id,"status":"active","compress_round":5,
+            "messages":[input], "compressed":[chunk(4),chunk(5)],
+            "super_compressed":{"schema_version":2,"chunk":"merged_1_3","merged_from_chunks":["1","2","3"],
+                "overview":["阶段概述"],"keywords":["概述","独有词甲","独有词乙","独有词甲"]}});
+        write(&index, data.clone());
+        let mut current = data;
+        current["messages"].as_array_mut().unwrap().extend([
+            user("verified"),
+            json!({"role":"assistant","time":"t","content":"","tool_calls":[
+                {"id":"verified-call","name":"read_file","arguments":{"path":"test.txt"}}]}),
+            json!({"role":"tool","time":"t","content":"可信结果","tool_call_id":"verified-call",
+                "name":"read_file","success":true,"origin":{"source":"desktop","trust":"owner","run_id":"verified"}}),
+        ]);
+        write(&main, current);
+        let artifacts = f.store.session_path().join("artifacts").join(id);
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::write(artifacts.join("old-result.txt"), "test").unwrap();
+        write(
+            &dir.join("raw/merged_1_3.json"),
+            json!({"type":"merged_summary",
+            "created_at":"2026-09-06T11:00:00+08:00", "merged_from_chunks":["1","2","3"],
+            "summary":["早期合并摘要"]}),
+        );
+        for n in 1..=5 {
+            let call = format!("call-{n}");
+            let mut records = json!([
+                input,
+                {"role":"assistant","time":"t","content":"","tool_calls":[{"id":call,"name":"read_file","arguments":{"file_path":"demo.txt"}}]},
+                {"role":"tool","time":"t","content":"合成结果","name":"read_file","success":true,"tool_call_id":call},
+                {"role":"assistant","time":"t","content":"完成"}
+            ]);
+            if n == 5 {
+                records[2]["artifact"] = json!({"id":"old-result","bytes":4,"chars":4});
+            }
+            write(&dir.join(format!("raw/{n}.json")), records);
+            if n > 3 {
+                write(&dir.join(format!("chunks/{n}.json")), chunk(n));
+            }
+        }
+        let raw = dir.join("raw/4.json");
+        let originals = [&main, &index, &raw].map(|path| (path, fs::read(path).unwrap()));
+        let plan = f.store.inspect_chunk_migration(MODE);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        for (path, bytes) in &originals {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        let archive = f.root.join("maintenance/backups/desktop-run");
+        let backup = RefCell::new(BackupWriter::new(archive.clone(), f.root.clone()));
+        let report = f
+            .store
+            .migrate_chunks(
+                MODE,
+                None,
+                &|_| {},
+                &mut |p| backup.borrow_mut().backup(p),
+                &mut || backup.borrow_mut().publish(),
+            )
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.changed, plan.changed);
+        assert_eq!(
+            backup::list(archive.parent().unwrap())[0].files,
+            report.changed
+        );
+        for (path, bytes) in originals {
+            assert_eq!(
+                fs::read(archive.join(path.strip_prefix(&f.root).unwrap())).unwrap(),
+                bytes
+            );
+        }
+        for path in [&main, &index] {
+            let saved = read(path);
+            assert_eq!(
+                saved["super_compressed"]["overview"],
+                json!(["阶段概述", "相关词：独有词甲、独有词乙"])
+            );
+            assert!(saved["super_compressed"].get("keywords").is_none());
+            assert_eq!(saved["turns"][0]["messages"][0]["content"], "合成输入");
+        }
+        let messages = f.store.read_raw_chunk(id, 4).unwrap();
+        assert_eq!(messages.len(), 4);
+        assert!(
+            matches!(&messages[2], crate::session::Message::Tool {origin: Some(o), content, ..} if o.trust == TrustLevel::Unknown && content == "合成结果")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&turns::encode_raw(&messages).unwrap()).unwrap(),
+            read(&raw)
+        );
+        let loaded = f.store.read_current().unwrap();
+        f.store.write_current(&loaded).unwrap();
+        assert_eq!(read(&main)["turns"][0]["unverified"], true);
+        assert_eq!(read(&index)["turns"].as_array().unwrap().len(), 1);
+        let desktop = MessageOrigin::desktop_owner();
+        let accesses = || [RecallAccess::Desktop, RecallAccess::Model(&desktop)];
+        let arguments = |tool_call_id| RecallTarget::Arguments {
+            tool_call_id,
+            run_id: None,
+        };
+        for access in accesses() {
+            assert!(f
+                .store
+                .recall_tool_record(id, arguments("call-4"), access)
+                .is_err());
+        }
+        for access in accesses() {
+            assert!(f
+                .store
+                .recall_tool_record(id, RecallTarget::Artifact("old-result"), access)
+                .is_err());
+        }
+        for access in accesses() {
+            assert!(f
+                .store
+                .recall_tool_record(id, arguments("verified-call"), access)
+                .is_ok());
+        }
+        let again = f.no_write();
+        assert!(
+            again.errors.is_empty() && again.changed == 0,
+            "{:?}",
+            again.errors
+        );
+    }
+
+    #[test]
+    fn mixed_desktop_turn_and_legacy_dates_use_the_committed_raw_history() {
+        let f = Fixture::new();
+        let id = "app_2026-09-06-10_15_00";
+        let dir = f.store.history_dir().join(id);
+        fs::remove_dir_all(&f.history).unwrap();
+        let main = f.store.current_file();
+        let index = dir.join("index.json");
+        let chunk = |n| {
+            let mut chunk = json!({"chunk":n,"summary":["普通摘要"]});
+            if n == 5 {
+                chunk["time_range"] = json!("旧版的自由文本日期");
+            }
+            chunk
+        };
+        let data = json!({"id":id,"status":"active","compress_round":5,"messages":[],
+            "compressed":[chunk(4),chunk(5)],
+            "super_compressed":{"schema_version":2,"chunk":"merged_1_3","merged_from_chunks":["1","2","3"],
+                "overview":["阶段概述"],"time_range":"早期阶段"}});
+        write(&main, data.clone());
+        write(&index, data);
+        for n in 1..=5 {
+            let input =
+                json!({"role":"user","time":format!("2026-09-0{n}-12:00:00"),"content":"合成输入"});
+            let mut records = vec![input];
+            if n == 5 {
+                records.resize(33, records[0].clone());
+                records.extend([
+                    json!({"role":"user","time":"2026-09-06-12:00:00","content":"旧图",
+                        "meta":{"source":"desktop","trust":"owner","attachments":[{"path":"image/a.png"}]}}),
+                    json!({"role":"assistant","time":"t","content":"","tool_calls":[{"id":"call","name":"read_file","arguments":{}}]}),
+                    json!({"role":"tool","time":"t","content":"记录","tool_call_id":"call","name":"read_file","success":true}),
+                ]);
+            }
+            write(&dir.join(format!("raw/{n}.json")), json!(records));
+            write(&dir.join(format!("chunks/{n}.json")), chunk(n));
+        }
+        let plan = f.store.inspect_chunk_migration(MODE);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(read(&index)["super_compressed"]["time_range"], "早期阶段");
+        let report = f
+            .store
+            .migrate_chunks(MODE, None, &|_| {}, &mut |_| Ok(()), &mut || Ok(()))
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let raw = read(&dir.join("raw/5.json"));
+        assert_eq!(raw[33]["unverified"], true);
+        assert_eq!(
+            raw[33]["messages"][0]["meta"]["attachments"][0]["path"],
+            "image/a.png"
+        );
+        for path in [&main, &index] {
+            let saved = read(path);
+            assert_eq!(
+                saved["super_compressed"]["time_range"],
+                "2026-09-01 ~ 2026-09-03"
+            );
+            assert!(saved["compressed"][0].get("time_range").is_none());
+            assert_eq!(
+                saved["compressed"][1]["time_range"],
+                "2026-09-05 ~ 2026-09-06"
+            );
+            assert_eq!(saved["compressed"][1], read(&dir.join("chunks/5.json")));
+        }
+        let repeat = f.no_write();
+        assert!(repeat.errors.is_empty() && repeat.changed == 0);
+    }
+
+    #[test]
+    fn invalid_legacy_dates_are_optional_but_v3_remains_strict() {
+        let f = Fixture::new();
+        let main = f.store.current_file();
+        let mut data = read(&main);
+        data["super_compressed"]["time_range"] = json!("2026-02-30");
+        data["compressed"][0]["time_range"] = json!("2026-12-19");
+        write(&main, data);
+        let mut unknown = user("first");
+        unknown["time"] = json!("无日期");
+        write(&f.history.join("raw/1.json"), json!([unknown]));
+        let report = f
+            .store
+            .migrate_chunks(MODE, None, &|_| {}, &mut |_| Ok(()), &mut || Ok(()))
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let mut saved = read(&main);
+        assert!(saved["super_compressed"].get("time_range").is_none());
+        assert_eq!(saved["compressed"][0]["time_range"], "2026-12-19");
+        saved["super_compressed"]["time_range"] = json!("2026-02-30");
+        write(&main, saved.clone());
+        assert!(f.no_write().errors.join(" ").contains("日期范围无效"));
+        assert_eq!(read(&main), saved);
     }
 
     #[test]

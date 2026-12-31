@@ -501,7 +501,9 @@ fn merge_stage_chunk(
 }
 
 /// 一项缺失或无效就不能断言知道整个阶段的覆盖范围。
-fn combine_time_ranges<'a>(mut ranges: impl Iterator<Item = Option<&'a str>>) -> Option<String> {
+pub(super) fn combine_time_ranges<'a>(
+    mut ranges: impl Iterator<Item = Option<&'a str>>,
+) -> Option<String> {
     let (mut start, mut end) = parse_time_range(ranges.next()??)?;
     for range in ranges {
         let (a, b) = parse_time_range(range?)?;

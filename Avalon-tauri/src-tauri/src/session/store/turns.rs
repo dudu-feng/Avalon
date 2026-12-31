@@ -19,6 +19,9 @@ pub(super) use convert::{check_chunk_fields, upgrade_raw, upgrade_session};
 struct Turn {
     turn_id: String,
     source: MessageSource,
+    /// 早期桌面记录只有会话归属，不能据此授予工具回读权限。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unverified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     bot_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,7 +219,12 @@ impl Turn {
             self.error.is_none() || self.status == Some(End::Failed),
             "非失败轮次包含错误"
         );
+        ensure!(
+            !self.unverified || self.source == MessageSource::Desktop,
+            "仅桌面轮次允许标记来源未核实"
+        );
         let trust = match (channel, self.is_owner) {
+            (false, _) if self.unverified => TrustLevel::Unknown,
             (false, _) | (true, Some(true)) => TrustLevel::Owner,
             (true, Some(false)) => TrustLevel::External,
             (true, None) => TrustLevel::Unknown,
@@ -403,7 +411,7 @@ pub(super) fn project_legacy_turn(
     id: &str,
     index: usize,
 ) -> Result<Vec<Message>> {
-    let turns = convert::upgrade_messages(&json!(group), &format!("{id}_merge_{index}"))?;
+    let turns = convert::upgrade_messages(json!(group), &format!("{id}_merge_{index}"))?;
     expand(serde_json::from_value(turns)?)
 }
 
